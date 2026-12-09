@@ -57,7 +57,8 @@ def test_rk_profiles_do_not_shadow_true_streaming():
 def test_rk_qwen3_asr_release_profiles_use_optimized_w8a8_defaults():
     for name in _RELEASE_PROFILES:
         env = _profile_env(name)
-        assert env["ASR_DECODER_QUANT"] == "w8a8"
+        expected_quant = "w4a16_g128" if name.startswith("rk3576-") else "w8a8"
+        assert env["ASR_DECODER_QUANT"] == expected_quant
         assert env["ASR_ENABLED_CPUS"] == "4"
         assert env["ASR_MAX_NEW_TOKENS"] == "64"
         # Off: it cut two-sentence utterances and saved one EOS token.

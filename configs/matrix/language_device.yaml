@@ -255,11 +255,11 @@ cells:
     group: zh
     status: measured
     ovs_profile: rk3576-piper
-    asr: {backend: rk.asr, model: Qwen3-ASR RKNN encoder + RKLLM decoder, quant: w8a8}
+    asr: {backend: rk.asr, model: Qwen3-ASR RKNN encoder + RKLLM decoder, quant: w4a16_g128}
     tts: {backend: rk.tts, model: PiperDP128 English + Matcha Chinese fallback, quant: RKNN frontend + flow decoder / ORT acoustic + RKNN Vocos}
     env: {}
     evidence:
-      - configs/profiles/rk3576-default.json:2 - W8A8 is the RK3576 default after the 2026-06-10 highperf long-dictation and V2V recheck
+      - configs/profiles/rk3576-default.json:2 - RK3576 uses W4A16_G128 since 2026-12-08 (RK3588 stays W8A8)
       - docs/piper-frontend-npu-migration.md:147 - perf3-fix735 HTTP NPU/CPU measurements; this is component/runtime evidence, not a new full V2V acceptance
       - docs/piper-frontend-npu-migration.md:149 - Chinese Matcha comparison and normalization boundary
       - cat release/final-toggle1-validation.json SHA256 9a6140e6d9769ed97e7fa732880b8d4e1603a7d778a12c95167c420d31b190da - same-service TTS/ASR roundtrip; digit normalization retained, not a new LLM/V2V acceptance
@@ -269,7 +269,7 @@ cells:
     group: en
     status: measured
     ovs_profile: rk3576-piper
-    asr: {backend: rk.asr, model: Qwen3-ASR RKNN encoder + RKLLM decoder, quant: w8a8}
+    asr: {backend: rk.asr, model: Qwen3-ASR RKNN encoder + RKLLM decoder, quant: w4a16_g128}
     tts: {backend: rk.tts, model: PiperDP128 English + Matcha Chinese fallback, quant: RKNN frontend + flow decoder / ORT acoustic + RKNN Vocos}
     env: {}
     evidence:

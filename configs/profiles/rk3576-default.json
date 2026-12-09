@@ -1,6 +1,6 @@
 {
   "name": "rk3576-default",
-  "description": "Rockchip RK3576 release profile: Qwen3 ASR on RKNN/RKLLM W8A8 plus Matcha hybrid TTS (ORT acoustic + RKNN Vocos). W8A8 is the default RK3576 decoder after the 2026-06-10 highperf long-dictation and V2V recheck.",
+  "description": "Rockchip RK3576 release profile: Qwen3 ASR on RKNN/RKLLM W4A16_G128 plus Matcha hybrid TTS (ORT acoustic + RKNN Vocos). RK3576 uses W4A16_G128 since 2026-12-08; RK3588 stays W8A8.",
   "asr_backend": "rk.asr",
   "asr_model_id": "qwen3-asr",
   "tts_backend": "rk.tts",
@@ -17,7 +17,7 @@
     "OVS_VAD_SILENCE_MS": "400",
     "ASR_DECODER_TYPE": "rkllm",
     "ASR_PLATFORM": "rk3576",
-    "ASR_DECODER_QUANT": "w8a8",
+    "ASR_DECODER_QUANT": "w4a16_g128",
     "ASR_DECODER_EMBED_CACHE_REUSE": "1",
     "ASR_DECODER_ASYNC": "1",
     "ASR_MAX_NEW_TOKENS": "64",

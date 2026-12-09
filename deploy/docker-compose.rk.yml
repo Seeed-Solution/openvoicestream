@@ -45,7 +45,7 @@ services:
       # ── ASR ─────────────────────────────────────────────────────────
       - ASR_BACKEND=qwen3_asr_rk
       - ASR_DECODER_TYPE=rkllm
-      - ASR_DECODER_QUANT=w8a8
+      - ASR_DECODER_QUANT=w4a16_g128
       - ASR_PLATFORM=rk3576
       - ASR_ENABLED_CPUS=4
       - ASR_NPU_CORE_MASK=${ASR_NPU_CORE_MASK:-}

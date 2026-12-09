@@ -14,7 +14,7 @@
         "rknn_toolkit_lite2": "2.3.2"
       },
       "runtime_contract": {
-        "asr_path": "qwen3_asr_rknn_encoder_rkllm_decoder_w8a8",
+        "asr_path": "qwen3_asr_rknn_encoder_rkllm_decoder_w4a16_g128",
         "tts_path": "matcha_ort_acoustic_rknn_vocos",
         "closed_loop_validated": true,
         "validated_device": "recomputer-rk3576",
@@ -39,7 +39,7 @@
         "env": {
           "ASR_BACKEND": "qwen3_asr_rk",
           "ASR_DECODER_TYPE": "rkllm",
-          "ASR_DECODER_QUANT": "w8a8",
+          "ASR_DECODER_QUANT": "w4a16_g128",
           "ASR_MAX_NEW_TOKENS": "64",
           "ASR_FINAL_STOP_ON_PUNCT": "0",
           "ASR_FINAL_STOP_MIN_CHARS": "8",
@@ -920,7 +920,7 @@
         "rknn_toolkit_lite2": "2.3.2"
       },
       "runtime_contract": {
-        "asr_path": "qwen3_asr_rknn_encoder_rkllm_decoder_w8a8",
+        "asr_path": "qwen3_asr_rknn_encoder_rkllm_decoder_w4a16_g128",
         "tts_path": "piper_vits_encoder_ort_cpu_flow_decoder_rknn_512mel",
         "closed_loop_validated": true,
         "validated_device": "recomputer-rk3576",
@@ -929,7 +929,7 @@
         "env": {
           "ASR_BACKEND": "qwen3_asr_rk",
           "ASR_DECODER_TYPE": "rkllm",
-          "ASR_DECODER_QUANT": "w8a8",
+          "ASR_DECODER_QUANT": "w4a16_g128",
           "ASR_MAX_NEW_TOKENS": "64",
           "ASR_FINAL_STOP_ON_PUNCT": "0",
           "ASR_FINAL_STOP_MIN_CHARS": "8",
