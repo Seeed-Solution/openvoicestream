@@ -11,10 +11,11 @@
 
 services:
   speech:
-    # Built on RK3588 from main 1eba801 + the staged rk-runtime
-    # artifacts. Same digest as the RK3588 line's openvoicestream tag --
-    # one image, two repo names, different artifact set at runtime.
-    image: ${SPEECH_IMAGE:-sensecraft-missionpack.seeed.cn/solution/seeed-local-voice:rk-20260803b}
+    # Built on spark from fix/asr-slot-min 3dc82080 (rkvoice-stream 2a30410).
+    # Do not go back to rk-20260803b: its Qwen3-ASR drops text older than the
+    # 5 s rolling window and leaks the prompt word into partials.
+    # See deploy/IMAGE-TAGS.md.
+    image: ${SPEECH_IMAGE:-sensecraft-missionpack.seeed.cn/solution/seeed-local-voice:rk-20261209-asrfix}
     container_name: openvoicestream
     privileged: true
     init: true

@@ -39,6 +39,7 @@ plus the seeed commit. Rebuild the wheel from the recorded voxedge commit
 
 | Tag | Seeed commit | voxedge commit | Date | Build host | Registry digest |
 |-----|-------------|----------------|------|-----------|-----------------|
+| `seeed-local-voice:rk-20261209-asrfix` (RK3576 speech; also `openvoicestream:rk-20261209-asrfix`) | `3dc82080` (fix/asr-slot-min) | rkvoice-stream `2a30410` | 2026-12-09 | spark (aarch64) | `sha256:5a9ec26d64bc909f563902ba88b7cc310d046e3b34c0a789cdcaaad1a3a665bc` (image ID `b341cb17af71`, 994 MB; `docker save \| gzip -1` md5 `359da183a615a33421e7d7ccd54a42da`). Replaces `rk-20260803b` on RK3576 boards: ASR keeps text past the 5 s window, partials strip the prompt word, `/asr/stream` frees its slot on disconnect. Decoder `w4a16_g128`. Deployed on cat-remote and the reComputer interpreter. |
 | `openvoicestream:rk-20261106-kokoro-dualbucket` | `9434b1a2d5386c499848e288aee93dcdfffc0db2` | rkvoice-stream `bf4cfe8` | 2026-11-06 | spark (aarch64) | `sha256:a728035c1dc6f4efd6a5fbe573c82f860938bb6d6b2d24e4da840b03f5ae7fe0` |
 | `openvoicestream:rk-20261104-kokoro-dualbucket` | `74568a23` (main PR #134) | rkvoice-stream `f605c6f` | 2026-11-06 | spark (aarch64) | `sha256:d49378672a71f7809dee5595731c79b429418c3775f310cb3bf2ca5a6174183a` (993 MB) |
 | `prod-unified-v8` | `9bad68d99d2c20e0448c6b958f1302b35756829f` | `02e4f0bbe46e4c0cb6513c396cc83aab652ade65` | 2026-06-03 | recomputer-desktop | `sha256:910e298e9b5bf3643133c070618588164f104f9b326cc3f16de8200f5c760f5a` |
