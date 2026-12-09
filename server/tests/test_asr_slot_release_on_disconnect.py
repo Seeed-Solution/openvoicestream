@@ -348,6 +348,11 @@ def test_blocked_finalize_marks_readyz_asr_worker_stuck_and_clears(monkeypatch, 
                 assert resp1.status_code == 503
                 assert "asr_worker_stuck" in body1["reasons"]
 
+                # Dump + log run on a background thread; wait for it.
+                for _ in range(100):
+                    if any(r.levelno == logging.ERROR and "asr_worker_stuck" in r.message for r in caplog.records):
+                        break
+                    await asyncio.sleep(0.02)
                 stuck_logs = [
                     r for r in caplog.records
                     if r.levelno == logging.ERROR and "asr_worker_stuck" in r.message

@@ -207,12 +207,17 @@ dropped" row of the table above. Accumulate instead.
   503 with `"asr_worker_stuck"` in `reasons`, and the server logs one `ERROR`
   line per stuck operation containing the connection ID, operation name, age,
   and an all-thread Python traceback (`faulthandler`). Once the operation
-  returns, `"asr_worker_stuck"` clears automatically.
+  returns, `"asr_worker_stuck"` clears automatically. The thread dump is written
+  from a background thread. Limitation: `stream.close()` runs on the event loop;
+  if it hangs, the loop itself is blocked, so `/readyz` stops answering (the
+  healthcheck fails) instead of reporting `asr_worker_stuck` — use the SIGUSR1
+  dump below to see where it is stuck.
 - **Recovery:** Docker marks a container `unhealthy` when `/readyz` fails, but
   Docker does **not** automatically restart unhealthy containers unless an
   external watcher (such as `autoheal`) is deployed. When `asr_worker_stuck`
   persists, restart the speech container (e.g.
-  `docker compose restart openvoicestream`).
+  `docker restart openvoicestream`, or `docker compose restart speech` from the
+  deploy directory).
 - **On-demand thread dump:** at startup the server registers `SIGUSR1` with
   `faulthandler` (where supported). Send `docker kill -s USR1 openvoicestream`
   to dump all Python thread tracebacks to the container log without stopping the

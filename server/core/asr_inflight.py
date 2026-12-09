@@ -70,10 +70,16 @@ def check_stuck(now: float | None = None) -> list[tuple[str, str, float]]:
                     e[3] = True
                     newly.append(item)
     if newly:
-        stacks = _dump_stacks()
-        for c, op, age in newly:
-            logger.error("asr_worker_stuck: conn=%s op=%s age=%.1fs\n%s", c, op, age, stacks)
+        # Dump + log off the event loop: a slow filesystem or log sink must not
+        # delay /readyz or live sessions.
+        threading.Thread(target=_log_stuck, args=(newly,), name="asr-stuck-dump", daemon=True).start()
     return stuck
+
+
+def _log_stuck(newly: list[tuple[str, str, float]]) -> None:
+    stacks = _dump_stacks()
+    for c, op, age in newly:
+        logger.error("asr_worker_stuck: conn=%s op=%s age=%.1fs\n%s", c, op, age, stacks)
 
 def reset_for_tests() -> None:
     with _lock:
