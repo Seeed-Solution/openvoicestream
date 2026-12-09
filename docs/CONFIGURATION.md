@@ -85,6 +85,7 @@ profile.
 | `HF_ENDPOINT` | HuggingFace mirror (devices behind GFW) | `https://hf-mirror.com` |
 | `LAZY_TTS` | Defer TTS model load until first request | `0`/`1` |
 | `EDGE_LLM_BASE_URL` | External LLM service for the conversation loop | host:port |
+| `OVS_ASR_STUCK_TIMEOUT_S` | Seconds an in-flight `/asr/stream` native op may run before `/readyz` reports `asr_worker_stuck` | `60` |
 
 > **The two flags that trip everyone up:** the server-loop voice path needs
 > **both** `OVS_V2V_ENGINE=voxedge` **and** `OVS_V2V_SERVER_LOOP=1`. One without
@@ -195,6 +196,27 @@ Client-side, honouring a backend-issued `final` as "utterance over" (or
 overwriting the buffer with it) truncates: the production agent used to overwrite
 `_last_user_utterance_text` per final, which is exactly the "head kept, tail
 dropped" row of the table above. Accumulate instead.
+
+## Stuck ASR worker diagnostics
+
+`/asr/stream` tracks in-flight native operations (`accept_waveform`,
+`prepare_finalize`, `finalize`, `force_endpoint`, and `close`).
+
+- **`OVS_ASR_STUCK_TIMEOUT_S`** (default `60`, positive seconds): if any tracked
+  operation stays in flight longer than this threshold, `/readyz` returns HTTP
+  503 with `"asr_worker_stuck"` in `reasons`, and the server logs one `ERROR`
+  line per stuck operation containing the connection ID, operation name, age,
+  and an all-thread Python traceback (`faulthandler`). Once the operation
+  returns, `"asr_worker_stuck"` clears automatically.
+- **Recovery:** Docker marks a container `unhealthy` when `/readyz` fails, but
+  Docker does **not** automatically restart unhealthy containers unless an
+  external watcher (such as `autoheal`) is deployed. When `asr_worker_stuck`
+  persists, restart the speech container (e.g.
+  `docker compose restart openvoicestream`).
+- **On-demand thread dump:** at startup the server registers `SIGUSR1` with
+  `faulthandler` (where supported). Send `docker kill -s USR1 openvoicestream`
+  to dump all Python thread tracebacks to the container log without stopping the
+  process.
 
 ## Leaf composition (optional, opt-in — ignore unless you need it)
 

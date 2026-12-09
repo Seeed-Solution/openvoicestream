@@ -92,6 +92,7 @@ jobs:
             server/tests/test_openai_compat.py \
             server/tests/test_native_api_v1.py \
             server/tests/test_tts_stream_prefetch.py \
+            server/tests/test_asr_slot_release_on_disconnect.py \
             tests/test_v091_runtime_profile_packaging.py \
             tests/test_v091_release_contract.py
 
