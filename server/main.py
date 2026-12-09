@@ -1028,6 +1028,14 @@ async def startup():
     global _asr_backend, _rk_profile_status
 
     try:
+        import faulthandler as _fh
+        import signal as _sig
+        if hasattr(_fh, "register") and hasattr(_sig, "SIGUSR1"):
+            _fh.register(_sig.SIGUSR1, all_threads=True)
+    except Exception:
+        logger.debug("faulthandler SIGUSR1 registration skipped", exc_info=True)
+
+    try:
         from server.core.profile_loader import apply_profile_from_env, current_profile
         apply_profile_from_env()
     except Exception as exc:
@@ -1641,6 +1649,11 @@ async def readyz():
         reasons.append("session_limiter_unavailable")
     elif limiter.available <= 0:
         reasons.append("sessions_full")
+
+    # Stuck ASR native worker visibility (ASR-SLOT-1).
+    from server.core import asr_inflight as _ai_mod
+    if _ai_mod.check_stuck():
+        reasons.append("asr_worker_stuck")
 
     # GPU/NPU watchdog (Week 2: real background-checked status).
     wd_detail = None
@@ -5620,107 +5633,105 @@ async def asr_stream(
 
     await ws.accept()
 
+    if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or not (1 <= sample_rate <= 192000):
+        try:
+            await ws.send_json({
+                "type": "error",
+                "error": f"invalid sample_rate: {sample_rate!r} (expected 1..192000)",
+            })
+            await ws.close(code=1008, reason="invalid sample_rate")
+        except Exception:
+            pass
+        reset_request_context(_ws_ctx_tokens)
+        return
+
     # Reject-not-queue admission gate.
     _session_token = await try_acquire_ws(ws, "/asr/stream")
     if _session_token is None:
         reset_request_context(_ws_ctx_tokens)
         return
 
-    # Week 2: track active streaming WS for /metrics. Paired decrement
-    # lives in the finally block at the bottom of this handler.
+    _asr_mgr = None
+    _ws_handle = None
+    _ws_metric_taken = False
     try:
-        from server.core import metrics as _m_ws
-        _m_ws.inc_active_ws_sessions()
-        _ws_metric_taken = True
-    except Exception:
-        _ws_metric_taken = False
-
-    # Register this WS session with the BackendManager (if available) so a
-    # subsequent /admin/backend/reload can force-close it (code 1012) and
-    # cancel the handler task instead of waiting forever for drain.
-    _asr_mgr = _try_asr_manager()
-    _ws_handle = _WSHandle(websocket=ws, task=asyncio.current_task())
-    if _asr_mgr is not None:
-        _asr_mgr.register_ws(_ws_handle)
-    vad_backend = vad if vad is not None else _default_vad_backend()
-    vad_silence = _default_vad_silence_ms() if vad_silence_ms is None else max(0, int(vad_silence_ms))
-
-    # Optional final-payload enrichments: query overrides env default (off).
-    from server.core import punctuation as _punct_mod
-    from server.core import speaker_embedding as _spk_mod
-    from server.core import diarization as _diar_mod
-    punct_on = _flag_or(punctuate, _punct_mod.punctuation_enabled())
-    spk_on = _flag_or(speaker_embedding, _spk_mod.speaker_embedding_enabled())
-    diarize_on = _flag_or(diarize, _diar_mod.diarize_enabled())
-    # Diarization clusters over per-segment embeddings, so it implies embedding.
-    if diarize_on:
-        spk_on = True
-
-    # Choose backend: prefer ASR backend with STREAMING, fall back to sherpa
-    asr_be = _get_asr_backend()
-    use_backend_stream = (
-        asr_be is not None
-        and asr_be.is_ready()
-        and asr_be.has_capability(ASRCapability.STREAMING)
-    )
-
-    # Lazy-init server-side VAD only if requested. Reuses the shared
-    # singleton model from server.core.vad — no extra model load per
-    # connection.
-    vad_session = None
-    if vad_backend and vad_backend not in ("none", "off", "disabled"):
+        # Week 2: track active streaming WS for /metrics. Paired decrement
+        # lives in the finally block at the bottom of this handler.
         try:
-            from server.core import vad as vad_mod
-            vad_session = vad_mod.create_vad(
-                vad_backend, sample_rate=sample_rate, silence_ms=vad_silence
-            )
-        except Exception as e:
-            # An explicitly requested VAD backend is part of the endpointing
-            # contract. Falling back to forced-EOS leaves clients that omit
-            # asr_eos waiting until the per-turn deadline.
-            logger.error("VAD '%s' init failed: %s", vad_backend, e)
+            from server.core import metrics as _m_ws
+            _m_ws.inc_active_ws_sessions()
+            _ws_metric_taken = True
+        except Exception:
+            _ws_metric_taken = False
+
+        # Register this WS session with the BackendManager (if available) so a
+        # subsequent /admin/backend/reload can force-close it (code 1012) and
+        # cancel the handler task instead of waiting forever for drain.
+        _asr_mgr = _try_asr_manager()
+        _ws_handle = _WSHandle(websocket=ws, task=asyncio.current_task())
+        if _asr_mgr is not None:
+            _asr_mgr.register_ws(_ws_handle)
+        vad_backend = vad if vad is not None else _default_vad_backend()
+        vad_silence = _default_vad_silence_ms() if vad_silence_ms is None else max(0, int(vad_silence_ms))
+
+        # Optional final-payload enrichments: query overrides env default (off).
+        from server.core import punctuation as _punct_mod
+        from server.core import speaker_embedding as _spk_mod
+        from server.core import diarization as _diar_mod
+        punct_on = _flag_or(punctuate, _punct_mod.punctuation_enabled())
+        spk_on = _flag_or(speaker_embedding, _spk_mod.speaker_embedding_enabled())
+        diarize_on = _flag_or(diarize, _diar_mod.diarize_enabled())
+        # Diarization clusters over per-segment embeddings, so it implies embedding.
+        if diarize_on:
+            spk_on = True
+
+        # Choose backend: prefer ASR backend with STREAMING, fall back to sherpa
+        asr_be = _get_asr_backend()
+        use_backend_stream = (
+            asr_be is not None
+            and asr_be.is_ready()
+            and asr_be.has_capability(ASRCapability.STREAMING)
+        )
+
+        # Lazy-init server-side VAD only if requested. Reuses the shared
+        # singleton model from server.core.vad — no extra model load per
+        # connection.
+        vad_session = None
+        if vad_backend and vad_backend not in ("none", "off", "disabled"):
             try:
-                await ws.send_json({
-                    "type": "error",
-                    "error": f"VAD init failed: {e}",
-                })
-                await ws.close(code=1011)
-            except Exception:
-                pass
-            if _asr_mgr is not None:
+                from server.core import vad as vad_mod
+                vad_session = vad_mod.create_vad(
+                    vad_backend, sample_rate=sample_rate, silence_ms=vad_silence
+                )
+            except Exception as e:
+                # An explicitly requested VAD backend is part of the endpointing
+                # contract. Falling back to forced-EOS leaves clients that omit
+                # asr_eos waiting until the per-turn deadline.
+                logger.error("VAD '%s' init failed: %s", vad_backend, e)
                 try:
-                    _asr_mgr.unregister_ws(_ws_handle)
-                except BaseException:
-                    pass
-            if _session_token is not None:
-                try:
-                    _session_token.release()
-                except BaseException:
-                    pass
-            if _ws_metric_taken:
-                try:
-                    from server.core import metrics as _m_ws
-                    _m_ws.dec_active_ws_sessions()
+                    await ws.send_json({
+                        "type": "error",
+                        "error": f"VAD init failed: {e}",
+                    })
+                    await ws.close(code=1011)
                 except Exception:
                     pass
-            reset_request_context(_ws_ctx_tokens)
-            return
+                return
 
-    # #41 P3 (DEFERRED): on an ABRUPT TCP drop (no close frame), the slot
-    # release below is gated on ws.receive() returning, which can stall
-    # ~60s until the OS TCP stack times out. There is no clean Starlette-
-    # level active-disconnect event that fires earlier — ws.client_state
-    # only flips after receive() processes a websocket.disconnect message,
-    # and uvicorn cannot synthesize that message before the transport dies.
-    # The only earlier signal would be a fixed receive() timeout, which is
-    # explicitly rejected: a slow-but-alive client (long inter-frame
-    # silence mid-utterance) would be falsely killed. The /v2v/stream P1
-    # fix above removes the back-to-back accumulation that actually drove
-    # the 4429 storm; the residual /asr/stream lag affects only one stuck
-    # slot per abrupt-dropped connection and self-heals on TCP timeout.
-    # TODO(#41): if a kernel-level liveness signal becomes available
-    # (TCP_USER_TIMEOUT probe / ASGI extension), gate release on it.
-    try:
+        # #41 P3 (DEFERRED): on an ABRUPT TCP drop (no close frame), the slot
+        # release below is gated on ws.receive() returning, which can stall
+        # ~60s until the OS TCP stack times out. There is no clean Starlette-
+        # level active-disconnect event that fires earlier — ws.client_state
+        # only flips after receive() processes a websocket.disconnect message,
+        # and uvicorn cannot synthesize that message before the transport dies.
+        # The only earlier signal would be a fixed receive() timeout, which is
+        # explicitly rejected: a slow-but-alive client (long inter-frame
+        # silence mid-utterance) would be falsely killed. The /v2v/stream P1
+        # fix above removes the back-to-back accumulation that actually drove
+        # the 4429 storm; the residual /asr/stream lag affects only one stuck
+        # slot per abrupt-dropped connection and self-heals on TCP timeout.
+        # TODO(#41): if a kernel-level liveness signal becomes available
+        # (TCP_USER_TIMEOUT probe / ASGI extension), gate release on it.
         if use_backend_stream:
             from server.core.coordinator import get_coordinator
             if _asr_sentence_level_locking:
@@ -5728,13 +5739,14 @@ async def asr_stream(
                 await _asr_stream_backend(
                     ws, asr_be, language, sample_rate, vad_session,
                     punct_on=punct_on, spk_on=spk_on, diarize_on=diarize_on,
-                    per_utterance_slot=True,
+                    per_utterance_slot=True, conn_id=_ws_request_id,
                 )
             else:
                 async with get_coordinator().acquire("asr"):
                     await _asr_stream_backend(
                         ws, asr_be, language, sample_rate, vad_session,
                         punct_on=punct_on, spk_on=spk_on, diarize_on=diarize_on,
+                        conn_id=_ws_request_id,
                     )
         else:
             await ws.send_json({"error": "no streaming ASR available"})
@@ -5742,7 +5754,7 @@ async def asr_stream(
     finally:
         # best-effort cleanup: if unregister_ws raises, _session_token.release()
         # must still run (slot leak guard symmetric to /tts/stream pattern).
-        if _asr_mgr is not None:
+        if _asr_mgr is not None and _ws_handle is not None:
             try:
                 _asr_mgr.unregister_ws(_ws_handle)
             except BaseException:
@@ -5820,6 +5832,18 @@ def _set_asr_sentence_level_locking(resolved) -> None:
     )
 
 
+def _submit_asr_tracked(conn_id: str, op_name: str, fn, *args):
+    from server.core import asr_inflight
+    token = asr_inflight.begin(conn_id, op_name)
+    try:
+        cf = _get_asr_executor().submit(fn, *args)
+    except BaseException:
+        asr_inflight.end(token)
+        raise
+    cf.add_done_callback(lambda _f, _t=token: asr_inflight.end(_t))
+    return cf
+
+
 class _AsrSlotJobs:
     """Executor futures started inside one utterance slot.
 
@@ -5831,18 +5855,19 @@ class _AsrSlotJobs:
     the worker before it releases.
     """
 
-    __slots__ = ("futures",)
+    __slots__ = ("futures", "_conn_id")
 
-    def __init__(self) -> None:
+    def __init__(self, conn_id: str = "") -> None:
         # concurrent.futures.Future, deliberately NOT the asyncio wrapper.
         # Cancelling the awaiting coroutine marks the asyncio future CANCELLED
         # even when the thread could not be stopped, so the wrapper reports
         # done() while the worker is still running — it cannot tell us when the
         # backend is free. The thread-pool future can.
         self.futures: list = []
+        self._conn_id = conn_id
 
     async def run(self, fn, *args):
-        cf = _get_asr_executor().submit(fn, *args)
+        cf = _submit_asr_tracked(self._conn_id, getattr(fn, "__name__", "asr_job"), fn, *args)
         self.futures.append(cf)
         return await asyncio.wrap_future(cf)
 
@@ -5932,6 +5957,7 @@ async def _asr_stream_backend(
     spk_on: bool = False,
     diarize_on: bool = False,
     per_utterance_slot: bool = False,
+    conn_id: str | None = None,
 ):
     """Streaming ASR using ASR backend (accumulate-then-transcribe).
 
@@ -5947,8 +5973,11 @@ async def _asr_stream_backend(
     import json as _json
     import numpy as np
 
+    from server.core import asr_inflight
     from server.core import diarization as _diar_mod_be
     from server.core.asr_infer_gate import InferenceQueueFull
+
+    _conn_id = conn_id or f"asr-{id(ws):x}"
 
     # ``per_utterance_slot``: the caller did NOT take the coordinator slot for
     # the connection, so each finalize below must take it (plus the bounded
@@ -5959,8 +5988,14 @@ async def _asr_stream_backend(
 
     def _slot():
         """One utterance's slot, with a fresh executor-job tracker."""
-        jobs = _AsrSlotJobs()
+        jobs = _AsrSlotJobs(_conn_id)
         return _slot_cm(jobs), jobs
+
+    def _close_stream_tracked(s) -> None:
+        _close = getattr(s, "close", None)
+        if _close is not None:
+            with asr_inflight.track(_conn_id, "close"):
+                _close()
 
     stream = asr_be.create_stream(language=language)
     logger.info("ASR stream opened (backend=%s)", asr_be.name)
@@ -6005,9 +6040,7 @@ async def _asr_stream_backend(
                     # Release per-stream GPU resources from the old stream
                     # before swapping (no-op for backends without close()).
                     try:
-                        _old_close = getattr(stream, "close", None)
-                        if _old_close is not None:
-                            _old_close()
+                        _close_stream_tracked(stream)
                     except Exception:
                         logger.exception("ASR reset: old stream close raised")
                     stream = asr_be.create_stream(language=language)
@@ -6041,9 +6074,7 @@ async def _asr_stream_backend(
                         # sustained overload).
                         await _send_asr_busy(ws, "end_utterance")
                         try:
-                            _old_close = getattr(stream, "close", None)
-                            if _old_close is not None:
-                                _old_close()
+                            _close_stream_tracked(stream)
                         except Exception:
                             logger.exception("ASR busy re-arm: stream close raised")
                         stream = asr_be.create_stream(language=language)
@@ -6144,10 +6175,11 @@ async def _asr_stream_backend(
                     _seg.append(segment)
                     _t_samples += int(len(segment))
                 if len(segment):
-                    _loop = asyncio.get_event_loop()
-                    await _loop.run_in_executor(
-                        _get_asr_executor(), stream.accept_waveform,
-                        sample_rate, segment,
+                    await asyncio.wrap_future(
+                        _submit_asr_tracked(
+                            _conn_id, "accept_waveform", stream.accept_waveform,
+                            sample_rate, segment,
+                        )
                     )
                 if vad_session is None or event != VADSession.SPEECH_END:
                     continue
@@ -6167,9 +6199,7 @@ async def _asr_stream_backend(
                     # already returned for this block are consumed.
                     await _send_asr_busy(ws, "vad")
                     try:
-                        _old_close = getattr(stream, "close", None)
-                        if _old_close is not None:
-                            _old_close()
+                        _close_stream_tracked(stream)
                     except Exception:
                         logger.exception("ASR busy re-arm: stream close raised")
                     stream = asr_be.create_stream(language=language)
@@ -6206,9 +6236,7 @@ async def _asr_stream_backend(
                 # here would erase a later SPEECH_START already observed by
                 # process_events, so only reset after the final segment.
                 try:
-                    _old_close = getattr(stream, "close", None)
-                    if _old_close is not None:
-                        _old_close()
+                    _close_stream_tracked(stream)
                 except Exception:
                     logger.exception("ASR VAD endpoint: stream close raised")
                 stream = asr_be.create_stream(language=language)
@@ -6246,9 +6274,7 @@ async def _asr_stream_backend(
                     # the same final every poll — a "final storm" that feeds one
                     # stale embedding per ~400ms into the online diarizer.
                     try:
-                        _old_close = getattr(stream, "close", None)
-                        if _old_close is not None:
-                            _old_close()
+                        _close_stream_tracked(stream)
                     except Exception:
                         logger.exception("ASR backend endpoint: stream close raised")
                     stream = asr_be.create_stream(language=language)
@@ -6310,9 +6336,7 @@ async def _asr_stream_backend(
         # Release per-stream TRT contexts and device buffers (no-op for
         # backends without per-stream GPU resources).
         try:
-            close = getattr(stream, "close", None)
-            if close is not None:
-                close()
+            _close_stream_tracked(stream)
         except Exception:
             logger.exception("ASR stream close raised")
         try:
