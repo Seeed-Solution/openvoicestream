@@ -90,7 +90,6 @@ def _write_fake_llama_server(
         import subprocess
         import sys
         import time
-
         parser = argparse.ArgumentParser()
         for f in ("-m", "--host", "--port", "-t", "-c", "-n", "--temp", "-ngl", "--api-key"):
             parser.add_argument(f, default=None)
@@ -143,6 +142,16 @@ def _write_fake_llama_server(
     return script_path
 
 
+def _set_env(monkeypatch: pytest.MonkeyPatch, model: Path, bin_path: Path, port: int | None = None, **extra: str) -> None:
+    monkeypatch.setenv("OVS_TRANSLATOR_BACKEND", "llamacpp")
+    monkeypatch.setenv("OVS_TRANSLATOR_MODEL_PATH", str(model))
+    monkeypatch.setenv("OVS_TRANSLATOR_LLAMA_SERVER_BIN", str(bin_path))
+    if port is not None:
+        monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(port))
+    for k, v in extra.items():
+        monkeypatch.setenv(f"OVS_TRANSLATOR_{k}", v)
+
+
 @pytest.fixture(autouse=True)
 def _reset_translator_singleton(monkeypatch: pytest.MonkeyPatch):
     for key in list(os.environ):
@@ -189,11 +198,9 @@ def test_cold_import_and_disabled_translate_without_httpx():
 def test_default_disabled_and_readyz_unaffected():
     client = TestClient(app)
     baseline_ready = client.get("/readyz")
-
     resp = client.post("/translate", json={"text": "你好"})
     assert resp.status_code == 503
     assert "OVS_TRANSLATOR_BACKEND" in resp.json()["detail"]
-
     h_dis = client.get("/translate/health")
     assert h_dis.status_code == 503
     assert h_dis.json()["detail"] == "translator_disabled"
@@ -210,7 +217,6 @@ def test_empty_text_and_blank_lang_return_400():
 def test_api_key_auth_enforced(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("OVS_API_KEYS", "test-secret-key")
     client = TestClient(app)
-
     assert client.post("/translate", json={"text": "hello"}).status_code == 401
     authed = client.post(
         "/translate",
@@ -228,29 +234,21 @@ def test_missing_httpx_and_exec_oserror_map_to_503(
     stub = tmp_path / "stub"
     stub.write_text("#!/bin/sh\nexit 0\n")
     stub.chmod(0o755)
-
-    monkeypatch.setenv("OVS_TRANSLATOR_BACKEND", "llamacpp")
-    monkeypatch.setenv("OVS_TRANSLATOR_MODEL_PATH", str(model))
-    monkeypatch.setenv("OVS_TRANSLATOR_LLAMA_SERVER_BIN", str(stub))
+    _set_env(monkeypatch, model, stub)
     monkeypatch.setitem(sys.modules, "httpx", None)
-
     client = TestClient(app)
     resp = client.post("/translate", json={"text": "hello"})
     assert resp.status_code == 503
     assert "httpx" in resp.json()["detail"]
-
     # /translate/health must not leak host model/binary paths or OS errors.
     h_unavail = client.get("/translate/health")
     assert h_unavail.status_code == 503
     assert h_unavail.json()["detail"] == "translator_unavailable"
     assert str(tmp_path) not in h_unavail.text
-
     monkeypatch.delitem(sys.modules, "httpx", raising=False)
     monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(_free_tcp_port()))
-
     async def _raise_enoexec(*args, **kwargs):
         raise OSError(errno.ENOEXEC, "Exec format error")
-
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _raise_enoexec)
     resp_os = client.post("/translate", json={"text": "hello"})
     assert resp_os.status_code == 503
@@ -262,21 +260,17 @@ def test_rogue_200_server_rejected_without_receiving_text(
     tmp_path: Path,
 ):
     received_posts: list[bytes] = []
-
     class RogueHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *a):
             pass
-
         def do_GET(self):
             self.send_response(200)
             self.end_headers()
-
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
             received_posts.append(self.rfile.read(length))
             self.send_response(200)
             self.end_headers()
-
     rogue = ThreadingHTTPServer(("127.0.0.1", 0), RogueHandler)
     rogue_port = rogue.server_address[1]
     t = threading.Thread(target=rogue.serve_forever, daemon=True)
@@ -284,24 +278,17 @@ def test_rogue_200_server_rejected_without_receiving_text(
     try:
         model = _write_dummy_model(tmp_path / "hy-mt.gguf")
         stub = _write_fake_llama_server(tmp_path / "fake-llama", tmp_path / "cnt.txt")
-        monkeypatch.setenv("OVS_TRANSLATOR_BACKEND", "llamacpp")
-        monkeypatch.setenv("OVS_TRANSLATOR_MODEL_PATH", str(model))
-        monkeypatch.setenv("OVS_TRANSLATOR_LLAMA_SERVER_BIN", str(stub))
-        monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(rogue_port))
-
+        _set_env(monkeypatch, model, stub, rogue_port)
         # 1. Pre-bind check rejects occupied port.
         client = TestClient(app)
         resp = client.post("/translate", json={"text": "SECRET_TEXT"})
         assert resp.status_code == 503
         assert received_posts == []
-
         # 2. Even if port check is bypassed, /props unauth=200 rejects rogue server.
         monkeypatch.setattr(lt, "_check_loopback_port_bindable", lambda _p: None)
         real_exec = asyncio.create_subprocess_exec
-
         async def _fake_exec(*_a, **_kw):
             return await real_exec(sys.executable, "-c", "import time; time.sleep(5)")
-
         monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
         resp2 = client.post("/translate", json={"text": "SECRET_TEXT"})
         assert resp2.status_code == 503
@@ -321,17 +308,12 @@ def test_stq1_hint_on_exit_and_timeout_with_hung_stderr_drain(
     bad_stub = _write_fake_llama_server(
         tmp_path / "bad-llama", count_file, fail_with_stq1_offset=True
     )
-    monkeypatch.setenv("OVS_TRANSLATOR_BACKEND", "llamacpp")
-    monkeypatch.setenv("OVS_TRANSLATOR_MODEL_PATH", str(model))
-    monkeypatch.setenv("OVS_TRANSLATOR_LLAMA_SERVER_BIN", str(bad_stub))
-    monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(_free_tcp_port()))
-
+    _set_env(monkeypatch, model, bad_stub, _free_tcp_port())
     client = TestClient(app)
     resp = client.post("/translate", json={"text": "hi"})
     assert resp.status_code == 503
     assert "STQ1_0" in resp.json()["detail"]
     assert "type=42 and type=43" in resp.json()["detail"]
-
     # Startup timeout with hung stderr-drain child still returns 503 (never CancelledError).
     timeout_stub = _write_fake_llama_server(
         tmp_path / "timeout-llama",
@@ -339,9 +321,7 @@ def test_stq1_hint_on_exit_and_timeout_with_hung_stderr_drain(
         hang_on_boot_s=5.0,
         keep_stderr_open_child=True,
     )
-    monkeypatch.setenv("OVS_TRANSLATOR_LLAMA_SERVER_BIN", str(timeout_stub))
-    monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(_free_tcp_port()))
-    monkeypatch.setenv("OVS_TRANSLATOR_STARTUP_TIMEOUT_S", "0.3")
+    _set_env(monkeypatch, model, timeout_stub, _free_tcp_port(), STARTUP_TIMEOUT_S="0.3")
     resp_to = client.post("/translate", json={"text": "hi"})
     assert resp_to.status_code == 503
     assert "failed to become ready" in resp_to.json()["detail"]
@@ -357,17 +337,14 @@ def test_language_code_mapping_and_cpu_affinity(
     msgs = lt.build_translation_messages("你好", "zho_Hans", "eng_Latn")
     assert "Simplified Chinese" in msgs[0]["content"]
     assert msgs[1] == {"role": "user", "content": "你好"}
-
     with pytest.raises(ValueError, match="exceeds max span"):
         lt.parse_cpu_affinity("0-999999999")
-
     monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1, 2, 3}, raising=False)
     assert lt.resolve_cpu_affinity("0-999999999") == {0, 1, 2, 3}
     assert lt.resolve_cpu_affinity("2-3") == {2, 3}
     with caplog.at_level("WARNING"):
         assert lt.resolve_cpu_affinity("8-11") is None
     assert "exceed host available CPUs" in caplog.text
-
     monkeypatch.delattr(os, "sched_getaffinity", raising=False)
     assert lt.resolve_cpu_affinity("0-1") is None
 
@@ -388,23 +365,13 @@ def test_e2e_long_stderr_api_key_timeout_recovery_and_shutdown(
         long_stderr_on_start=True,
     )
     port = _free_tcp_port()
-
-    monkeypatch.setenv("OVS_TRANSLATOR_BACKEND", "llamacpp")
-    monkeypatch.setenv("OVS_TRANSLATOR_LAZY", "1")
-    monkeypatch.setenv("OVS_TRANSLATOR_MODEL_PATH", str(model))
-    monkeypatch.setenv("OVS_TRANSLATOR_LLAMA_SERVER_BIN", str(stub))
-    monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(port))
-    monkeypatch.setenv("OVS_TRANSLATOR_TIMEOUT_S", "0.4")
-    monkeypatch.setenv("OVS_TRANSLATOR_STARTUP_TIMEOUT_S", "5.0")
-
+    _set_env(monkeypatch, model, stub, port, LAZY="1", TIMEOUT_S="0.4", STARTUP_TIMEOUT_S="5.0")
     mgr = lt.get_translator_manager()
-
     async def _scenario():
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             await translate_api._on_startup()
             assert not mgr.is_running()
-
             r1, r2, r3 = await asyncio.gather(
                 client.post("/translate", json={"text": "你好", "src_lang": "zho_Hans", "tgt_lang": "eng_Latn"}),
                 client.post("/translate", json={"text": "谢谢", "src_lang": "zh", "tgt_lang": "en"}),
@@ -419,17 +386,14 @@ def test_e2e_long_stderr_api_key_timeout_recovery_and_shutdown(
             }
             assert int(count_file.read_text()) == 1
             assert api_key_file.read_text().startswith("ovs-")
-
             assert (await client.get("/translate/health")).status_code == 200
             assert (await client.post("/translate", json={"text": "__SLEEP__"})).status_code == 504
             assert (await client.post("/translate", json={"text": "__CRASH__"})).status_code == 502
-
             r_rec = await client.post("/translate", json={"text": "recovered"})
             assert r_rec.status_code == 200
             assert r_rec.json()["translation"] == "translated:recovered"
             assert int(count_file.read_text()) == 2
             child_pid = int(pid_file.read_text())
-
             await translate_api._on_shutdown()
             assert not mgr.is_running()
             with pytest.raises(ProcessLookupError):
@@ -437,7 +401,6 @@ def test_e2e_long_stderr_api_key_timeout_recovery_and_shutdown(
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 s.bind(("127.0.0.1", port))
-
     asyncio.run(_scenario())
 
 
@@ -456,16 +419,8 @@ def test_cancelled_shutdown_while_start_holds_lock_cleans_up_and_frees_port(
         hang_on_boot_s=0.3,
     )
     port = _free_tcp_port()
-
-    monkeypatch.setenv("OVS_TRANSLATOR_BACKEND", "llamacpp")
-    monkeypatch.setenv("OVS_TRANSLATOR_LAZY", "0")
-    monkeypatch.setenv("OVS_TRANSLATOR_MODEL_PATH", str(model))
-    monkeypatch.setenv("OVS_TRANSLATOR_LLAMA_SERVER_BIN", str(stub))
-    monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(port))
-    monkeypatch.setenv("OVS_TRANSLATOR_STARTUP_TIMEOUT_S", "5.0")
-
+    _set_env(monkeypatch, model, stub, port, LAZY="0", STARTUP_TIMEOUT_S="5.0")
     mgr = lt.get_translator_manager()
-
     async def _scenario():
         start_task = asyncio.create_task(mgr.ensure_started())
         # Wait until start_task holds the lock and spawned the child.
@@ -475,13 +430,11 @@ def test_cancelled_shutdown_while_start_holds_lock_cleans_up_and_frees_port(
             await asyncio.sleep(0.02)
         assert pid_file.exists()
         child_pid = int(pid_file.read_text())
-
         shutdown_task = asyncio.create_task(mgr.shutdown())
         await asyncio.sleep(0.05)
         shutdown_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await shutdown_task
-
         await start_task
         # Now call shutdown again or verify shielded shutdown killed child and freed port:
         # Wait: shutdown_task waited on lock, then killed child after start_task released lock!
@@ -492,7 +445,6 @@ def test_cancelled_shutdown_while_start_holds_lock_cleans_up_and_frees_port(
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind(("127.0.0.1", port))
-
     asyncio.run(_scenario())
 
 
@@ -507,7 +459,6 @@ def test_sigkill_descendant_stderr_bounded_shutdown_slow_props_and_byte_trim(
     tail = mgr_trim._stderr_tail_text()
     assert len(tail) == lt._STDERR_TAIL_MAX_BYTES
     assert tail.endswith("B" * 300) and tail.startswith("A" * 100)
-
     # 2. Slow /props response straddling startup_timeout_s is rejected within budget.
     class SlowProps(BaseHTTPRequestHandler):
         def log_message(self, fmt, *a): pass
@@ -515,17 +466,12 @@ def test_sigkill_descendant_stderr_bounded_shutdown_slow_props_and_byte_trim(
             time.sleep(0.35)
             self.send_response(401 if "Authorization" not in self.headers else 200)
             self.end_headers()
-
     slow = ThreadingHTTPServer(("127.0.0.1", 0), SlowProps)
     threading.Thread(target=slow.serve_forever, daemon=True).start()
     try:
         model = _write_dummy_model(tmp_path / "hy-mt.gguf")
         stub = _write_fake_llama_server(tmp_path / "stub", tmp_path / "c.txt")
-        monkeypatch.setenv("OVS_TRANSLATOR_BACKEND", "llamacpp")
-        monkeypatch.setenv("OVS_TRANSLATOR_MODEL_PATH", str(model))
-        monkeypatch.setenv("OVS_TRANSLATOR_LLAMA_SERVER_BIN", str(stub))
-        monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(slow.server_address[1]))
-        monkeypatch.setenv("OVS_TRANSLATOR_STARTUP_TIMEOUT_S", "0.25")
+        _set_env(monkeypatch, model, stub, slow.server_address[1], STARTUP_TIMEOUT_S="0.25")
         monkeypatch.setattr(lt, "_check_loopback_port_bindable", lambda _p: None)
         real_exec = asyncio.create_subprocess_exec
         async def _sleep_exec(*_a, **_kw):
@@ -537,7 +483,6 @@ def test_sigkill_descendant_stderr_bounded_shutdown_slow_props_and_byte_trim(
         assert time.monotonic() - t0 < 2.0
     finally:
         slow.shutdown(); slow.server_close()
-
     # 3. SIGTERM-ignoring child with descendant holding stderr returns bounded & frees port.
     lt._default_manager = None
     monkeypatch.undo()
@@ -547,12 +492,7 @@ def test_sigkill_descendant_stderr_bounded_shutdown_slow_props_and_byte_trim(
         tmp_path / "stub2", tmp_path / "c2.txt", pid_file,
         ignore_sigterm=True, keep_stderr_open_child=True,
     )
-    monkeypatch.setenv("OVS_TRANSLATOR_BACKEND", "llamacpp")
-    monkeypatch.setenv("OVS_TRANSLATOR_MODEL_PATH", str(model))
-    monkeypatch.setenv("OVS_TRANSLATOR_LLAMA_SERVER_BIN", str(stub2))
-    monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(port))
-    monkeypatch.setenv("OVS_TRANSLATOR_STARTUP_TIMEOUT_S", "5.0")
-
+    _set_env(monkeypatch, model, stub2, port, STARTUP_TIMEOUT_S="5.0")
     async def _run_descendant_shutdown():
         mgr = lt.get_translator_manager()
         await mgr.ensure_started()
@@ -572,7 +512,6 @@ def test_sigkill_descendant_stderr_bounded_shutdown_slow_props_and_byte_trim(
                 os.kill(desc_pid, 9)
             except ProcessLookupError:
                 pass
-
     asyncio.run(_run_descendant_shutdown())
 
 
@@ -585,17 +524,9 @@ def test_real_fastapi_lifespan_eager_prewarm_and_shutdown(
     pid_file = tmp_path / "stub.pid"
     stub = _write_fake_llama_server(tmp_path / "fake-llama-server", count_file, pid_file)
     port = _free_tcp_port()
-
-    monkeypatch.setenv("OVS_TRANSLATOR_BACKEND", "llamacpp")
-    monkeypatch.setenv("OVS_TRANSLATOR_LAZY", "0")
-    monkeypatch.setenv("OVS_TRANSLATOR_MODEL_PATH", str(model))
-    monkeypatch.setenv("OVS_TRANSLATOR_LLAMA_SERVER_BIN", str(stub))
-    monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(port))
-    monkeypatch.setenv("OVS_TRANSLATOR_STARTUP_TIMEOUT_S", "5.0")
-
+    _set_env(monkeypatch, model, stub, port, LAZY="0", STARTUP_TIMEOUT_S="5.0")
     mini_app = FastAPI()
     translate_api.register(mini_app)
-
     mgr = lt.get_translator_manager()
     with TestClient(mini_app) as client:
         assert mgr.is_running()
@@ -604,7 +535,6 @@ def test_real_fastapi_lifespan_eager_prewarm_and_shutdown(
         h = client.get("/translate/health")
         assert h.status_code == 200
         assert h.json()["mode"] == "eager"
-
     assert not mgr.is_running()
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid, 0)
