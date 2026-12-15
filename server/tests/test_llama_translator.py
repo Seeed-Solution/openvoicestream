@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import errno
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import socket
 import subprocess
 import sys
 import textwrap
+import threading
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -37,12 +39,16 @@ def _write_fake_llama_server(
     count_file: Path,
     pid_file: Path | None = None,
     *,
+    api_key_file: Path | None = None,
     ignore_sigterm: bool = False,
     long_stderr_on_start: bool = False,
     fail_with_stq1_offset: bool = False,
+    hang_on_boot_s: float = 0.0,
+    keep_stderr_open_child: bool = False,
 ) -> Path:
     """Write a real executable Python HTTP stub mimicking llama-server CLI + API."""
     pid_line = f"Path({str(pid_file)!r}).write_text(str(os.getpid()))" if pid_file else ""
+    key_line = f"Path({str(api_key_file)!r}).write_text(args.api_key)" if api_key_file else ""
     sig_line = (
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)"
         if ignore_sigterm
@@ -59,6 +65,13 @@ def _write_fake_llama_server(
         if fail_with_stq1_offset
         else ""
     )
+    boot_sleep = f"time.sleep({hang_on_boot_s})" if hang_on_boot_s > 0 else ""
+    # Child sleeper inherits stderr FD if keep_stderr_open_child=True to test hung drain cleanup.
+    leak_child = (
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])"
+        if keep_stderr_open_child
+        else ""
+    )
     code = textwrap.dedent(
         f"""\
         #!{sys.executable}
@@ -68,6 +81,7 @@ def _write_fake_llama_server(
         import os
         from pathlib import Path
         import signal
+        import subprocess
         import sys
         import time
 
@@ -86,9 +100,12 @@ def _write_fake_llama_server(
 
         assert args.host == "127.0.0.1", f"unexpected host {{args.host}}"
         {pid_line}
+        {key_line}
         {sig_line}
+        {leak_child}
         {stderr_line}
         {fail_line}
+        {boot_sleep}
 
         count_path = Path({str(count_file)!r})
         prev = int(count_path.read_text()) if count_path.exists() else 0
@@ -108,10 +125,19 @@ def _write_fake_llama_server(
                 return True
 
             def do_GET(self):
-                if not self._authorized():
-                    return
+                # Mirror real llama-server: /v1/models is unauthenticated, /props enforces --api-key.
                 if self.path == "/v1/models":
                     body = json.dumps({{"data": [{{"id": "hy-mt"}}]}}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/props":
+                    if not self._authorized():
+                        return
+                    body = json.dumps({{"default_generation_settings": {{}}}}).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
@@ -174,10 +200,10 @@ def _reset_translator_singleton(monkeypatch: pytest.MonkeyPatch):
     lt._default_manager = None
 
 
-def test_cold_import_without_httpx_in_subprocess():
+def test_cold_import_and_disabled_translate_without_httpx():
     code = textwrap.dedent(
         """
-        import sys
+        import asyncio, sys
         class BlockHttpx:
             def find_spec(self, fullname, path, target=None):
                 if fullname == "httpx" or fullname.startswith("httpx."):
@@ -186,7 +212,13 @@ def test_cold_import_without_httpx_in_subprocess():
         sys.meta_path.insert(0, BlockHttpx())
         import server.core.llama_translator as lt
         import server.api.translate as tr
-        assert lt.LlamaTranslatorConfig.from_env().backend == "none"
+        mgr = lt.get_translator_manager()
+        try:
+            asyncio.run(mgr.translate("hi"))
+        except lt.TranslatorDisabledError:
+            pass
+        else:
+            raise AssertionError("expected TranslatorDisabledError")
         """
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
@@ -244,7 +276,6 @@ def test_missing_httpx_and_exec_oserror_map_to_503(
     assert resp.status_code == 503
     assert "httpx" in resp.json()["detail"]
 
-    # Restore httpx and simulate ENOEXEC (errno 8) on create_subprocess_exec -> 503.
     monkeypatch.delitem(sys.modules, "httpx", raising=False)
     monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(_free_tcp_port()))
 
@@ -257,38 +288,94 @@ def test_missing_httpx_and_exec_oserror_map_to_503(
     assert "Failed to launch llama-server" in resp_os.json()["detail"]
 
 
-def test_port_conflict_and_stq1_hint_fail_closed(
+def test_rogue_200_server_rejected_without_receiving_text(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    received_posts: list[bytes] = []
+
+    class RogueHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            received_posts.append(self.rfile.read(length))
+            self.send_response(200)
+            self.end_headers()
+
+    rogue = ThreadingHTTPServer(("127.0.0.1", 0), RogueHandler)
+    rogue_port = rogue.server_address[1]
+    t = threading.Thread(target=rogue.serve_forever, daemon=True)
+    t.start()
+    try:
+        model = _write_dummy_model(tmp_path / "hy-mt.gguf")
+        stub = _write_fake_llama_server(tmp_path / "fake-llama", tmp_path / "cnt.txt")
+        monkeypatch.setenv("OVS_TRANSLATOR_BACKEND", "llamacpp")
+        monkeypatch.setenv("OVS_TRANSLATOR_MODEL_PATH", str(model))
+        monkeypatch.setenv("OVS_TRANSLATOR_LLAMA_SERVER_BIN", str(stub))
+        monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(rogue_port))
+
+        # 1. Pre-bind check rejects occupied port.
+        client = TestClient(app)
+        resp = client.post("/translate", json={"text": "SECRET_TEXT"})
+        assert resp.status_code == 503
+        assert received_posts == []
+
+        # 2. Even if port check is bypassed, /props unauth=200 rejects rogue server.
+        monkeypatch.setattr(lt, "_check_loopback_port_bindable", lambda _p: None)
+        real_exec = asyncio.create_subprocess_exec
+
+        async def _fake_exec(*_a, **_kw):
+            return await real_exec(sys.executable, "-c", "import time; time.sleep(5)")
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+        resp2 = client.post("/translate", json={"text": "SECRET_TEXT"})
+        assert resp2.status_code == 503
+        assert "another service" in resp2.json()["detail"]
+        assert received_posts == []
+    finally:
+        rogue.shutdown()
+        rogue.server_close()
+
+
+def test_stq1_hint_on_exit_and_timeout_with_hung_stderr_drain(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ):
     model = _write_dummy_model(tmp_path / "hy-mt.gguf")
     count_file = tmp_path / "cnt.txt"
-    stub = _write_fake_llama_server(tmp_path / "fake-llama", count_file)
-
-    monkeypatch.setenv("OVS_TRANSLATOR_BACKEND", "llamacpp")
-    monkeypatch.setenv("OVS_TRANSLATOR_MODEL_PATH", str(model))
-    monkeypatch.setenv("OVS_TRANSLATOR_LLAMA_SERVER_BIN", str(stub))
-
-    client = TestClient(app)
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
-        occupied.bind(("127.0.0.1", 0))
-        occupied.listen(1)
-        monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(occupied.getsockname()[1]))
-        resp_busy = client.post("/translate", json={"text": "hi"})
-        assert resp_busy.status_code == 503
-        assert "unavailable" in resp_busy.json()["detail"]
-        assert not count_file.exists()
-
-    # Premature exit with GGUF offset mismatch surfaces STQ1_0 42 vs 43 hint.
     bad_stub = _write_fake_llama_server(
         tmp_path / "bad-llama", count_file, fail_with_stq1_offset=True
     )
+    monkeypatch.setenv("OVS_TRANSLATOR_BACKEND", "llamacpp")
+    monkeypatch.setenv("OVS_TRANSLATOR_MODEL_PATH", str(model))
     monkeypatch.setenv("OVS_TRANSLATOR_LLAMA_SERVER_BIN", str(bad_stub))
     monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(_free_tcp_port()))
-    resp_stq1 = client.post("/translate", json={"text": "hi"})
-    assert resp_stq1.status_code == 503
-    assert "STQ1_0" in resp_stq1.json()["detail"]
-    assert "type=42 and type=43" in resp_stq1.json()["detail"]
+
+    client = TestClient(app)
+    resp = client.post("/translate", json={"text": "hi"})
+    assert resp.status_code == 503
+    assert "STQ1_0" in resp.json()["detail"]
+    assert "type=42 and type=43" in resp.json()["detail"]
+
+    # Startup timeout with hung stderr-drain child still returns 503 (never CancelledError).
+    timeout_stub = _write_fake_llama_server(
+        tmp_path / "timeout-llama",
+        count_file,
+        hang_on_boot_s=5.0,
+        keep_stderr_open_child=True,
+    )
+    monkeypatch.setenv("OVS_TRANSLATOR_LLAMA_SERVER_BIN", str(timeout_stub))
+    monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(_free_tcp_port()))
+    monkeypatch.setenv("OVS_TRANSLATOR_STARTUP_TIMEOUT_S", "0.3")
+    resp_to = client.post("/translate", json={"text": "hi"})
+    assert resp_to.status_code == 503
+    assert "failed to become ready" in resp_to.json()["detail"]
 
 
 def test_language_code_mapping_and_cpu_affinity(
@@ -308,7 +395,6 @@ def test_language_code_mapping_and_cpu_affinity(
     monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1, 2, 3}, raising=False)
     assert lt.resolve_cpu_affinity("0-999999999") == {0, 1, 2, 3}
     assert lt.resolve_cpu_affinity("2-3") == {2, 3}
-
     with caplog.at_level("WARNING"):
         assert lt.resolve_cpu_affinity("8-11") is None
     assert "exceed host available CPUs" in caplog.text
@@ -324,10 +410,12 @@ def test_e2e_long_stderr_api_key_timeout_recovery_and_shutdown(
     model = _write_dummy_model(tmp_path / "hy-mt.gguf")
     count_file = tmp_path / "spawn_count.txt"
     pid_file = tmp_path / "stub.pid"
+    api_key_file = tmp_path / "api_key.txt"
     stub = _write_fake_llama_server(
         tmp_path / "fake-llama-server",
         count_file,
         pid_file,
+        api_key_file=api_key_file,
         long_stderr_on_start=True,
     )
     port = _free_tcp_port()
@@ -355,6 +443,7 @@ def test_e2e_long_stderr_api_key_timeout_recovery_and_shutdown(
             )
             assert [r.status_code for r in (r1, r2, r3)] == [200, 200, 200]
             assert int(count_file.read_text()) == 1
+            assert api_key_file.read_text().startswith("ovs-")
 
             assert (await client.get("/translate/health")).status_code == 200
             assert (await client.post("/translate", json={"text": "__SLEEP__"})).status_code == 504
@@ -377,7 +466,7 @@ def test_e2e_long_stderr_api_key_timeout_recovery_and_shutdown(
     asyncio.run(_scenario())
 
 
-def test_cancelled_cleanup_kills_sigterm_ignoring_child(
+def test_cancelled_shutdown_while_start_holds_lock_cleans_up_and_frees_port(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ):
@@ -385,10 +474,11 @@ def test_cancelled_cleanup_kills_sigterm_ignoring_child(
     count_file = tmp_path / "spawn_count.txt"
     pid_file = tmp_path / "stub.pid"
     stub = _write_fake_llama_server(
-        tmp_path / "stub-sigterm-ign",
+        tmp_path / "stub-delayed",
         count_file,
         pid_file,
         ignore_sigterm=True,
+        hang_on_boot_s=0.3,
     )
     port = _free_tcp_port()
 
@@ -402,7 +492,13 @@ def test_cancelled_cleanup_kills_sigterm_ignoring_child(
     mgr = lt.get_translator_manager()
 
     async def _scenario():
-        await mgr.ensure_started()
+        start_task = asyncio.create_task(mgr.ensure_started())
+        # Wait until start_task holds the lock and spawned the child.
+        for _ in range(50):
+            if pid_file.exists():
+                break
+            await asyncio.sleep(0.02)
+        assert pid_file.exists()
         child_pid = int(pid_file.read_text())
 
         shutdown_task = asyncio.create_task(mgr.shutdown())
@@ -411,10 +507,16 @@ def test_cancelled_cleanup_kills_sigterm_ignoring_child(
         with pytest.raises(asyncio.CancelledError):
             await shutdown_task
 
+        await start_task
+        # Now call shutdown again or verify shielded shutdown killed child and freed port:
+        # Wait: shutdown_task waited on lock, then killed child after start_task released lock!
         assert not mgr.is_running()
         assert mgr._client is None
         with pytest.raises(ProcessLookupError):
             os.kill(child_pid, 0)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("127.0.0.1", port))
 
     asyncio.run(_scenario())
 

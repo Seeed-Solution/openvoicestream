@@ -2,10 +2,10 @@
 
 Manages a loopback-only ``llama-server`` subprocess with:
 - Fail-closed default (``OVS_TRANSLATOR_BACKEND=none``)
-- Lazy import of ``httpx`` so OVS starts even without ``httpx`` when disabled
+- Lazy import of ``httpx`` after config validation
 - Lazy startup on first ``/translate`` request (or eager via ``OVS_TRANSLATOR_LAZY=0``)
 - Strict single-flight mutual exclusion via ``asyncio.Lock``
-- Port availability pre-check (``socket.bind``) and per-instance ``--api-key`` auth
+- Port availability pre-check (``socket.bind``) and per-instance ``--api-key`` auth on ``/props``
 - Post-spawn ``os.sched_setaffinity(proc.pid, ...)`` with graceful fallback
 - Chunked ``stderr`` draining (immune to >64 KiB lines) and cancellation-safe teardown
 """
@@ -23,7 +23,7 @@ import secrets
 import shutil
 import socket
 import time
-from typing import Any, Mapping, Optional
+from typing import Any, Coroutine, Mapping, Optional
 
 from server.core.env_helpers import env_float, env_int, truthy
 
@@ -343,8 +343,8 @@ def _check_loopback_port_bindable(port: int) -> None:
         ) from exc
 
 
-def _format_startup_failure(returncode: int, stderr_tail: str) -> str:
-    msg = f"llama-server exited prematurely with code {returncode}"
+def _format_startup_error(prefix: str, stderr_tail: str) -> str:
+    msg = prefix
     if stderr_tail:
         msg = f"{msg}: {stderr_tail}"
         if "has offset" in stderr_tail and "expected" in stderr_tail:
@@ -355,41 +355,41 @@ def _format_startup_failure(returncode: int, stderr_tail: str) -> str:
     return msg
 
 
-async def _terminate_proc_shielded(proc: asyncio.subprocess.Process) -> None:
-    """Terminate ``proc`` (SIGTERM -> wait -> SIGKILL -> wait), immune to outer cancellation."""
+async def _run_shielded(coro: Coroutine[Any, Any, Any]) -> Any:
+    """Run ``coro`` in a shielded task; wait for completion before re-raising outer cancel."""
+    task = asyncio.create_task(coro)
     saved_cancel: Optional[asyncio.CancelledError] = None
-    if proc.returncode is None:
+    while not task.done():
         try:
-            proc.terminate()
-        except ProcessLookupError:
-            return
-        deadline = time.monotonic() + 5.0
-        while proc.returncode is None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=remaining)
-            except asyncio.TimeoutError:
-                break
-            except asyncio.CancelledError as exc:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            if saved_cancel is None:
                 saved_cancel = exc
-                break
-
-        if proc.returncode is None:
-            logger.warning("llama-server did not exit on SIGTERM; sending SIGKILL")
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            while proc.returncode is None:
-                try:
-                    await asyncio.shield(proc.wait())
-                except asyncio.CancelledError as exc:
-                    saved_cancel = exc
-
+    result = await task
     if saved_cancel is not None:
         raise saved_cancel
+    return result
+
+
+async def _probe_props_authenticated(
+    client: Any,
+    auth_headers: Mapping[str, str],
+    *,
+    timeout: float = 1.0,
+) -> tuple[bool, str]:
+    """Verify ``/props`` rejects unauthenticated calls (401/403) and accepts ours (200)."""
+    unauth = await client.get("/props", timeout=timeout)
+    if unauth.status_code == 200:
+        raise TranslatorUnavailableError(
+            "Unexpected unauthenticated HTTP 200 on /props; port may belong to another service"
+        )
+    if unauth.status_code not in (401, 403):
+        return False, f"unauth HTTP {unauth.status_code}"
+
+    authed = await client.get("/props", headers=auth_headers, timeout=timeout)
+    if authed.status_code == 200:
+        return True, "ok"
+    return False, f"auth HTTP {authed.status_code}"
 
 
 class LlamaTranslatorManager:
@@ -400,6 +400,7 @@ class LlamaTranslatorManager:
         self._lock: Optional[asyncio.Lock] = None
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._client: Optional[Any] = None
+        self._auth_headers: dict[str, str] = {}
         self._stderr_task: Optional[asyncio.Task[None]] = None
         self._stderr_chunks: deque[bytes] = deque()
         self._stderr_bytes: int = 0
@@ -449,46 +450,45 @@ class LlamaTranslatorManager:
         except Exception:
             logger.debug("llama-server stderr drain stopped", exc_info=True)
 
+    async def _terminate_proc(self, proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is not None:
+            return
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            logger.warning("llama-server did not exit on SIGTERM; sending SIGKILL")
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                return
+            await proc.wait()
+
     async def _cleanup_resources(
         self,
         proc: Optional[asyncio.subprocess.Process],
         client: Optional[Any],
         stderr_task: Optional[asyncio.Task[None]],
     ) -> None:
-        """Terminate process first, then reap stderr task, and always close client."""
-        saved_cancel: Optional[asyncio.CancelledError] = None
+        """Terminate process first, drain/reap stderr task, and close client once."""
         try:
             if proc is not None:
-                try:
-                    await _terminate_proc_shielded(proc)
-                except asyncio.CancelledError as exc:
-                    saved_cancel = exc
-
+                await self._terminate_proc(proc)
             if stderr_task is not None:
-                stderr_task.cancel()
-                while not stderr_task.done():
-                    try:
-                        await asyncio.shield(stderr_task)
-                    except asyncio.CancelledError as exc:
-                        if saved_cancel is None:
-                            saved_cancel = exc
-                        break
-                    except Exception:
-                        break
+                try:
+                    await asyncio.wait_for(asyncio.shield(stderr_task), timeout=0.5)
+                except asyncio.TimeoutError:
+                    stderr_task.cancel()
+                await asyncio.gather(stderr_task, return_exceptions=True)
         finally:
             if client is not None:
-                while True:
-                    try:
-                        await asyncio.shield(client.aclose())
-                        break
-                    except asyncio.CancelledError as exc:
-                        saved_cancel = exc
-                    except Exception:
-                        logger.debug("llama-server httpx client close failed", exc_info=True)
-                        break
-
-        if saved_cancel is not None:
-            raise saved_cancel
+                try:
+                    await client.aclose()
+                except Exception:
+                    logger.debug("llama-server httpx client close failed", exc_info=True)
 
     async def _reset_state_locked(self) -> None:
         proc = self._proc
@@ -496,51 +496,61 @@ class LlamaTranslatorManager:
         stderr_task = self._stderr_task
         self._proc = None
         self._client = None
+        self._auth_headers = {}
         self._stderr_task = None
         self._active_config = None
         await self._cleanup_resources(proc, client, stderr_task)
 
     async def _cleanup_if_dead_instance(self, proc: asyncio.subprocess.Process) -> None:
-        async with self._get_lock():
-            if self._proc is proc and proc.returncode is not None:
-                await self._reset_state_locked()
+        async def _inner() -> None:
+            async with self._get_lock():
+                if self._proc is proc and proc.returncode is not None:
+                    await self._reset_state_locked()
+
+        await _run_shielded(_inner())
 
     async def _wait_until_ready(
         self,
         proc: asyncio.subprocess.Process,
         client: Any,
+        auth_headers: Mapping[str, str],
         httpx_mod: Any,
         cfg: LlamaTranslatorConfig,
-    ) -> None:
+    ) -> str:
+        """Poll ``/props`` until ready; returns failure reason string if not ready."""
         deadline = time.monotonic() + cfg.startup_timeout_s
-        last_err: Optional[str] = None
+        last_err = "not ready"
         while time.monotonic() < deadline:
             if proc.returncode is not None:
-                raise TranslatorUnavailableError(
-                    _format_startup_failure(proc.returncode, self._stderr_tail_text())
-                )
+                return f"llama-server exited prematurely with code {proc.returncode}"
             try:
-                resp = await client.get("/v1/models", timeout=1.0)
-                if resp.status_code == 200 and proc.returncode is None:
-                    return
-                last_err = f"HTTP {resp.status_code}"
+                ok, detail = await _probe_props_authenticated(
+                    client, auth_headers, timeout=1.0
+                )
+                if ok and proc.returncode is None:
+                    return ""
+                last_err = detail
+            except TranslatorUnavailableError as exc:
+                return str(exc)
             except httpx_mod.HTTPError as exc:
                 last_err = str(exc)
             await asyncio.sleep(0.1)
 
-        raise TranslatorUnavailableError(
-            f"llama-server failed to become ready within {cfg.startup_timeout_s}s ({last_err})"
-        )
+        if proc.returncode is not None:
+            return f"llama-server exited prematurely with code {proc.returncode}"
+        return f"llama-server failed to become ready within {cfg.startup_timeout_s}s ({last_err})"
 
-    async def ensure_started(self) -> tuple[LlamaTranslatorConfig, asyncio.subprocess.Process, Any]:
-        """Ensure ``llama-server`` is running and ready; return ``(cfg, proc, client)``."""
+    async def ensure_started(
+        self,
+    ) -> tuple[LlamaTranslatorConfig, asyncio.subprocess.Process, Any, dict[str, str], Any]:
+        """Ensure ``llama-server`` is running and ready."""
         cfg = self.current_config()
         cfg.validate()
         httpx_mod = _import_httpx()
 
         if self.is_running() and self._client is not None and self._active_config == cfg:
             assert self._proc is not None
-            return cfg, self._proc, self._client
+            return cfg, self._proc, self._client, dict(self._auth_headers), httpx_mod
 
         async with self._get_lock():
             cfg = self.current_config()
@@ -548,16 +558,17 @@ class LlamaTranslatorManager:
             httpx_mod = _import_httpx()
             if self.is_running() and self._client is not None and self._active_config == cfg:
                 assert self._proc is not None
-                return cfg, self._proc, self._client
+                return cfg, self._proc, self._client, dict(self._auth_headers), httpx_mod
 
-            await self._reset_state_locked()
+            await _run_shielded(self._reset_state_locked())
             self._stderr_chunks.clear()
             self._stderr_bytes = 0
 
             _check_loopback_port_bindable(cfg.port)
 
             effective_cpus = resolve_cpu_affinity(cfg.cpu_affinity)
-            api_key = secrets.token_urlsafe(24)
+            api_key = f"ovs-{secrets.token_hex(24)}"
+            auth_headers = {"Authorization": f"Bearer {api_key}"}
             cmd = [
                 cfg.llama_server_bin,
                 "-m", cfg.model_path,
@@ -609,25 +620,35 @@ class LlamaTranslatorManager:
                 stderr_task = asyncio.create_task(self._drain_stderr(proc.stderr))
                 client = httpx_mod.AsyncClient(
                     base_url=cfg.base_url,
-                    headers={"Authorization": f"Bearer {api_key}"},
                     timeout=httpx_mod.Timeout(cfg.timeout_s),
                     trust_env=False,
                 )
-                await self._wait_until_ready(proc, client, httpx_mod, cfg)
+                failure_reason = await self._wait_until_ready(
+                    proc, client, auth_headers, httpx_mod, cfg
+                )
+                if failure_reason:
+                    await _run_shielded(self._cleanup_resources(proc, client, stderr_task))
+                    proc = None
+                    client = None
+                    stderr_task = None
+                    raise TranslatorUnavailableError(
+                        _format_startup_error(failure_reason, self._stderr_tail_text())
+                    )
             except BaseException as exc:
-                await self._cleanup_resources(proc, client, stderr_task)
+                if proc is not None or client is not None or stderr_task is not None:
+                    await _run_shielded(self._cleanup_resources(proc, client, stderr_task))
                 if isinstance(exc, OSError) and not isinstance(exc, TranslatorError):
                     raise TranslatorUnavailableError(
                         f"Translator OS error during startup: {exc}"
                     ) from exc
                 raise
 
-            # Publish only after readiness succeeds.
             self._proc = proc
             self._stderr_task = stderr_task
             self._client = client
+            self._auth_headers = auth_headers
             self._active_config = cfg
-            return cfg, proc, client
+            return cfg, proc, client, dict(auth_headers), httpx_mod
 
     async def translate(
         self,
@@ -636,8 +657,7 @@ class LlamaTranslatorManager:
         tgt_lang: str = "eng_Latn",
     ) -> tuple[str, str]:
         """Translate ``text`` and return ``(translated_text, model_name)``."""
-        httpx_mod = _import_httpx()
-        cfg, proc, client = await self.ensure_started()
+        cfg, proc, client, auth_headers, httpx_mod = await self.ensure_started()
 
         payload = {
             "model": cfg.model_name,
@@ -650,6 +670,7 @@ class LlamaTranslatorManager:
             resp = await client.post(
                 "/v1/chat/completions",
                 json=payload,
+                headers=auth_headers,
                 timeout=httpx_mod.Timeout(cfg.timeout_s),
             )
         except httpx_mod.TimeoutException as exc:
@@ -687,6 +708,7 @@ class LlamaTranslatorManager:
 
         proc = self._proc
         client = self._client
+        auth_headers = dict(self._auth_headers)
         if proc is None or proc.returncode is not None or client is None:
             if proc is not None and proc.returncode is not None:
                 await self._cleanup_if_dead_instance(proc)
@@ -701,15 +723,15 @@ class LlamaTranslatorManager:
             raise TranslatorUnavailableError("llama-server is not running")
 
         try:
-            resp = await client.get("/v1/models", timeout=2.0)
+            ok, detail = await _probe_props_authenticated(client, auth_headers, timeout=2.0)
+        except TranslatorUnavailableError:
+            raise
         except httpx_mod.HTTPError as exc:
             if proc.returncode is not None:
                 await self._cleanup_if_dead_instance(proc)
             raise TranslatorUpstreamError(f"llama-server health probe failed: {exc}") from exc
-        if resp.status_code != 200:
-            raise TranslatorUpstreamError(
-                f"llama-server health probe returned HTTP {resp.status_code}"
-            )
+        if not ok:
+            raise TranslatorUpstreamError(f"llama-server health probe failed ({detail})")
         return {
             "status": "ok",
             "backend": "llamacpp",
@@ -720,8 +742,11 @@ class LlamaTranslatorManager:
 
     async def shutdown(self) -> None:
         """Terminate ``llama-server`` cleanly and release HTTP client resources."""
-        async with self._get_lock():
-            await self._reset_state_locked()
+        async def _inner() -> None:
+            async with self._get_lock():
+                await self._reset_state_locked()
+
+        await _run_shielded(_inner())
 
 
 _default_manager: Optional[LlamaTranslatorManager] = None
