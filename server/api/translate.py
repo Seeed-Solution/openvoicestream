@@ -59,13 +59,17 @@ async def translate(
     text = req.text.strip()
     if not text:
         raise HTTPException(status_code=400, detail="Empty text")
+    src_lang = req.src_lang.strip()
+    tgt_lang = req.tgt_lang.strip()
+    if not src_lang or not tgt_lang:
+        raise HTTPException(status_code=400, detail="Empty src_lang or tgt_lang")
 
     manager = get_translator_manager()
     try:
         translated, model_name = await manager.translate(
             text=text,
-            src_lang=req.src_lang,
-            tgt_lang=req.tgt_lang,
+            src_lang=src_lang,
+            tgt_lang=tgt_lang,
         )
     except (TranslatorDisabledError, TranslatorUnavailableError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -76,8 +80,8 @@ async def translate(
 
     return TranslateResponse(
         translation=translated,
-        src_lang=req.src_lang,
-        tgt_lang=req.tgt_lang,
+        src_lang=src_lang,
+        tgt_lang=tgt_lang,
         model=model_name,
     )
 
