@@ -142,6 +142,12 @@ def _write_fake_llama_server(
     return script_path
 
 
+def _assert_port_reusable(port: int) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", port))
+
+
 def _set_env(monkeypatch: pytest.MonkeyPatch, model: Path, bin_path: Path, port: int | None = None, **extra: str) -> None:
     monkeypatch.setenv("OVS_TRANSLATOR_BACKEND", "llamacpp")
     monkeypatch.setenv("OVS_TRANSLATOR_MODEL_PATH", str(model))
@@ -357,13 +363,7 @@ def test_e2e_long_stderr_api_key_timeout_recovery_and_shutdown(
     count_file = tmp_path / "spawn_count.txt"
     pid_file = tmp_path / "stub.pid"
     api_key_file = tmp_path / "api_key.txt"
-    stub = _write_fake_llama_server(
-        tmp_path / "fake-llama-server",
-        count_file,
-        pid_file,
-        api_key_file=api_key_file,
-        long_stderr_on_start=True,
-    )
+    stub = _write_fake_llama_server(tmp_path / "fake-llama-server", count_file, pid_file, api_key_file=api_key_file, long_stderr_on_start=True)
     port = _free_tcp_port()
     _set_env(monkeypatch, model, stub, port, LAZY="1", TIMEOUT_S="0.4", STARTUP_TIMEOUT_S="5.0")
     mgr = lt.get_translator_manager()
@@ -398,9 +398,7 @@ def test_e2e_long_stderr_api_key_timeout_recovery_and_shutdown(
             assert not mgr.is_running()
             with pytest.raises(ProcessLookupError):
                 os.kill(child_pid, 0)
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s.bind(("127.0.0.1", port))
+            _assert_port_reusable(port)
     asyncio.run(_scenario())
 
 
@@ -411,13 +409,7 @@ def test_cancelled_shutdown_while_start_holds_lock_cleans_up_and_frees_port(
     model = _write_dummy_model(tmp_path / "hy-mt.gguf")
     count_file = tmp_path / "spawn_count.txt"
     pid_file = tmp_path / "stub.pid"
-    stub = _write_fake_llama_server(
-        tmp_path / "stub-delayed",
-        count_file,
-        pid_file,
-        ignore_sigterm=True,
-        hang_on_boot_s=0.3,
-    )
+    stub = _write_fake_llama_server(tmp_path / "stub-delayed", count_file, pid_file, ignore_sigterm=True, hang_on_boot_s=0.3)
     port = _free_tcp_port()
     _set_env(monkeypatch, model, stub, port, LAZY="0", STARTUP_TIMEOUT_S="5.0")
     mgr = lt.get_translator_manager()
@@ -442,9 +434,7 @@ def test_cancelled_shutdown_while_start_holds_lock_cleans_up_and_frees_port(
         assert mgr._client is None
         with pytest.raises(ProcessLookupError):
             os.kill(child_pid, 0)
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(("127.0.0.1", port))
+        _assert_port_reusable(port)
     asyncio.run(_scenario())
 
 
@@ -488,10 +478,7 @@ def test_sigkill_descendant_stderr_bounded_shutdown_slow_props_and_byte_trim(
     monkeypatch.undo()
     pid_file = tmp_path / "sigkill.pid"
     port = _free_tcp_port()
-    stub2 = _write_fake_llama_server(
-        tmp_path / "stub2", tmp_path / "c2.txt", pid_file,
-        ignore_sigterm=True, keep_stderr_open_child=True,
-    )
+    stub2 = _write_fake_llama_server(tmp_path / "stub2", tmp_path / "c2.txt", pid_file, ignore_sigterm=True, keep_stderr_open_child=True)
     _set_env(monkeypatch, model, stub2, port, STARTUP_TIMEOUT_S="5.0")
     async def _run_descendant_shutdown():
         mgr = lt.get_translator_manager()
@@ -504,14 +491,10 @@ def test_sigkill_descendant_stderr_bounded_shutdown_slow_props_and_byte_trim(
             assert time.monotonic() - t_sd < 9.0
             with pytest.raises(ProcessLookupError):
                 os.kill(child_pid, 0)
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s.bind(("127.0.0.1", port))
+            _assert_port_reusable(port)
         finally:
-            try:
-                os.kill(desc_pid, 9)
-            except ProcessLookupError:
-                pass
+            try: os.kill(desc_pid, 9)
+            except ProcessLookupError: pass
     asyncio.run(_run_descendant_shutdown())
 
 
