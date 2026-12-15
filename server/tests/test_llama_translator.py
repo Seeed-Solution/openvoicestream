@@ -206,7 +206,7 @@ def test_default_disabled_and_readyz_unaffected():
     baseline_ready = client.get("/readyz")
     resp = client.post("/translate", json={"text": "你好"})
     assert resp.status_code == 503
-    assert "OVS_TRANSLATOR_BACKEND" in resp.json()["detail"]
+    assert resp.json()["detail"] == "translator_disabled"
     h_dis = client.get("/translate/health")
     assert h_dis.status_code == 503
     assert h_dis.json()["detail"] == "translator_disabled"
@@ -240,13 +240,19 @@ def test_missing_httpx_and_exec_oserror_map_to_503(
     stub = tmp_path / "stub"
     stub.write_text("#!/bin/sh\nexit 0\n")
     stub.chmod(0o755)
+    client = TestClient(app)
+    # Missing model path must not leak host path in anonymous POST or GET.
+    _set_env(monkeypatch, tmp_path / "secret-model-dir" / "missing.gguf", stub)
+    for r in (client.post("/translate", json={"text": "hello"}), client.get("/translate/health")):
+        assert r.status_code == 503
+        assert r.json()["detail"] == "translator_unavailable"
+        assert str(tmp_path) not in r.text
+
     _set_env(monkeypatch, model, stub)
     monkeypatch.setitem(sys.modules, "httpx", None)
-    client = TestClient(app)
     resp = client.post("/translate", json={"text": "hello"})
     assert resp.status_code == 503
-    assert "httpx" in resp.json()["detail"]
-    # /translate/health must not leak host model/binary paths or OS errors.
+    assert resp.json()["detail"] == "translator_unavailable"
     h_unavail = client.get("/translate/health")
     assert h_unavail.status_code == 503
     assert h_unavail.json()["detail"] == "translator_unavailable"
@@ -258,7 +264,7 @@ def test_missing_httpx_and_exec_oserror_map_to_503(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _raise_enoexec)
     resp_os = client.post("/translate", json={"text": "hello"})
     assert resp_os.status_code == 503
-    assert "Failed to launch llama-server" in resp_os.json()["detail"]
+    assert resp_os.json()["detail"] == "translator_unavailable"
 
 
 def test_rogue_200_server_rejected_without_receiving_text(
@@ -298,7 +304,7 @@ def test_rogue_200_server_rejected_without_receiving_text(
         monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
         resp2 = client.post("/translate", json={"text": "SECRET_TEXT"})
         assert resp2.status_code == 503
-        assert "another service" in resp2.json()["detail"]
+        assert resp2.json()["detail"] == "translator_unavailable"
         assert received_posts == []
     finally:
         rogue.shutdown()
@@ -318,8 +324,8 @@ def test_stq1_hint_on_exit_and_timeout_with_hung_stderr_drain(
     client = TestClient(app)
     resp = client.post("/translate", json={"text": "hi"})
     assert resp.status_code == 503
-    assert "STQ1_0" in resp.json()["detail"]
-    assert "type=42 and type=43" in resp.json()["detail"]
+    assert resp.json()["detail"] == "translator_model_incompatible"
+    assert "has offset" not in resp.text
     # Startup timeout with hung stderr-drain child still returns 503 (never CancelledError).
     timeout_stub = _write_fake_llama_server(
         tmp_path / "timeout-llama",
@@ -330,7 +336,7 @@ def test_stq1_hint_on_exit_and_timeout_with_hung_stderr_drain(
     _set_env(monkeypatch, model, timeout_stub, _free_tcp_port(), STARTUP_TIMEOUT_S="0.3")
     resp_to = client.post("/translate", json={"text": "hi"})
     assert resp_to.status_code == 503
-    assert "failed to become ready" in resp_to.json()["detail"]
+    assert resp_to.json()["detail"] == "translator_unavailable"
 
 
 def test_language_code_mapping_and_cpu_affinity(
@@ -365,6 +371,7 @@ def test_e2e_long_stderr_api_key_timeout_recovery_and_shutdown(
     api_key_file = tmp_path / "api_key.txt"
     stub = _write_fake_llama_server(tmp_path / "fake-llama-server", count_file, pid_file, api_key_file=api_key_file, long_stderr_on_start=True)
     port = _free_tcp_port()
+    monkeypatch.setenv("LLAMA_API_KEY", "stale-inherited-key")
     _set_env(monkeypatch, model, stub, port, LAZY="1", TIMEOUT_S="0.4", STARTUP_TIMEOUT_S="5.0")
     mgr = lt.get_translator_manager()
     async def _scenario():
@@ -386,6 +393,7 @@ def test_e2e_long_stderr_api_key_timeout_recovery_and_shutdown(
             }
             assert int(count_file.read_text()) == 1
             assert api_key_file.read_text().startswith("ovs-")
+            assert api_key_file.read_text() != "stale-inherited-key"
             assert (await client.get("/translate/health")).status_code == 200
             assert (await client.post("/translate", json={"text": "__SLEEP__"})).status_code == 504
             assert (await client.post("/translate", json={"text": "__CRASH__"})).status_code == 502
@@ -449,12 +457,12 @@ def test_sigkill_descendant_stderr_bounded_shutdown_slow_props_and_byte_trim(
     tail = mgr_trim._stderr_tail_text()
     assert len(tail) == lt._STDERR_TAIL_MAX_BYTES
     assert tail.endswith("B" * 300) and tail.startswith("A" * 100)
-    # 2. Slow /props response straddling startup_timeout_s is rejected within budget.
+    # 2. Two slow /props probes (<1s each, combined > startup_timeout_s) + concurrent budget.
     class SlowProps(BaseHTTPRequestHandler):
         def log_message(self, fmt, *a): pass
         def do_GET(self):
-            time.sleep(0.35)
-            self.send_response(401 if "Authorization" not in self.headers else 200)
+            time.sleep(0.18)
+            self.send_response(401 if "Authorization" not in self.headers else 503)
             self.end_headers()
     slow = ThreadingHTTPServer(("127.0.0.1", 0), SlowProps)
     threading.Thread(target=slow.serve_forever, daemon=True).start()
@@ -468,8 +476,12 @@ def test_sigkill_descendant_stderr_bounded_shutdown_slow_props_and_byte_trim(
             return await real_exec(sys.executable, "-c", "import time; time.sleep(5)")
         monkeypatch.setattr(asyncio, "create_subprocess_exec", _sleep_exec)
         t0 = time.monotonic()
-        with pytest.raises(lt.TranslatorUnavailableError, match="failed to become ready"):
-            asyncio.run(lt.get_translator_manager().ensure_started())
+        async def _concurrent_cold():
+            mgr = lt.get_translator_manager()
+            return await asyncio.gather(mgr.ensure_started(), mgr.ensure_started(), return_exceptions=True)
+        errs = asyncio.run(_concurrent_cold())
+        assert all(isinstance(e, lt.TranslatorUnavailableError) for e in errs)
+        assert not lt.get_translator_manager().is_running()
         assert time.monotonic() - t0 < 2.0
     finally:
         slow.shutdown(); slow.server_close()

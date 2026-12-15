@@ -53,22 +53,32 @@ _LANGUAGE_NAMES: dict[str, str] = {
 
 class TranslatorError(RuntimeError):
     """Base error for translator backend failures."""
+    code = "translator_error"
 
 
 class TranslatorDisabledError(TranslatorError):
     """Raised when ``OVS_TRANSLATOR_BACKEND`` is disabled (``none``)."""
+    code = "translator_disabled"
 
 
 class TranslatorUnavailableError(TranslatorError):
     """Raised when translator config/binary/model is invalid or process unavailable."""
+    code = "translator_unavailable"
+
+
+class TranslatorModelIncompatibleError(TranslatorUnavailableError):
+    """Raised when GGUF model fails with STQ1_0 42/43 offset mismatch."""
+    code = "translator_model_incompatible"
 
 
 class TranslatorTimeoutError(TranslatorError):
     """Raised when upstream ``llama-server`` times out."""
+    code = "translator_timeout"
 
 
 class TranslatorUpstreamError(TranslatorError):
     """Raised when upstream ``llama-server`` returns an error or invalid response."""
+    code = "translator_upstream_error"
 
 
 def _import_httpx() -> Any:
@@ -313,16 +323,13 @@ def _check_loopback_port_bindable(port: int) -> None:
         ) from exc
 
 
-def _format_startup_error(prefix: str, stderr_tail: str) -> str:
-    msg = prefix
-    if stderr_tail:
-        msg = f"{msg}: {stderr_tail}"
-        if "has offset" in stderr_tail and "expected" in stderr_tail:
-            msg = (
-                f"{msg} (hint: this may be a PR #22836 STQ1_0 GGUF type mismatch "
-                "between legacy type=42 and type=43)"
-            )
-    return msg
+def _build_startup_error(prefix: str, stderr_tail: str) -> TranslatorUnavailableError:
+    msg = f"{prefix}: {stderr_tail}" if stderr_tail else prefix
+    if "has offset" in stderr_tail and "expected" in stderr_tail:
+        return TranslatorModelIncompatibleError(
+            f"{msg} (hint: PR #22836 STQ1_0 GGUF type=42 vs type=43 mismatch)"
+        )
+    return TranslatorUnavailableError(msg)
 
 
 async def _run_shielded(coro: Coroutine[Any, Any, Any]) -> Any:
@@ -433,10 +440,13 @@ class LlamaTranslatorManager:
         try:
             await asyncio.wait_for(proc.wait(), timeout=2.0)
         except asyncio.TimeoutError:
-            logger.warning(
-                "llama-server wait after SIGKILL timed out (pipe held by descendant); closing transport"
-            )
-            transport = getattr(proc, "_transport", None)
+            logger.warning("llama-server wait after SIGKILL timed out; closing transport")
+
+    def _close_proc_transports(self, proc: Optional[asyncio.subprocess.Process]) -> None:
+        if proc is None:
+            return
+        for obj in (proc, getattr(proc, "stderr", None)):
+            transport = getattr(obj, "_transport", None)
             if transport is not None:
                 try:
                     transport.close()
@@ -449,7 +459,7 @@ class LlamaTranslatorManager:
         client: Optional[Any],
         stderr_task: Optional[asyncio.Task[None]],
     ) -> None:
-        """Terminate process first, drain/reap stderr task, and close client once."""
+        """Terminate process, drain/cancel stderr task, close transports, and close client."""
         try:
             if proc is not None:
                 await self._terminate_proc(proc)
@@ -458,7 +468,9 @@ class LlamaTranslatorManager:
                     await asyncio.wait_for(asyncio.shield(stderr_task), timeout=0.5)
                 except asyncio.TimeoutError:
                     stderr_task.cancel()
+                    self._close_proc_transports(proc)
                 await asyncio.gather(stderr_task, return_exceptions=True)
+            self._close_proc_transports(proc)
         finally:
             if client is not None:
                 try:
@@ -492,9 +504,9 @@ class LlamaTranslatorManager:
         auth_headers: Mapping[str, str],
         httpx_mod: Any,
         cfg: LlamaTranslatorConfig,
+        deadline: float,
     ) -> str:
-        """Poll ``/props`` until ready within ``cfg.startup_timeout_s`` total budget."""
-        deadline = time.monotonic() + cfg.startup_timeout_s
+        """Poll ``/props`` until ready within ``deadline`` total budget."""
         last_err = "not ready"
         while True:
             if proc.returncode is not None:
@@ -529,8 +541,9 @@ class LlamaTranslatorManager:
     async def ensure_started(
         self,
     ) -> tuple[LlamaTranslatorConfig, asyncio.subprocess.Process, Any, dict[str, str], Any]:
-        """Ensure ``llama-server`` is running and ready."""
+        """Ensure ``llama-server`` is running and ready within ``startup_timeout_s``."""
         cfg = self.current_config()
+        deadline = time.monotonic() + cfg.startup_timeout_s
         cfg.validate()
         httpx_mod = _import_httpx()
 
@@ -538,7 +551,20 @@ class LlamaTranslatorManager:
             assert self._proc is not None
             return cfg, self._proc, self._client, dict(self._auth_headers), httpx_mod
 
-        async with self._get_lock():
+        lock = self._get_lock()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TranslatorUnavailableError(
+                f"Translator startup timed out waiting for lock ({cfg.startup_timeout_s}s)"
+            )
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=remaining)
+        except asyncio.TimeoutError as exc:
+            raise TranslatorUnavailableError(
+                f"Translator startup timed out waiting for lock ({cfg.startup_timeout_s}s)"
+            ) from exc
+
+        try:
             cfg = self.current_config()
             cfg.validate()
             httpx_mod = _import_httpx()
@@ -549,11 +575,16 @@ class LlamaTranslatorManager:
             await _run_shielded(self._reset_state_locked())
             self._stderr_buf.clear()
 
+            if time.monotonic() >= deadline:
+                raise TranslatorUnavailableError(
+                    f"Translator startup budget ({cfg.startup_timeout_s}s) exhausted before spawn"
+                )
             _check_loopback_port_bindable(cfg.port)
 
             effective_cpus = resolve_cpu_affinity(cfg.cpu_affinity)
             api_key = f"ovs-{secrets.token_hex(24)}"
             auth_headers = {"Authorization": f"Bearer {api_key}"}
+            child_env = {k: v for k, v in os.environ.items() if k != "LLAMA_API_KEY"}
             cmd = [
                 cfg.llama_server_bin,
                 "-m", cfg.model_path,
@@ -569,10 +600,7 @@ class LlamaTranslatorManager:
             ]
             logger.info(
                 "Starting llama-server on 127.0.0.1:%d (model=%s, threads=%d, ctx=%d, affinity=%s)",
-                cfg.port,
-                cfg.model_path,
-                cfg.threads,
-                cfg.ctx_size,
+                cfg.port, cfg.model_path, cfg.threads, cfg.ctx_size,
                 sorted(effective_cpus) if effective_cpus else "none",
             )
             proc: Optional[asyncio.subprocess.Process] = None
@@ -582,6 +610,7 @@ class LlamaTranslatorManager:
                 try:
                     proc = await asyncio.create_subprocess_exec(
                         *cmd,
+                        env=child_env,
                         stdin=asyncio.subprocess.DEVNULL,
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.PIPE,
@@ -597,9 +626,7 @@ class LlamaTranslatorManager:
                     except OSError as exc:
                         logger.warning(
                             "Failed to set CPU affinity %s on llama-server pid %d: %s",
-                            sorted(effective_cpus),
-                            proc.pid,
-                            exc,
+                            sorted(effective_cpus), proc.pid, exc,
                         )
 
                 stderr_task = asyncio.create_task(self._drain_stderr(proc.stderr))
@@ -609,16 +636,12 @@ class LlamaTranslatorManager:
                     trust_env=False,
                 )
                 failure_reason = await self._wait_until_ready(
-                    proc, client, auth_headers, httpx_mod, cfg
+                    proc, client, auth_headers, httpx_mod, cfg, deadline
                 )
                 if failure_reason:
                     await _run_shielded(self._cleanup_resources(proc, client, stderr_task))
-                    proc = None
-                    client = None
-                    stderr_task = None
-                    raise TranslatorUnavailableError(
-                        _format_startup_error(failure_reason, self._stderr_tail_text())
-                    )
+                    proc = client = stderr_task = None
+                    raise _build_startup_error(failure_reason, self._stderr_tail_text())
             except BaseException as exc:
                 if proc is not None or client is not None or stderr_task is not None:
                     await _run_shielded(self._cleanup_resources(proc, client, stderr_task))
@@ -634,6 +657,8 @@ class LlamaTranslatorManager:
             self._auth_headers = auth_headers
             self._active_config = cfg
             return cfg, proc, client, dict(auth_headers), httpx_mod
+        finally:
+            lock.release()
 
     async def translate(
         self,

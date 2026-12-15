@@ -14,10 +14,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
 from server.core.llama_translator import (
-    TranslatorDisabledError,
-    TranslatorTimeoutError,
-    TranslatorUnavailableError,
-    TranslatorUpstreamError,
+    TranslatorError,
     get_translator_manager,
 )
 
@@ -50,6 +47,17 @@ def _require_api_key(request: Request) -> None:
     return main._require_api_key(request)
 
 
+def _map_translator_error(op: str, exc: TranslatorError) -> HTTPException:
+    logger.warning("%s failed (%s): %s", op, exc.code, exc)
+    if isinstance(exc, TranslatorTimeoutError):
+        status = 504
+    elif isinstance(exc, TranslatorUpstreamError):
+        status = 502
+    else:
+        status = 503
+    return HTTPException(status_code=status, detail=exc.code)
+
+
 @router.post("/translate", response_model=TranslateResponse)
 async def translate(
     req: TranslateRequest,
@@ -71,12 +79,8 @@ async def translate(
             src_lang=src_lang,
             tgt_lang=tgt_lang,
         )
-    except (TranslatorDisabledError, TranslatorUnavailableError) as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except TranslatorTimeoutError as exc:
-        raise HTTPException(status_code=504, detail=str(exc)) from exc
-    except TranslatorUpstreamError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except TranslatorError as exc:
+        raise _map_translator_error("translate", exc) from exc
 
     return TranslateResponse(
         translation=translated,
@@ -92,15 +96,8 @@ async def translate_health() -> dict[str, object]:
     manager = get_translator_manager()
     try:
         return await manager.health()
-    except TranslatorDisabledError as exc:
-        logger.warning("translate_health: %s", exc)
-        raise HTTPException(status_code=503, detail="translator_disabled") from exc
-    except TranslatorUnavailableError as exc:
-        logger.warning("translate_health: %s", exc)
-        raise HTTPException(status_code=503, detail="translator_unavailable") from exc
-    except TranslatorUpstreamError as exc:
-        logger.warning("translate_health: %s", exc)
-        raise HTTPException(status_code=502, detail="translator_upstream_error") from exc
+    except TranslatorError as exc:
+        raise _map_translator_error("translate_health", exc) from exc
 
 
 async def _on_startup() -> None:

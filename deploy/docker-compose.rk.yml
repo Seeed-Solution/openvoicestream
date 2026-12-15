@@ -94,7 +94,9 @@ services:
       - VOCOS_MODEL=vocos-16khz-600.rknn
       - VOCOS_FRAMES=600
       - MATCHA_ONNX_PATH=/opt/tts/models/model-steps-3.onnx
-      # ── Optional In-Process Translator (Hy-MT1.5-1.8B-1.25bit) ─────────
+      # ── Optional In-Process Translator (Hy-MT1.5-1.8B-1.25bit, RK3576) ─
+      # Applies to this RK3576 compose file; for RK3588, override the same
+      # OVS_TRANSLATOR_* variables in deploy/docker-compose.rk3588.yml.
       # Disabled by default (fail-closed: no llama-server spawned, 0 RAM).
       # To enable on RK3588/RK3576:
       #   1) Build/use an image with llama-server baked in (SPEECH_IMAGE=...)
