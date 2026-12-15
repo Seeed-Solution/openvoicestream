@@ -94,6 +94,20 @@ services:
       - VOCOS_MODEL=vocos-16khz-600.rknn
       - VOCOS_FRAMES=600
       - MATCHA_ONNX_PATH=/opt/tts/models/model-steps-3.onnx
+      # ── Optional In-Process Translator (Hy-MT1.5-1.8B-1.25bit) ─────────
+      # Disabled by default (fail-closed: no llama-server spawned, 0 RAM).
+      # Set OVS_TRANSLATOR_BACKEND=llamacpp and OVS_TRANSLATOR_MODEL_PATH
+      # to enable lazy-loaded POST /translate on port 8621.
+      - OVS_TRANSLATOR_BACKEND=${OVS_TRANSLATOR_BACKEND:-none}
+      - OVS_TRANSLATOR_LAZY=${OVS_TRANSLATOR_LAZY:-1}
+      - OVS_TRANSLATOR_MODEL_PATH=${OVS_TRANSLATOR_MODEL_PATH:-}
+      - OVS_TRANSLATOR_LLAMA_SERVER_BIN=${OVS_TRANSLATOR_LLAMA_SERVER_BIN:-/usr/local/bin/llama-server}
+      - OVS_TRANSLATOR_PORT=${OVS_TRANSLATOR_PORT:-18089}
+      - OVS_TRANSLATOR_THREADS=${OVS_TRANSLATOR_THREADS:-4}
+      - OVS_TRANSLATOR_CTX_SIZE=${OVS_TRANSLATOR_CTX_SIZE:-1024}
+      - OVS_TRANSLATOR_MAX_TOKENS=${OVS_TRANSLATOR_MAX_TOKENS:-160}
+      - OVS_TRANSLATOR_TIMEOUT_S=${OVS_TRANSLATOR_TIMEOUT_S:-10.0}
+      - OVS_TRANSLATOR_CPU_AFFINITY=${OVS_TRANSLATOR_CPU_AFFINITY:-}
       # ── Misc ────────────────────────────────────────────────────────
       - PYTHONPATH=/opt/rknn-matmul-parallel
       - MODEL_DIR=/opt/tts/models

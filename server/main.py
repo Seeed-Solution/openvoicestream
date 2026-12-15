@@ -9448,5 +9448,7 @@ async def admin_backend_loadable(_: None = Depends(_admin_dep())):
 # imports ``server.main`` lazily from request handlers, so this registration
 # does not create a module cycle and keeps the legacy routes untouched.
 from server.api.openai_compat import register as _register_openai_compat  # noqa: E402
+from server.api.translate import register as _register_translate  # noqa: E402
 
 _register_openai_compat(app)
+_register_translate(app)

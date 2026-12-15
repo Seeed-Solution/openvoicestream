@@ -52,6 +52,44 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         --wheel-dir /tmp/pyopenjtalk-wheel 'pyopenjtalk==0.4.1'
 
 # ===========================================================================
+# Stage: llama-server-builder — build llama.cpp PR #22836 (STQ1_0) llama-server
+# ===========================================================================
+FROM debian:12-slim AS llama-server-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+ARG LLAMA_CPP_REPO=https://github.com/ggml-org/llama.cpp.git
+ARG LLAMA_CPP_PR_REF=refs/pull/22836/head
+ARG LLAMA_CPP_COMMIT=1e411d8
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git ca-certificates cmake build-essential \
+    && rm -rf /var/lib/apt/lists/* \
+    && git init /src/llama.cpp \
+    && cd /src/llama.cpp \
+    && git remote add origin "${LLAMA_CPP_REPO}" \
+    && git fetch --depth 20 origin "${LLAMA_CPP_PR_REF}" \
+    && git checkout --detach "${LLAMA_CPP_COMMIT}" \
+    && sed -i '/ggml_add_cpu_backend_variant(armv9\.2_/d' ggml/src/CMakeLists.txt \
+    && rm -rf tools/ui/dist \
+    && cmake -B build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DGGML_NATIVE=OFF \
+        -DGGML_CPU_ALL_VARIANTS=ON \
+        -DGGML_BACKEND_DL=ON \
+        -DLLAMA_CURL=OFF \
+        -DLLAMA_OPENSSL=OFF \
+        -DLLAMA_BUILD_UI=OFF \
+        -DLLAMA_USE_PREBUILT_UI=OFF \
+        -DLLAMA_BUILD_TESTS=OFF \
+        -DLLAMA_BUILD_EXAMPLES=OFF \
+    && cmake --build build --target llama-server -j"$(nproc)" \
+    && mkdir -p /opt/llama-dist/bin /opt/llama-dist/lib \
+    && cp build/bin/llama-server /opt/llama-dist/bin/llama-server \
+    && find build -type f \( -name 'libllama*.so*' -o -name 'libggml*.so*' -o -name 'libmtmd*.so*' \) -exec cp -P {} /opt/llama-dist/lib/ \; \
+    && find build -type l \( -name 'libllama*.so*' -o -name 'libggml*.so*' -o -name 'libmtmd*.so*' \) -exec cp -P {} /opt/llama-dist/lib/ \; \
+    && rm -rf /src/llama.cpp
+
+# ===========================================================================
 # Stage: base — code + RK runtime libs + pip deps (both variants)
 # ===========================================================================
 #
@@ -141,6 +179,9 @@ COPY deploy/artifacts/             /opt/speech/deploy/artifacts/
 COPY voices/                       /opt/speech/voices/
 COPY third_party/rkvoice-stream/   /opt/speech/third_party/rkvoice-stream/
 COPY deploy/rk-runtime/            /opt/rk-runtime/
+COPY --from=llama-server-builder /opt/llama-dist/bin/llama-server /usr/local/bin/llama-server
+COPY --from=llama-server-builder /opt/llama-dist/lib/ /usr/local/lib/
+RUN ldconfig && ln -sf /usr/local/lib/libggml-cpu-*.so /usr/local/bin/
 
 # Install rkvoice-stream as editable for the existing legacy targets. The
 # optional extra keeps Matcha Chinese fallback resampling available at 22.05 kHz.
