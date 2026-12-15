@@ -13,7 +13,6 @@ Manages a loopback-only ``llama-server`` subprocess with:
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 from dataclasses import dataclass
 import logging
 import math
@@ -402,8 +401,7 @@ class LlamaTranslatorManager:
         self._client: Optional[Any] = None
         self._auth_headers: dict[str, str] = {}
         self._stderr_task: Optional[asyncio.Task[None]] = None
-        self._stderr_chunks: deque[bytes] = deque()
-        self._stderr_bytes: int = 0
+        self._stderr_buf: bytearray = bytearray()
         self._active_config: Optional[LlamaTranslatorConfig] = None
 
     def _get_lock(self) -> asyncio.Lock:
@@ -420,21 +418,14 @@ class LlamaTranslatorManager:
         return self._proc is not None and self._proc.returncode is None
 
     def _append_stderr_chunk(self, chunk: bytes) -> None:
-        if len(chunk) >= _STDERR_TAIL_MAX_BYTES:
-            self._stderr_chunks.clear()
-            self._stderr_chunks.append(chunk[-_STDERR_TAIL_MAX_BYTES:])
-            self._stderr_bytes = _STDERR_TAIL_MAX_BYTES
-            return
-        self._stderr_chunks.append(chunk)
-        self._stderr_bytes += len(chunk)
-        while self._stderr_bytes > _STDERR_TAIL_MAX_BYTES and self._stderr_chunks:
-            dropped = self._stderr_chunks.popleft()
-            self._stderr_bytes -= len(dropped)
+        self._stderr_buf.extend(chunk)
+        if len(self._stderr_buf) > _STDERR_TAIL_MAX_BYTES:
+            del self._stderr_buf[: len(self._stderr_buf) - _STDERR_TAIL_MAX_BYTES]
 
     def _stderr_tail_text(self) -> str:
-        if not self._stderr_chunks:
+        if not self._stderr_buf:
             return ""
-        return b"".join(self._stderr_chunks).decode("utf-8", errors="replace").strip()
+        return bytes(self._stderr_buf).decode("utf-8", errors="replace").strip()
 
     async def _drain_stderr(self, stream: Optional[asyncio.StreamReader]) -> None:
         if stream is None:
@@ -459,13 +450,27 @@ class LlamaTranslatorManager:
             return
         try:
             await asyncio.wait_for(proc.wait(), timeout=5.0)
+            return
         except asyncio.TimeoutError:
-            logger.warning("llama-server did not exit on SIGTERM; sending SIGKILL")
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                return
-            await proc.wait()
+            pass
+
+        logger.warning("llama-server did not exit on SIGTERM; sending SIGKILL")
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "llama-server wait after SIGKILL timed out (pipe held by descendant); closing transport"
+            )
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                try:
+                    transport.close()
+                except Exception:
+                    pass
 
     async def _cleanup_resources(
         self,
@@ -517,24 +522,34 @@ class LlamaTranslatorManager:
         httpx_mod: Any,
         cfg: LlamaTranslatorConfig,
     ) -> str:
-        """Poll ``/props`` until ready; returns failure reason string if not ready."""
+        """Poll ``/props`` until ready within ``cfg.startup_timeout_s`` total budget."""
         deadline = time.monotonic() + cfg.startup_timeout_s
         last_err = "not ready"
-        while time.monotonic() < deadline:
+        while True:
             if proc.returncode is not None:
                 return f"llama-server exited prematurely with code {proc.returncode}"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                ok, detail = await _probe_props_authenticated(
-                    client, auth_headers, timeout=1.0
+                ok, detail = await asyncio.wait_for(
+                    _probe_props_authenticated(
+                        client, auth_headers, timeout=min(1.0, remaining)
+                    ),
+                    timeout=remaining,
                 )
-                if ok and proc.returncode is None:
+                if ok and proc.returncode is None and time.monotonic() <= deadline:
                     return ""
                 last_err = detail
             except TranslatorUnavailableError as exc:
                 return str(exc)
-            except httpx_mod.HTTPError as exc:
-                last_err = str(exc)
-            await asyncio.sleep(0.1)
+            except (asyncio.TimeoutError, httpx_mod.HTTPError) as exc:
+                last_err = str(exc) or "probe timeout"
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(0.1, remaining))
 
         if proc.returncode is not None:
             return f"llama-server exited prematurely with code {proc.returncode}"
@@ -561,8 +576,7 @@ class LlamaTranslatorManager:
                 return cfg, self._proc, self._client, dict(self._auth_headers), httpx_mod
 
             await _run_shielded(self._reset_state_locked())
-            self._stderr_chunks.clear()
-            self._stderr_bytes = 0
+            self._stderr_buf.clear()
 
             _check_loopback_port_bindable(cfg.port)
 

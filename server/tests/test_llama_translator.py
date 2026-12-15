@@ -12,6 +12,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -68,9 +69,14 @@ def _write_fake_llama_server(
     boot_sleep = f"time.sleep({hang_on_boot_s})" if hang_on_boot_s > 0 else ""
     # Child sleeper inherits stderr FD if keep_stderr_open_child=True to test hung drain cleanup.
     leak_child = (
-        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])"
-        if keep_stderr_open_child
-        else ""
+        f"p=subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); "
+        f"Path({str(pid_file) + '.child'!r}).write_text(str(p.pid))"
+        if keep_stderr_open_child and pid_file
+        else (
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])"
+            if keep_stderr_open_child
+            else ""
+        )
     )
     code = textwrap.dedent(
         f"""\
@@ -165,6 +171,8 @@ def test_cold_import_and_disabled_translate_without_httpx():
         sys.meta_path.insert(0, BlockHttpx())
         import server.core.llama_translator as lt
         import server.api.translate as tr
+        import server.api.registry as reg
+        assert callable(reg.register_all)
         mgr = lt.get_translator_manager()
         try:
             asyncio.run(mgr.translate("hi"))
@@ -186,7 +194,9 @@ def test_default_disabled_and_readyz_unaffected():
     assert resp.status_code == 503
     assert "OVS_TRANSLATOR_BACKEND" in resp.json()["detail"]
 
-    assert client.get("/translate/health").status_code == 503
+    h_dis = client.get("/translate/health")
+    assert h_dis.status_code == 503
+    assert h_dis.json()["detail"] == "translator_disabled"
     assert client.get("/readyz").status_code == baseline_ready.status_code
 
 
@@ -228,6 +238,12 @@ def test_missing_httpx_and_exec_oserror_map_to_503(
     resp = client.post("/translate", json={"text": "hello"})
     assert resp.status_code == 503
     assert "httpx" in resp.json()["detail"]
+
+    # /translate/health must not leak host model/binary paths or OS errors.
+    h_unavail = client.get("/translate/health")
+    assert h_unavail.status_code == 503
+    assert h_unavail.json()["detail"] == "translator_unavailable"
+    assert str(tmp_path) not in h_unavail.text
 
     monkeypatch.delitem(sys.modules, "httpx", raising=False)
     monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(_free_tcp_port()))
@@ -395,6 +411,12 @@ def test_e2e_long_stderr_api_key_timeout_recovery_and_shutdown(
                 client.post("/translate", json={"text": "再见", "src_lang": "zho_Hans", "tgt_lang": "eng_Latn"}),
             )
             assert [r.status_code for r in (r1, r2, r3)] == [200, 200, 200]
+            assert r1.json() == {
+                "translation": "translated:你好",
+                "src_lang": "zho_Hans",
+                "tgt_lang": "eng_Latn",
+                "model": "hy-mt",
+            }
             assert int(count_file.read_text()) == 1
             assert api_key_file.read_text().startswith("ovs-")
 
@@ -472,6 +494,86 @@ def test_cancelled_shutdown_while_start_holds_lock_cleans_up_and_frees_port(
             s.bind(("127.0.0.1", port))
 
     asyncio.run(_scenario())
+
+
+def test_sigkill_descendant_stderr_bounded_shutdown_slow_props_and_byte_trim(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    # 1. Exact byte-level stderr tail trimming across chunk boundaries.
+    mgr_trim = lt.LlamaTranslatorManager()
+    mgr_trim._append_stderr_chunk(b"A" * 8000)
+    mgr_trim._append_stderr_chunk(b"B" * 300)
+    tail = mgr_trim._stderr_tail_text()
+    assert len(tail) == lt._STDERR_TAIL_MAX_BYTES
+    assert tail.endswith("B" * 300) and tail.startswith("A" * 100)
+
+    # 2. Slow /props response straddling startup_timeout_s is rejected within budget.
+    class SlowProps(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a): pass
+        def do_GET(self):
+            time.sleep(0.35)
+            self.send_response(401 if "Authorization" not in self.headers else 200)
+            self.end_headers()
+
+    slow = ThreadingHTTPServer(("127.0.0.1", 0), SlowProps)
+    threading.Thread(target=slow.serve_forever, daemon=True).start()
+    try:
+        model = _write_dummy_model(tmp_path / "hy-mt.gguf")
+        stub = _write_fake_llama_server(tmp_path / "stub", tmp_path / "c.txt")
+        monkeypatch.setenv("OVS_TRANSLATOR_BACKEND", "llamacpp")
+        monkeypatch.setenv("OVS_TRANSLATOR_MODEL_PATH", str(model))
+        monkeypatch.setenv("OVS_TRANSLATOR_LLAMA_SERVER_BIN", str(stub))
+        monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(slow.server_address[1]))
+        monkeypatch.setenv("OVS_TRANSLATOR_STARTUP_TIMEOUT_S", "0.25")
+        monkeypatch.setattr(lt, "_check_loopback_port_bindable", lambda _p: None)
+        real_exec = asyncio.create_subprocess_exec
+        async def _sleep_exec(*_a, **_kw):
+            return await real_exec(sys.executable, "-c", "import time; time.sleep(5)")
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _sleep_exec)
+        t0 = time.monotonic()
+        with pytest.raises(lt.TranslatorUnavailableError, match="failed to become ready"):
+            asyncio.run(lt.get_translator_manager().ensure_started())
+        assert time.monotonic() - t0 < 2.0
+    finally:
+        slow.shutdown(); slow.server_close()
+
+    # 3. SIGTERM-ignoring child with descendant holding stderr returns bounded & frees port.
+    lt._default_manager = None
+    monkeypatch.undo()
+    pid_file = tmp_path / "sigkill.pid"
+    port = _free_tcp_port()
+    stub2 = _write_fake_llama_server(
+        tmp_path / "stub2", tmp_path / "c2.txt", pid_file,
+        ignore_sigterm=True, keep_stderr_open_child=True,
+    )
+    monkeypatch.setenv("OVS_TRANSLATOR_BACKEND", "llamacpp")
+    monkeypatch.setenv("OVS_TRANSLATOR_MODEL_PATH", str(model))
+    monkeypatch.setenv("OVS_TRANSLATOR_LLAMA_SERVER_BIN", str(stub2))
+    monkeypatch.setenv("OVS_TRANSLATOR_PORT", str(port))
+    monkeypatch.setenv("OVS_TRANSLATOR_STARTUP_TIMEOUT_S", "5.0")
+
+    async def _run_descendant_shutdown():
+        mgr = lt.get_translator_manager()
+        await mgr.ensure_started()
+        child_pid = int(pid_file.read_text())
+        desc_pid = int(Path(str(pid_file) + ".child").read_text())
+        try:
+            t_sd = time.monotonic()
+            await mgr.shutdown()
+            assert time.monotonic() - t_sd < 9.0
+            with pytest.raises(ProcessLookupError):
+                os.kill(child_pid, 0)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("127.0.0.1", port))
+        finally:
+            try:
+                os.kill(desc_pid, 9)
+            except ProcessLookupError:
+                pass
+
+    asyncio.run(_run_descendant_shutdown())
 
 
 def test_real_fastapi_lifespan_eager_prewarm_and_shutdown(

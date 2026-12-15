@@ -92,10 +92,15 @@ async def translate_health() -> dict[str, object]:
     manager = get_translator_manager()
     try:
         return await manager.health()
-    except (TranslatorDisabledError, TranslatorUnavailableError) as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except TranslatorDisabledError as exc:
+        logger.warning("translate_health: %s", exc)
+        raise HTTPException(status_code=503, detail="translator_disabled") from exc
+    except TranslatorUnavailableError as exc:
+        logger.warning("translate_health: %s", exc)
+        raise HTTPException(status_code=503, detail="translator_unavailable") from exc
     except TranslatorUpstreamError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        logger.warning("translate_health: %s", exc)
+        raise HTTPException(status_code=502, detail="translator_upstream_error") from exc
 
 
 async def _on_startup() -> None:
