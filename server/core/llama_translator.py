@@ -54,16 +54,19 @@ _LANGUAGE_NAMES: dict[str, str] = {
 class TranslatorError(RuntimeError):
     """Base error for translator backend failures."""
     code = "translator_error"
+    http_status = 500
 
 
 class TranslatorDisabledError(TranslatorError):
     """Raised when ``OVS_TRANSLATOR_BACKEND`` is disabled (``none``)."""
     code = "translator_disabled"
+    http_status = 503
 
 
 class TranslatorUnavailableError(TranslatorError):
     """Raised when translator config/binary/model is invalid or process unavailable."""
     code = "translator_unavailable"
+    http_status = 503
 
 
 class TranslatorModelIncompatibleError(TranslatorUnavailableError):
@@ -74,11 +77,13 @@ class TranslatorModelIncompatibleError(TranslatorUnavailableError):
 class TranslatorTimeoutError(TranslatorError):
     """Raised when upstream ``llama-server`` times out."""
     code = "translator_timeout"
+    http_status = 504
 
 
 class TranslatorUpstreamError(TranslatorError):
     """Raised when upstream ``llama-server`` returns an error or invalid response."""
     code = "translator_upstream_error"
+    http_status = 502
 
 
 def _import_httpx() -> Any:
@@ -169,34 +174,21 @@ class LlamaTranslatorConfig:
                 f"Invalid OVS_TRANSLATOR_STARTUP_TIMEOUT_S: {self.startup_timeout_s}"
             )
         if not self.model_path:
-            raise TranslatorUnavailableError(
-                "OVS_TRANSLATOR_MODEL_PATH is required when OVS_TRANSLATOR_BACKEND=llamacpp"
-            )
+            raise TranslatorUnavailableError("OVS_TRANSLATOR_MODEL_PATH is required when OVS_TRANSLATOR_BACKEND=llamacpp")
         try:
             model_ok = Path(self.model_path).is_file()
         except OSError as exc:
-            raise TranslatorUnavailableError(
-                f"Translator model path inaccessible ({self.model_path}): {exc}"
-            ) from exc
+            raise TranslatorUnavailableError(f"Translator model path inaccessible ({self.model_path}): {exc}") from exc
         if not model_ok:
-            raise TranslatorUnavailableError(
-                f"Translator model file not found: {self.model_path}"
-            )
-
+            raise TranslatorUnavailableError(f"Translator model file not found: {self.model_path}")
         try:
             bin_resolved = shutil.which(self.llama_server_bin) or (
-                self.llama_server_bin
-                if os.path.isfile(self.llama_server_bin) and os.access(self.llama_server_bin, os.X_OK)
-                else None
+                self.llama_server_bin if os.path.isfile(self.llama_server_bin) and os.access(self.llama_server_bin, os.X_OK) else None
             )
         except OSError as exc:
-            raise TranslatorUnavailableError(
-                f"llama-server binary inaccessible ({self.llama_server_bin}): {exc}"
-            ) from exc
+            raise TranslatorUnavailableError(f"llama-server binary inaccessible ({self.llama_server_bin}): {exc}") from exc
         if not bin_resolved:
-            raise TranslatorUnavailableError(
-                f"llama-server binary not found or not executable: {self.llama_server_bin}"
-            )
+            raise TranslatorUnavailableError(f"llama-server binary not found or not executable: {self.llama_server_bin}")
 
 
 def resolve_language_name(code: str) -> str:
@@ -586,17 +578,10 @@ class LlamaTranslatorManager:
             auth_headers = {"Authorization": f"Bearer {api_key}"}
             child_env = {k: v for k, v in os.environ.items() if k != "LLAMA_API_KEY"}
             cmd = [
-                cfg.llama_server_bin,
-                "-m", cfg.model_path,
-                "--host", "127.0.0.1",
-                "--port", str(cfg.port),
-                "-t", str(cfg.threads),
-                "-c", str(cfg.ctx_size),
-                "-n", str(cfg.max_tokens),
-                "--temp", "0.0",
-                "-ngl", "0",
-                "--jinja",
-                "--api-key", api_key,
+                cfg.llama_server_bin, "-m", cfg.model_path,
+                "--host", "127.0.0.1", "--port", str(cfg.port),
+                "-t", str(cfg.threads), "-c", str(cfg.ctx_size), "-n", str(cfg.max_tokens),
+                "--temp", "0.0", "-ngl", "0", "--jinja", "--api-key", api_key,
             ]
             logger.info(
                 "Starting llama-server on 127.0.0.1:%d (model=%s, threads=%d, ctx=%d, affinity=%s)",

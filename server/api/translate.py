@@ -49,13 +49,7 @@ def _require_api_key(request: Request) -> None:
 
 def _map_translator_error(op: str, exc: TranslatorError) -> HTTPException:
     logger.warning("%s failed (%s): %s", op, exc.code, exc)
-    if isinstance(exc, TranslatorTimeoutError):
-        status = 504
-    elif isinstance(exc, TranslatorUpstreamError):
-        status = 502
-    else:
-        status = 503
-    return HTTPException(status_code=status, detail=exc.code)
+    return HTTPException(status_code=exc.http_status, detail=exc.code)
 
 
 @router.post("/translate", response_model=TranslateResponse)
