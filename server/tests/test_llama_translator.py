@@ -224,11 +224,7 @@ def test_api_key_auth_enforced(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("OVS_API_KEYS", "test-secret-key")
     client = TestClient(app)
     assert client.post("/translate", json={"text": "hello"}).status_code == 401
-    authed = client.post(
-        "/translate",
-        json={"text": "hello"},
-        headers={"Authorization": "Bearer test-secret-key"},
-    )
+    authed = client.post("/translate", json={"text": "hello"}, headers={"Authorization": "Bearer test-secret-key"})
     assert authed.status_code == 503
 
 
@@ -317,9 +313,7 @@ def test_stq1_hint_on_exit_and_timeout_with_hung_stderr_drain(
 ):
     model = _write_dummy_model(tmp_path / "hy-mt.gguf")
     count_file = tmp_path / "cnt.txt"
-    bad_stub = _write_fake_llama_server(
-        tmp_path / "bad-llama", count_file, fail_with_stq1_offset=True
-    )
+    bad_stub = _write_fake_llama_server(tmp_path / "bad-llama", count_file, fail_with_stq1_offset=True)
     _set_env(monkeypatch, model, bad_stub, _free_tcp_port())
     client = TestClient(app)
     resp = client.post("/translate", json={"text": "hi"})
@@ -327,12 +321,7 @@ def test_stq1_hint_on_exit_and_timeout_with_hung_stderr_drain(
     assert resp.json()["detail"] == "translator_model_incompatible"
     assert "has offset" not in resp.text
     # Startup timeout with hung stderr-drain child still returns 503 (never CancelledError).
-    timeout_stub = _write_fake_llama_server(
-        tmp_path / "timeout-llama",
-        count_file,
-        hang_on_boot_s=5.0,
-        keep_stderr_open_child=True,
-    )
+    timeout_stub = _write_fake_llama_server(tmp_path / "timeout-llama", count_file, hang_on_boot_s=5.0, keep_stderr_open_child=True)
     _set_env(monkeypatch, model, timeout_stub, _free_tcp_port(), STARTUP_TIMEOUT_S="0.3")
     resp_to = client.post("/translate", json={"text": "hi"})
     assert resp_to.status_code == 503
@@ -385,12 +374,7 @@ def test_e2e_long_stderr_api_key_timeout_recovery_and_shutdown(
                 client.post("/translate", json={"text": "再见", "src_lang": "zho_Hans", "tgt_lang": "eng_Latn"}),
             )
             assert [r.status_code for r in (r1, r2, r3)] == [200, 200, 200]
-            assert r1.json() == {
-                "translation": "translated:你好",
-                "src_lang": "zho_Hans",
-                "tgt_lang": "eng_Latn",
-                "model": "hy-mt",
-            }
+            assert r1.json() == {"translation": "translated:你好", "src_lang": "zho_Hans", "tgt_lang": "eng_Latn", "model": "hy-mt"}
             assert int(count_file.read_text()) == 1
             assert api_key_file.read_text().startswith("ovs-")
             assert api_key_file.read_text() != "stale-inherited-key"
