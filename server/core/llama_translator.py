@@ -5,10 +5,9 @@ Manages a loopback-only ``llama-server`` subprocess with:
 - Lazy import of ``httpx`` so OVS starts even without ``httpx`` when disabled
 - Lazy startup on first ``/translate`` request (or eager via ``OVS_TRANSLATOR_LAZY=0``)
 - Strict single-flight mutual exclusion via ``asyncio.Lock``
-- Port-conflict detection on ``127.0.0.1:<port>`` before spawning
+- Port availability pre-check (``socket.bind``) and per-instance ``--api-key`` auth
 - Post-spawn ``os.sched_setaffinity(proc.pid, ...)`` with graceful fallback
-- Non-blocking cached read-only GGUF header inspection via :mod:`server.core.gguf_stq1`
-- Clean ``SIGTERM -> wait -> SIGKILL`` process teardown
+- Chunked ``stderr`` draining (immune to >64 KiB lines) and cancellation-safe teardown
 """
 
 from __future__ import annotations
@@ -20,19 +19,18 @@ import logging
 import math
 import os
 from pathlib import Path
+import secrets
 import shutil
+import socket
 import time
 from typing import Any, Mapping, Optional
 
 from server.core.env_helpers import env_float, env_int, truthy
-from server.core.gguf_stq1 import GGUFScanResult, scan_gguf_stq1
 
 logger = logging.getLogger(__name__)
 
-_GGUF_CACHE_MAX = 32
-_gguf_scan_cache: dict[tuple[str, int, int], GGUFScanResult] = {}
-
 _MAX_CPU_RANGE_SPAN = 4096
+_STDERR_TAIL_MAX_BYTES = 8192
 
 # Language code normalization table: NLLB codes + ISO-639-1/2 short codes -> English name.
 _LANGUAGE_NAMES: dict[str, str] = {
@@ -194,16 +192,27 @@ class LlamaTranslatorConfig:
             raise TranslatorUnavailableError(
                 "OVS_TRANSLATOR_MODEL_PATH is required when OVS_TRANSLATOR_BACKEND=llamacpp"
             )
-        model_file = Path(self.model_path)
-        if not model_file.is_file():
+        try:
+            model_ok = Path(self.model_path).is_file()
+        except OSError as exc:
+            raise TranslatorUnavailableError(
+                f"Translator model path inaccessible ({self.model_path}): {exc}"
+            ) from exc
+        if not model_ok:
             raise TranslatorUnavailableError(
                 f"Translator model file not found: {self.model_path}"
             )
-        bin_resolved = shutil.which(self.llama_server_bin) or (
-            self.llama_server_bin
-            if os.path.isfile(self.llama_server_bin) and os.access(self.llama_server_bin, os.X_OK)
-            else None
-        )
+
+        try:
+            bin_resolved = shutil.which(self.llama_server_bin) or (
+                self.llama_server_bin
+                if os.path.isfile(self.llama_server_bin) and os.access(self.llama_server_bin, os.X_OK)
+                else None
+            )
+        except OSError as exc:
+            raise TranslatorUnavailableError(
+                f"llama-server binary inaccessible ({self.llama_server_bin}): {exc}"
+            ) from exc
         if not bin_resolved:
             raise TranslatorUnavailableError(
                 f"llama-server binary not found or not executable: {self.llama_server_bin}"
@@ -322,53 +331,65 @@ def resolve_cpu_affinity(spec: str) -> Optional[set[int]]:
     return effective
 
 
-def validate_gguf_model_readonly(model_path: str | Path) -> None:
-    """Validate GGUF header (cached by realpath/mtime/size); fail-closed on legacy STQ1_0."""
+def _check_loopback_port_bindable(port: int) -> None:
+    """Verify ``127.0.0.1:<port>`` can be bound; fail-closed otherwise."""
     try:
-        real_path = os.path.realpath(model_path)
-        st = os.stat(real_path)
-        cache_key = (real_path, st.st_mtime_ns, st.st_size)
-        scan = _gguf_scan_cache.get(cache_key)
-        if scan is None:
-            scan = scan_gguf_stq1(real_path)
-            if len(_gguf_scan_cache) >= _GGUF_CACHE_MAX:
-                _gguf_scan_cache.clear()
-            _gguf_scan_cache[cache_key] = scan
-    except (OSError, ValueError) as exc:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", port))
+    except OSError as exc:
         raise TranslatorUnavailableError(
-            f"Invalid GGUF model {model_path}: {exc}"
+            f"Translator loopback port 127.0.0.1:{port} is unavailable: {exc}"
         ) from exc
 
-    if scan.is_mixed_or_ambiguous:
-        raise TranslatorUnavailableError(
-            f"GGUF model {model_path} has mixed or ambiguous type=42 layout "
-            f"(legacy_stq1={scan.legacy_stq1_count}, valid_q2_0={scan.valid_q2_0_count}, "
-            f"ambiguous={scan.ambiguous_type42_count})"
-        )
 
-    if scan.legacy_stq1_count > 0:
-        raise TranslatorUnavailableError(
-            f"GGUF model {model_path} has {scan.legacy_stq1_count} STQ1_0 tensors with legacy type=42 "
-            f"(PR #22836 expects GGML_TYPE_STQ1_0=43). "
-            f"Patch a writable copy with: python3 scripts/patch_stq1_gguf.py {model_path} -o <patched.gguf>"
-        )
+def _format_startup_failure(returncode: int, stderr_tail: str) -> str:
+    msg = f"llama-server exited prematurely with code {returncode}"
+    if stderr_tail:
+        msg = f"{msg}: {stderr_tail}"
+        if "has offset" in stderr_tail and "expected" in stderr_tail:
+            msg = (
+                f"{msg} (hint: this may be a PR #22836 STQ1_0 GGUF type mismatch "
+                "between legacy type=42 and type=43)"
+            )
+    return msg
 
 
-async def _is_loopback_port_in_use(port: int) -> bool:
-    """Return True if ``127.0.0.1:<port>`` already accepts TCP connections."""
-    try:
-        _reader, writer = await asyncio.wait_for(
-            asyncio.open_connection("127.0.0.1", port),
-            timeout=0.2,
-        )
-        writer.close()
+async def _terminate_proc_shielded(proc: asyncio.subprocess.Process) -> None:
+    """Terminate ``proc`` (SIGTERM -> wait -> SIGKILL -> wait), immune to outer cancellation."""
+    saved_cancel: Optional[asyncio.CancelledError] = None
+    if proc.returncode is None:
         try:
-            await asyncio.wait_for(writer.wait_closed(), timeout=0.2)
-        except Exception:
-            pass
-        return True
-    except (OSError, asyncio.TimeoutError):
-        return False
+            proc.terminate()
+        except ProcessLookupError:
+            return
+        deadline = time.monotonic() + 5.0
+        while proc.returncode is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=remaining)
+            except asyncio.TimeoutError:
+                break
+            except asyncio.CancelledError as exc:
+                saved_cancel = exc
+                break
+
+        if proc.returncode is None:
+            logger.warning("llama-server did not exit on SIGTERM; sending SIGKILL")
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            while proc.returncode is None:
+                try:
+                    await asyncio.shield(proc.wait())
+                except asyncio.CancelledError as exc:
+                    saved_cancel = exc
+
+    if saved_cancel is not None:
+        raise saved_cancel
 
 
 class LlamaTranslatorManager:
@@ -380,7 +401,8 @@ class LlamaTranslatorManager:
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._client: Optional[Any] = None
         self._stderr_task: Optional[asyncio.Task[None]] = None
-        self._stderr_tail: deque[str] = deque(maxlen=50)
+        self._stderr_chunks: deque[bytes] = deque()
+        self._stderr_bytes: int = 0
         self._active_config: Optional[LlamaTranslatorConfig] = None
 
     def _get_lock(self) -> asyncio.Lock:
@@ -396,21 +418,32 @@ class LlamaTranslatorManager:
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
-    async def _drain_stderr(
-        self,
-        stream: Optional[asyncio.StreamReader],
-        tail: deque[str],
-    ) -> None:
+    def _append_stderr_chunk(self, chunk: bytes) -> None:
+        if len(chunk) >= _STDERR_TAIL_MAX_BYTES:
+            self._stderr_chunks.clear()
+            self._stderr_chunks.append(chunk[-_STDERR_TAIL_MAX_BYTES:])
+            self._stderr_bytes = _STDERR_TAIL_MAX_BYTES
+            return
+        self._stderr_chunks.append(chunk)
+        self._stderr_bytes += len(chunk)
+        while self._stderr_bytes > _STDERR_TAIL_MAX_BYTES and self._stderr_chunks:
+            dropped = self._stderr_chunks.popleft()
+            self._stderr_bytes -= len(dropped)
+
+    def _stderr_tail_text(self) -> str:
+        if not self._stderr_chunks:
+            return ""
+        return b"".join(self._stderr_chunks).decode("utf-8", errors="replace").strip()
+
+    async def _drain_stderr(self, stream: Optional[asyncio.StreamReader]) -> None:
         if stream is None:
             return
         try:
             while True:
-                line = await stream.readline()
-                if not line:
+                chunk = await stream.read(4096)
+                if not chunk:
                     break
-                text = line.decode("utf-8", errors="replace").rstrip()
-                if text:
-                    tail.append(text)
+                self._append_stderr_chunk(chunk)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -422,32 +455,40 @@ class LlamaTranslatorManager:
         client: Optional[Any],
         stderr_task: Optional[asyncio.Task[None]],
     ) -> None:
-        if stderr_task is not None:
-            stderr_task.cancel()
-            try:
-                await stderr_task
-            except (asyncio.CancelledError, Exception):
-                pass
-
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.terminate()
-                await asyncio.wait_for(proc.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
-                logger.warning("llama-server did not exit on SIGTERM; sending SIGKILL")
+        """Terminate process first, then reap stderr task, and always close client."""
+        saved_cancel: Optional[asyncio.CancelledError] = None
+        try:
+            if proc is not None:
                 try:
-                    proc.kill()
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except Exception:
-                    logger.debug("llama-server kill wait failed", exc_info=True)
-            except ProcessLookupError:
-                pass
+                    await _terminate_proc_shielded(proc)
+                except asyncio.CancelledError as exc:
+                    saved_cancel = exc
 
-        if client is not None:
-            try:
-                await client.aclose()
-            except Exception:
-                logger.debug("llama-server httpx client close failed", exc_info=True)
+            if stderr_task is not None:
+                stderr_task.cancel()
+                while not stderr_task.done():
+                    try:
+                        await asyncio.shield(stderr_task)
+                    except asyncio.CancelledError as exc:
+                        if saved_cancel is None:
+                            saved_cancel = exc
+                        break
+                    except Exception:
+                        break
+        finally:
+            if client is not None:
+                while True:
+                    try:
+                        await asyncio.shield(client.aclose())
+                        break
+                    except asyncio.CancelledError as exc:
+                        saved_cancel = exc
+                    except Exception:
+                        logger.debug("llama-server httpx client close failed", exc_info=True)
+                        break
+
+        if saved_cancel is not None:
+            raise saved_cancel
 
     async def _reset_state_locked(self) -> None:
         proc = self._proc
@@ -470,19 +511,16 @@ class LlamaTranslatorManager:
         client: Any,
         httpx_mod: Any,
         cfg: LlamaTranslatorConfig,
-        stderr_tail: deque[str],
     ) -> None:
         deadline = time.monotonic() + cfg.startup_timeout_s
         last_err: Optional[str] = None
         while time.monotonic() < deadline:
             if proc.returncode is not None:
-                tail = "\n".join(stderr_tail)
                 raise TranslatorUnavailableError(
-                    f"llama-server exited prematurely with code {proc.returncode}"
-                    + (f": {tail}" if tail else "")
+                    _format_startup_failure(proc.returncode, self._stderr_tail_text())
                 )
             try:
-                resp = await client.get("/health", timeout=1.0)
+                resp = await client.get("/v1/models", timeout=1.0)
                 if resp.status_code == 200 and proc.returncode is None:
                     return
                 last_err = f"HTTP {resp.status_code}"
@@ -512,18 +550,14 @@ class LlamaTranslatorManager:
                 assert self._proc is not None
                 return cfg, self._proc, self._client
 
-            # Clean up any dead process or stale config before (re)starting.
             await self._reset_state_locked()
-            self._stderr_tail.clear()
+            self._stderr_chunks.clear()
+            self._stderr_bytes = 0
 
-            await asyncio.to_thread(validate_gguf_model_readonly, cfg.model_path)
-
-            if await _is_loopback_port_in_use(cfg.port):
-                raise TranslatorUnavailableError(
-                    f"Translator loopback port 127.0.0.1:{cfg.port} is already in use"
-                )
+            _check_loopback_port_bindable(cfg.port)
 
             effective_cpus = resolve_cpu_affinity(cfg.cpu_affinity)
+            api_key = secrets.token_urlsafe(24)
             cmd = [
                 cfg.llama_server_bin,
                 "-m", cfg.model_path,
@@ -535,6 +569,7 @@ class LlamaTranslatorManager:
                 "--temp", "0.0",
                 "-ngl", "0",
                 "--jinja",
+                "--api-key", api_key,
             ]
             logger.info(
                 "Starting llama-server on 127.0.0.1:%d (model=%s, threads=%d, ctx=%d, affinity=%s)",
@@ -548,12 +583,18 @@ class LlamaTranslatorManager:
             stderr_task: Optional[asyncio.Task[None]] = None
             client: Optional[Any] = None
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE,
-                )
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                except OSError as exc:
+                    raise TranslatorUnavailableError(
+                        f"Failed to launch llama-server ({cfg.llama_server_bin}): {exc}"
+                    ) from exc
+
                 if effective_cpus is not None and hasattr(os, "sched_setaffinity"):
                     try:
                         os.sched_setaffinity(proc.pid, effective_cpus)
@@ -565,17 +606,20 @@ class LlamaTranslatorManager:
                             exc,
                         )
 
-                stderr_task = asyncio.create_task(
-                    self._drain_stderr(proc.stderr, self._stderr_tail)
-                )
+                stderr_task = asyncio.create_task(self._drain_stderr(proc.stderr))
                 client = httpx_mod.AsyncClient(
                     base_url=cfg.base_url,
+                    headers={"Authorization": f"Bearer {api_key}"},
                     timeout=httpx_mod.Timeout(cfg.timeout_s),
                     trust_env=False,
                 )
-                await self._wait_until_ready(proc, client, httpx_mod, cfg, self._stderr_tail)
-            except BaseException:
+                await self._wait_until_ready(proc, client, httpx_mod, cfg)
+            except BaseException as exc:
                 await self._cleanup_resources(proc, client, stderr_task)
+                if isinstance(exc, OSError) and not isinstance(exc, TranslatorError):
+                    raise TranslatorUnavailableError(
+                        f"Translator OS error during startup: {exc}"
+                    ) from exc
                 raise
 
             # Publish only after readiness succeeds.
@@ -647,7 +691,6 @@ class LlamaTranslatorManager:
             if proc is not None and proc.returncode is not None:
                 await self._cleanup_if_dead_instance(proc)
             if cfg.lazy:
-                await asyncio.to_thread(validate_gguf_model_readonly, cfg.model_path)
                 return {
                     "status": "ok",
                     "backend": "llamacpp",
@@ -658,7 +701,7 @@ class LlamaTranslatorManager:
             raise TranslatorUnavailableError("llama-server is not running")
 
         try:
-            resp = await client.get("/health", timeout=2.0)
+            resp = await client.get("/v1/models", timeout=2.0)
         except httpx_mod.HTTPError as exc:
             if proc.returncode is not None:
                 await self._cleanup_if_dead_instance(proc)

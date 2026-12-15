@@ -140,6 +140,9 @@ RUN ldconfig \
     && set -- /usr/local/lib/libggml-cpu-*.so \
     && test -e "$1" \
     && for lib in "$@"; do ln -sf "$lib" /usr/local/bin/; done \
+    && set -- /usr/local/bin/libggml-cpu-*.so \
+    && test -e "$1" \
+    && ! ldd /usr/local/bin/llama-server | grep -q "not found" \
     && /usr/local/bin/llama-server --version \
     && /usr/local/bin/llama-server --list-devices
 
