@@ -130,7 +130,9 @@ def _write_fake_llama_server(
                 if not self._authorized(): return
                 if self.path != "/v1/chat/completions": self.send_response(404); self.end_headers(); return
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode())
-                user_text = req["messages"][-1]["content"]
+                if len(req["messages"]) != 1 or req["messages"][0]["role"] != "user":
+                    self.send_response(400); self.end_headers(); return
+                user_text = req["messages"][0]["content"].rsplit("\\n\\n", 1)[-1]
                 if user_text == "__SLEEP__": time.sleep(1.5)
                 if user_text == "__CRASH__": os._exit(42)
                 if req.get("temperature") != 0.0: self.send_response(400); self.end_headers(); return
@@ -336,9 +338,15 @@ def test_language_code_mapping_and_cpu_affinity(
     assert lt.resolve_language_name("zho_Hans") == "Simplified Chinese"
     assert lt.resolve_language_name("eng_Latn") == "English"
     assert lt.resolve_language_name("ja") == "Japanese"
-    msgs = lt.build_translation_messages("你好", "zho_Hans", "eng_Latn")
-    assert "Simplified Chinese" in msgs[0]["content"]
-    assert msgs[1] == {"role": "user", "content": "你好"}
+    msgs = lt.build_translation_messages("请问洗手间在哪", "zho_Hans", "eng_Latn")
+    assert msgs == [{
+        "role": "user",
+        "content": "Translate the following segment into English, without additional explanation.\n\n请问洗手间在哪",
+    }]
+    with pytest.raises(ValueError, match="must not be empty"):
+        lt.build_translation_messages("hi", "  ", "eng_Latn")
+    with pytest.raises(ValueError, match="must not be empty"):
+        lt.build_translation_messages("hi", "zho_Hans", "")
     with pytest.raises(ValueError, match="exceeds max span"):
         lt.parse_cpu_affinity("0-999999999")
     monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1, 2, 3}, raising=False)

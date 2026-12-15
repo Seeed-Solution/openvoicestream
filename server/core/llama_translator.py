@@ -209,18 +209,15 @@ def resolve_language_name(code: str) -> str:
 
 
 def build_translation_messages(text: str, src_lang: str, tgt_lang: str) -> list[dict[str, str]]:
-    """Build chat messages for Hy-MT1.5 simultaneous translation."""
-    src_name = resolve_language_name(src_lang)
+    """Build user-only chat messages matching Hy-MT1.5's official prompt template."""
+    # Validate src_lang even though the official template only interpolates tgt_name.
+    resolve_language_name(src_lang)
     tgt_name = resolve_language_name(tgt_lang)
-    system_prompt = (
-        "You are a professional simultaneous interpreter. "
-        f"Translate the user's {src_name} text into {tgt_name}. "
-        "Output only the translation, with no explanations or extra text."
+    prompt = (
+        f"Translate the following segment into {tgt_name}, "
+        f"without additional explanation.\n\n{text}"
     )
-    return [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": text},
-    ]
+    return [{"role": "user", "content": prompt}]
 
 
 def _parse_cpu_intervals(spec: str) -> list[tuple[int, int]]:
