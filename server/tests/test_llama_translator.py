@@ -97,6 +97,7 @@ def _write_fake_llama_server(
         args = parser.parse_args()
         args.port = int(args.port)
         assert args.host == "127.0.0.1"
+        assert "LLAMA_API_KEY" not in os.environ and "LLAMA_ARG_API_KEY_FILE" not in os.environ
         {pid_line}
         {key_line}
         {sig_line}
@@ -361,6 +362,7 @@ def test_e2e_long_stderr_api_key_timeout_recovery_and_shutdown(
     stub = _write_fake_llama_server(tmp_path / "fake-llama-server", count_file, pid_file, api_key_file=api_key_file, long_stderr_on_start=True)
     port = _free_tcp_port()
     monkeypatch.setenv("LLAMA_API_KEY", "stale-inherited-key")
+    monkeypatch.setenv("LLAMA_ARG_API_KEY_FILE", "/tmp/stale-key-file")
     _set_env(monkeypatch, model, stub, port, LAZY="1", TIMEOUT_S="0.4", STARTUP_TIMEOUT_S="5.0")
     mgr = lt.get_translator_manager()
     async def _scenario():

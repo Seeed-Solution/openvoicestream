@@ -576,7 +576,7 @@ class LlamaTranslatorManager:
             effective_cpus = resolve_cpu_affinity(cfg.cpu_affinity)
             api_key = f"ovs-{secrets.token_hex(24)}"
             auth_headers = {"Authorization": f"Bearer {api_key}"}
-            child_env = {k: v for k, v in os.environ.items() if k != "LLAMA_API_KEY"}
+            child_env = {k: v for k, v in os.environ.items() if k not in ("LLAMA_API_KEY", "LLAMA_ARG_API_KEY_FILE")}
             cmd = [
                 cfg.llama_server_bin, "-m", cfg.model_path,
                 "--host", "127.0.0.1", "--port", str(cfg.port),
