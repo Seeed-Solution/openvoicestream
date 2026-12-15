@@ -86,19 +86,12 @@ def _write_fake_llama_server(
         import time
 
         parser = argparse.ArgumentParser()
-        parser.add_argument("-m", required=True)
-        parser.add_argument("--host", default="127.0.0.1")
-        parser.add_argument("--port", type=int, required=True)
-        parser.add_argument("-t", type=int, default=4)
-        parser.add_argument("-c", type=int, default=1024)
-        parser.add_argument("-n", type=int, default=160)
-        parser.add_argument("--temp", type=float, default=0.0)
-        parser.add_argument("-ngl", type=int, default=0)
+        for f in ("-m", "--host", "--port", "-t", "-c", "-n", "--temp", "-ngl", "--api-key"):
+            parser.add_argument(f, default=None)
         parser.add_argument("--jinja", action="store_true")
-        parser.add_argument("--api-key", required=True)
         args = parser.parse_args()
-
-        assert args.host == "127.0.0.1", f"unexpected host {{args.host}}"
+        args.port = int(args.port)
+        assert args.host == "127.0.0.1"
         {pid_line}
         {key_line}
         {sig_line}
@@ -106,77 +99,37 @@ def _write_fake_llama_server(
         {stderr_line}
         {fail_line}
         {boot_sleep}
-
         count_path = Path({str(count_file)!r})
-        prev = int(count_path.read_text()) if count_path.exists() else 0
-        count_path.write_text(str(prev + 1))
-
+        count_path.write_text(str((int(count_path.read_text()) if count_path.exists() else 0) + 1))
         expected_auth = f"Bearer {{args.api_key}}"
-
         class Handler(BaseHTTPRequestHandler):
-            def log_message(self, fmt, *a):
-                pass
-
+            def log_message(self, fmt, *a): pass
             def _authorized(self) -> bool:
                 if self.headers.get("Authorization") != expected_auth:
-                    self.send_response(401)
-                    self.end_headers()
-                    return False
+                    self.send_response(401); self.end_headers(); return False
                 return True
-
-            def do_GET(self):
-                # Mirror real llama-server: /v1/models is unauthenticated, /props enforces --api-key.
-                if self.path == "/v1/models":
-                    body = json.dumps({{"data": [{{"id": "hy-mt"}}]}}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                if self.path == "/props":
-                    if not self._authorized():
-                        return
-                    body = json.dumps({{"default_generation_settings": {{}}}}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                self.send_response(404)
-                self.end_headers()
-
-            def do_POST(self):
-                if not self._authorized():
-                    return
-                if self.path != "/v1/chat/completions":
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                length = int(self.headers.get("Content-Length", "0"))
-                req = json.loads(self.rfile.read(length).decode())
-                user_text = req["messages"][-1]["content"]
-                if user_text == "__SLEEP__":
-                    time.sleep(1.5)
-                if user_text == "__CRASH__":
-                    os._exit(42)
-                if req.get("temperature") != 0.0:
-                    self.send_response(400)
-                    self.end_headers()
-                    return
-                reply = f"translated:{{user_text}}"
-                body = json.dumps({{
-                    "choices": [{{"message": {{"role": "assistant", "content": reply}}}}]
-                }}).encode()
-                self.send_response(200)
+            def _send_json(self, code: int, obj: dict):
+                body = json.dumps(obj).encode()
+                self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-        srv = ThreadingHTTPServer((args.host, args.port), Handler)
-        srv.serve_forever()
+                self.end_headers(); self.wfile.write(body)
+            def do_GET(self):
+                if self.path == "/v1/models": return self._send_json(200, {{"data": [{{"id": "hy-mt"}}]}})
+                if self.path == "/props":
+                    if self._authorized(): return self._send_json(200, {{"default_generation_settings": {{}}}})
+                    return
+                self.send_response(404); self.end_headers()
+            def do_POST(self):
+                if not self._authorized(): return
+                if self.path != "/v1/chat/completions": self.send_response(404); self.end_headers(); return
+                req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode())
+                user_text = req["messages"][-1]["content"]
+                if user_text == "__SLEEP__": time.sleep(1.5)
+                if user_text == "__CRASH__": os._exit(42)
+                if req.get("temperature") != 0.0: self.send_response(400); self.end_headers(); return
+                self._send_json(200, {{"choices": [{{"message": {{"role": "assistant", "content": f"translated:{{user_text}}"}}}}]}})
+        ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
         """
     )
     script_path.write_text(code, encoding="utf-8")
