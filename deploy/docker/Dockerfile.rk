@@ -52,6 +52,47 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         --wheel-dir /tmp/pyopenjtalk-wheel 'pyopenjtalk==0.4.1'
 
 # ===========================================================================
+# Stage: llama-server-builder — build llama.cpp PR #22836 (STQ1_0) llama-server
+# ===========================================================================
+FROM debian:12-slim AS llama-server-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+ARG LLAMA_CPP_REPO=https://github.com/ggml-org/llama.cpp.git
+ARG LLAMA_CPP_PR_REF=refs/pull/22836/head
+ARG LLAMA_CPP_COMMIT=1e411d8f5a1e23525fa3265dfb4bd76265465397
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git ca-certificates cmake build-essential \
+    && rm -rf /var/lib/apt/lists/* \
+    && git init /src/llama.cpp \
+    && cd /src/llama.cpp \
+    && git remote add origin "${LLAMA_CPP_REPO}" \
+    && (git fetch --depth 1 origin "${LLAMA_CPP_COMMIT}" || git fetch origin "${LLAMA_CPP_PR_REF}") \
+    && git checkout --detach "${LLAMA_CPP_COMMIT}" \
+    && sed -i '/ggml_add_cpu_backend_variant(armv9\.2_/d' ggml/src/CMakeLists.txt \
+    && rm -rf tools/ui/dist \
+    && cmake -B build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DGGML_NATIVE=OFF \
+        -DGGML_CPU_ALL_VARIANTS=ON \
+        -DGGML_BACKEND_DL=ON \
+        -DLLAMA_CURL=OFF \
+        -DLLAMA_OPENSSL=OFF \
+        -DLLAMA_BUILD_UI=OFF \
+        -DLLAMA_USE_PREBUILT_UI=OFF \
+        -DLLAMA_BUILD_TESTS=OFF \
+        -DLLAMA_BUILD_EXAMPLES=OFF \
+    && cmake --build build --target llama-server -j"$(nproc)" \
+    && mkdir -p /opt/llama-dist/bin /opt/llama-dist/lib \
+    && cp build/bin/llama-server /opt/llama-dist/bin/llama-server \
+    && find build -type f \( -name 'libllama*.so*' -o -name 'libggml*.so*' -o -name 'libmtmd*.so*' \) -exec cp -P {} /opt/llama-dist/lib/ \; \
+    && find build -type l \( -name 'libllama*.so*' -o -name 'libggml*.so*' -o -name 'libmtmd*.so*' \) -exec cp -P {} /opt/llama-dist/lib/ \; \
+    && test -x /opt/llama-dist/bin/llama-server \
+    && set -- /opt/llama-dist/lib/libggml-cpu-*.so \
+    && test -e "$1" \
+    && rm -rf /src/llama.cpp
+
+# ===========================================================================
 # Stage: base — code + RK runtime libs + pip deps (both variants)
 # ===========================================================================
 #
@@ -89,6 +130,21 @@ ENV PIP_INDEX_URL=${PIP_INDEX}
 # Python venv
 RUN python3 -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
+
+# Install llama-server + shared/DL CPU backends in runtime-os so both `base`
+# (`final-thick`, `final-ja`) and `convonly-base` (`final-convonly`, `final-slim`)
+# inherit them.
+COPY --from=llama-server-builder /opt/llama-dist/bin/llama-server /usr/local/bin/llama-server
+COPY --from=llama-server-builder /opt/llama-dist/lib/ /usr/local/lib/
+RUN ldconfig \
+    && set -- /usr/local/lib/libggml-cpu-*.so \
+    && test -e "$1" \
+    && for lib in "$@"; do ln -sf "$lib" /usr/local/bin/; done \
+    && set -- /usr/local/bin/libggml-cpu-*.so \
+    && test -e "$1" \
+    && ! ldd /usr/local/bin/llama-server | grep -q "not found" \
+    && /usr/local/bin/llama-server --version \
+    && /usr/local/bin/llama-server --list-devices
 
 # Legacy targets retain their existing dependency and editable-install path.
 FROM runtime-os AS base
