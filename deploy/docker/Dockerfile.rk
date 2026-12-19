@@ -163,6 +163,7 @@ FROM runtime-os AS base
 RUN pip install --no-cache-dir --index-url ${PIP_INDEX} \
         'numpy<2' \
         'num2words==0.5.14' \
+        'janome==0.5.0' \
         soundfile \
         "pysbd>=0.3.4" \
         "webrtcvad-wheels>=2.0.14" \

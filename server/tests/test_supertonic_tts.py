@@ -178,7 +178,48 @@ def test_cancel_between_sentences_and_resume(tmp_path):
     assert list(gen) == []
     assert len(backend._runner.calls) == 1
     assert backend.synthesize("8:30 Uhr", language="de")[0].startswith(b"RIFF")
-    assert "".join(map(chr, backend._runner.calls[-1][0])) == "<de>halb neun Uhr.</de>"
+    assert "".join(map(chr, backend._runner.calls[-1][0])) == "<de>halb neun.</de>"
+
+
+def test_japanese_kana_dictionary_is_opt_in_and_preserves_spacing(monkeypatch):
+    from server.core import supertonic_normalize
+    monkeypatch.delenv("TTS_SUPERTONIC_JA_KANA", raising=False)
+    assert supertonic_normalize.normalize_text("受付で 上着。\n", "ja") == "受付で 上着。\n"
+    monkeypatch.setenv("TTS_SUPERTONIC_JA_KANA", "1")
+    assert supertonic_normalize.normalize_text("受付で 上着。\n", "ja") == "うけつけで うわぎ。\n"
+    expanded = supertonic_normalize.normalize_text("\n15分、8:30\t", "ja")
+    assert expanded.startswith("\n") and expanded.endswith("\t")
+    assert expanded == "\n十五分、八時三十分\t"
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("10分", "十分"), ("4:00", "四時"), ("9:01", "九時一分"),
+    ("8:30", "八時三十分"),
+])
+def test_japanese_kana_flag_preserves_existing_numeric_normalization(monkeypatch, text, expected):
+    from server.core import supertonic_normalize
+    monkeypatch.setenv("TTS_SUPERTONIC_JA_KANA", "1")
+    assert supertonic_normalize.normalize_text(text, "ja") == expected
+
+
+@pytest.mark.parametrize("text", ["15 分", "15 分後", "15  分", "10分", "受付で15分", "１５分", "١٥分"])
+def test_japanese_digits_bypass_dictionary(monkeypatch, text):
+    from server.core import supertonic_normalize
+    monkeypatch.setenv("TTS_SUPERTONIC_JA_KANA", "1")
+    monkeypatch.setattr(
+        supertonic_normalize, "_japanese_reading",
+        lambda _text: (_ for _ in ()).throw(AssertionError("dictionary must be bypassed")),
+    )
+    supertonic_normalize.normalize_text(text, "ja")
+
+
+def test_japanese_kana_dictionary_leaves_unknown_tokens_and_other_languages(monkeypatch):
+    from server.core import supertonic_normalize
+    monkeypatch.setenv("TTS_SUPERTONIC_JA_KANA", "1")
+    result = supertonic_normalize.normalize_text("𠮷野家、受付", "ja")
+    assert "𠮷野家" in result and result.endswith("、うけつけ")
+    assert supertonic_normalize.normalize_text("雨が降ります", "ja") == "あめが降ります"
+    assert supertonic_normalize.normalize_text("受付", "en") == "受付"
 
 
 def test_stream_error_is_a_client_error_only_for_invalid_input(tmp_path):

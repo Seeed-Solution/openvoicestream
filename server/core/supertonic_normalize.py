@@ -4,9 +4,51 @@ Only explicit language tags and ASCII digits. Bare numbers, dates, fractions,
 signed temperatures and unsupported formats are outside this small grammar.
 """
 from functools import lru_cache
+import os
 import re
+import threading
 
 from num2words import num2words
+
+_JA_TOKENIZER = None
+_JA_TOKENIZER_LOCK = threading.Lock()
+_KANJI = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+
+
+def _hiragana(value: str) -> str:
+    return "".join(chr(ord(char) - 0x60) if "ァ" <= char <= "ヶ" else char for char in value)
+
+
+def _japanese_reading(text: str) -> str:
+    """Convert kanji tokens using Janome only when the opt-in flag is enabled."""
+    global _JA_TOKENIZER
+    if os.environ.get("TTS_SUPERTONIC_JA_KANA", "0").strip().lower() not in {"1", "true", "yes"}:
+        return text
+    with _JA_TOKENIZER_LOCK:
+        if _JA_TOKENIZER is None:
+            from janome.tokenizer import Tokenizer
+            _JA_TOKENIZER = Tokenizer()
+        def convert(chunk: re.Match[str]) -> str:
+            parts = []
+            for token in _JA_TOKENIZER.tokenize(chunk.group(0)):
+                surface = token.surface
+                reading = getattr(token, "reading", None)
+                # Restrict conversion to nouns. Verb/adjective readings can be
+                # context-sensitive and were observed to change 降ります into an
+                # incorrect reading. Janome's noun subcategories include both
+                # the general 上着 entry and the 受付 サ変接続 entry.
+                pos = getattr(token, "part_of_speech", "").split(",")
+                if (len(pos) > 1 and pos[0] == "名詞" and pos[1] in {"一般", "サ変接続"}
+                        and _KANJI.search(surface) and reading and reading != "*"):
+                    parts.append(_hiragana(reading))
+                else:
+                    parts.append(surface)
+            return "".join(parts)
+
+        # Janome versions differ in whether standalone whitespace tokens are
+        # emitted. Process non-whitespace spans so all original spacing survives.
+        # Keep the tokenizer and its mutable buffers under one lock.
+        return re.sub(r"\S+", convert, text)
 
 # Match the minute unit already written by the caller, preserving inflections.
 _UNITS = {
@@ -79,7 +121,7 @@ def _clock(h, m, lang, suffix):
         return hour + (" والنصف" if m == 30 else " و" + b + " دقيقة" if m else "")
     if lang == "de":
         if m == 30 and 1 <= h <= 11:
-            return "halb " + _number(h + 1, lang) + suffix
+            return "halb " + _number(h + 1, lang)
         return ("ein" if h == 1 else a) + " Uhr" + (" " + b if m else "")
     if lang in ("nl", "sv", "da", "hu") and m == 30 and 1 <= h <= 11:
         prefix = {"nl": "half", "sv": "halv", "da": "halv", "hu": "fél"}[lang]
@@ -150,7 +192,6 @@ def normalize_text(text: str, lang: str) -> str:
     """Normalize explicit local units and clocks. Unknown tags pass through."""
     if lang not in _UNITS:
         return text
-
     def speak(match):
         if match["interval"] is not None:
             return match[0]
@@ -163,4 +204,6 @@ def normalize_text(text: str, lang: str) -> str:
             word += " "
         return word
 
+    if lang == "ja" and not re.search(r"\d", text):
+        text = _japanese_reading(text)
     return _pattern(lang).sub(speak, text)
