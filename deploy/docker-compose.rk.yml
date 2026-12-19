@@ -11,11 +11,8 @@
 
 services:
   speech:
-    # Built on spark from fix/asr-slot-min 3dc82080 (rkvoice-stream 2a30410).
-    # Do not go back to rk-20260803b: its Qwen3-ASR drops text older than the
-    # 5 s rolling window and leaks the prompt word into partials.
-    # See deploy/IMAGE-TAGS.md.
-    image: ${SPEECH_IMAGE:-sensecraft-missionpack.seeed.cn/solution/seeed-local-voice:rk-20261209-asrfix}
+    # Unified RK3576/RK3588 image; override SPEECH_IMAGE for a reviewed build.
+    image: ${SPEECH_IMAGE:-sensecraft-missionpack.seeed.cn/solution/seeed-local-voice:rk-20261219-unified}
     container_name: openvoicestream
     privileged: true
     init: true
@@ -56,13 +53,13 @@ services:
       - ASR_FINAL_STOP_MIN_CHUNKS=${ASR_FINAL_STOP_MIN_CHUNKS:-}
       - ASR_MODEL_DIR=/opt/asr/models
       - RKLLM_LIB_PATH=/opt/asr/lib/librkllmrt.so
-      - RK_ARTIFACT_AUTO_DOWNLOAD=${RK_ARTIFACT_AUTO_DOWNLOAD:-1}
+      - RK_ARTIFACT_AUTO_DOWNLOAD=${RK_ARTIFACT_AUTO_DOWNLOAD:-}
       - RK_ARTIFACT_REPO_ID=${RK_ARTIFACT_REPO_ID:-harvestsu/seeed-local-voice-rk-artifacts}
       - RK_ARTIFACT_MANIFEST=${RK_ARTIFACT_MANIFEST:-/opt/speech/deploy/artifacts/rk_manifest.json}
-      - RK_ARTIFACT_SET=${RK_ARTIFACT_SET:-rk3576-multilang-2026-05-17}
+      - RK_ARTIFACT_SET=${RK_ARTIFACT_SET:-}
       - RK_ARTIFACT_ROOT=${RK_ARTIFACT_ROOT:-/}
       - RK_ARTIFACT_REVISION=${RK_ARTIFACT_REVISION:-main}
-      - HF_ENDPOINT=${HF_ENDPOINT:-}
+      - HF_ENDPOINT=${HF_ENDPOINT:-https://hf-mirror.com}
       # True streaming: 400 ms chunks + left-context encoder + silero VAD
       # endpoint pre-fire → near-zero stop→final latency. Required for the
       # multi_utterance V2V path (see docs/api/v2v-stream.md) to surface
@@ -79,7 +76,8 @@ services:
       - QWEN3_ASR_FRONTEND_EOU_MIN_AUDIO_S=${QWEN3_ASR_FRONTEND_EOU_MIN_AUDIO_S:-}
       - VAD_ENDPOINT_SILENCE_MS=${VAD_ENDPOINT_SILENCE_MS:-}
       # ── TTS ─────────────────────────────────────────────────────────
-      - TTS_BACKEND=matcha_rknn
+      - TTS_BACKEND=${TTS_BACKEND:-}
+      - TTS_SUPERTONIC_JA_KANA=${TTS_SUPERTONIC_JA_KANA:-0}
       - TTS_MODEL_DIR=/opt/tts/models
       - SHERPA_TTS_MODEL_DIR=/opt/tts/models/matcha-icefall-zh-en
       - TTS_PROVIDER=cpu
