@@ -2,14 +2,10 @@
 slv_url: "${OVS_SLV_URL:-ws://127.0.0.1:8621/v2v/stream}"
 
 slv_config:
-  # DEVICE DEPLOYMENTS: pin the operator's language here (e.g. via the
-  # ${ASR_LANGUAGE:-...} env pattern used in
-  # deploy/conversation/agent-config.yaml). Leaving this `auto` puts a
-  # Chinese deployment on per-utterance language ID — this value becomes the
-  # v2v session's asr_language and is the ONLY language knob the RK and
-  # Jetson Qwen3-ASR backends have. The solution pins `zh` for that reason.
-  asr_language: auto
-  tts_language: zh
+  # Device profiles may pin both languages through these environment values.
+  # Standalone runs retain auto ASR and zh TTS when the variables are unset.
+  asr_language: "${ASR_LANGUAGE:-auto}"
+  tts_language: "${TTS_LANGUAGE:-zh}"
   tts_speaker_id: null
   tts_speed: 1.0
   sample_rate: 16000

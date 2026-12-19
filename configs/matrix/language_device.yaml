@@ -15,16 +15,9 @@
 #                 ceiling is 35-56% CER on every board measured,
 #                 BENCHMARKS.md:20).
 #
-# Deviation from docs/specs/p-voice-split-multilingual-spec.md section 3 that is
-# deliberate and must be re-read when the targeted bench lands: that table names
-# Whisper + Kokoro for the "English and other" column on Orin NX / RK3576 /
-# RK3588. No profile in configs/profiles/ pairs a Whisper ASR backend with any
-# TTS backend - every Whisper profile there is ASR-only (orin-whisper.json,
-# rk3576-whisper.json, rk3588-whisper.json, rpi5-hailo-whisper*.json all carry
-# tts_backend: null). Building those pairings is part of the targeted bench, not
-# of this matrix. Until then the non-Chinese lanes route to the existing
-# combined profiles, and each cell records the Whisper/Kokoro pairing the spec
-# wants under planned_alternative.
+# A cell describes only its selected profile. Alternative routes are documented
+# under planned_alternative when they exist. RK Supertonic multilingual lanes
+# are an independent profile choice and do not imply a Whisper or Kokoro pair.
 
 version: 1
 schema: language_device_matrix/v1
@@ -265,50 +258,54 @@ cells:
       - cat release/final-toggle1-validation.json SHA256 9a6140e6d9769ed97e7fa732880b8d4e1603a7d778a12c95167c420d31b190da - same-service TTS/ASR roundtrip; digit normalization retained, not a new LLM/V2V acceptance
     planned_alternative: null
 
-  - device: rk3576
+  - &rk3576_supertonic
+    device: rk3576
     group: en
     status: measured
-    ovs_profile: rk3576-piper
+    ovs_profile: rk3576-supertonic3
     asr: {backend: rk.asr, model: Qwen3-ASR RKNN encoder + RKLLM decoder, quant: w4a16_g128}
-    tts: {backend: rk.tts, model: PiperDP128 English + Matcha Chinese fallback, quant: RKNN frontend + flow decoder / ORT acoustic + RKNN Vocos}
+    tts: {backend: rk.supertonic3, model: Supertonic 3 multilingual TTS, quant: "FP16 RKNN, 6 steps, 64/128 buckets"}
     env: {}
     evidence:
+      - docs/perf/supertonic3-rk-20261219.md - RK3576 median TTS 424.60 ms and ASR 2261.11 ms across 21 one-sentence A rows
+      - docs/perf/supertonic3-rk-20261219.md - each language is limited to one measured sentence and row-level deviations are recorded
+    planned_alternative: null
 
-      - 'run on reComputer RK3576 2026-09-20 with OVS_PROFILE=rk3576-piper: a 3.84 s corpus recording (bench/perf/corpus/short/en_short_01.wav) transcribed word for word by the in-service ASR, answered by a cloud LLM, and spoken back by Piper; the reply audio transcribed back word for word through the spark trt_edgellm ASR'
-
-      - TTS first frame within 10 ms of the reply text; one decode of a full sentence is 291 ms for 5.2 s of audio (RTF 0.056), measured on the same board
-
-      - docs/piper-frontend-npu-migration.md:147 - perf3-fix735 HTTP NPU/CPU measurements; this is component/runtime evidence, not a new full V2V acceptance
-
-      - docs/piper-frontend-npu-migration.md:149 - Chinese fallback comparison is retained as component evidence; mixed-text normalization differs
-
-      - cat release/final-toggle1-validation.json SHA256 9a6140e6d9769ed97e7fa732880b8d4e1603a7d778a12c95167c420d31b190da - same-service TTS/ASR roundtrip; digit normalization retained, not a new LLM/V2V acceptance
-
-      - 'send vad=none: the RK ASR backend owns endpointing, and a client-side VAD races it and silently truncates the turn (observed here: 1.20 s of a 3.84 s utterance)'
-    planned_alternative:
-      description: Whisper base/10s RKNN encoder + ONNX KV decoder ASR + Kokoro ConvOnly TTS, per spec section 3
-      asr_profile: rk3576-whisper
-      tts_profile: rk3576-kokoro-convonly
-      blocked_on: both halves exist as separate ASR-only / TTS-only profiles; the combined profile needs the targeted bench
-      evidence:
-        - docs/perf/whisper-cross-device-20260827.md:58
-        - configs/profiles/rk3576-kokoro-convonly.json:2
+  - {<<: *rk3576_supertonic, group: other, language: es}
+  - {<<: *rk3576_supertonic, group: other, language: ru}
+  - {<<: *rk3576_supertonic, group: other, language: tr}
+  - {<<: *rk3576_supertonic, group: other, language: de}
+  - {<<: *rk3576_supertonic, group: other, language: id}
+  - {<<: *rk3576_supertonic, group: other, language: it}
+  - {<<: *rk3576_supertonic, group: other, language: sv}
+  - {<<: *rk3576_supertonic, group: other, language: pl}
+  - {<<: *rk3576_supertonic, group: other, language: pt}
+  - {<<: *rk3576_supertonic, group: other, language: cs}
+  - {<<: *rk3576_supertonic, group: other, language: el}
+  - {<<: *rk3576_supertonic, group: other, language: fr}
+  - {<<: *rk3576_supertonic, group: other, language: nl}
+  - {<<: *rk3576_supertonic, group: other, language: fi}
+  - {<<: *rk3576_supertonic, group: other, language: ro}
+  - {<<: *rk3576_supertonic, group: other, language: hu}
+  - {<<: *rk3576_supertonic, group: other, language: ja}
+  - {<<: *rk3576_supertonic, group: other, language: ko}
+  - {<<: *rk3576_supertonic, group: other, language: ar}
+  - {<<: *rk3576_supertonic, group: other, language: vi}
 
   - device: rk3576
     group: other
     status: unsupported
     ovs_profile: null
     reason: >-
-      RK3576 TTS is Matcha icefall zh-en only (configs/profiles/rk3576-default.json
-      SHERPA_TTS_MODEL_DIR). The multilingual Kokoro ConvOnly bundle exists but only
-      as a TTS-only profile (rk3576-kokoro-convonly.json, asr_backend null), so no
-      profile on this board speaks a language outside zh/en.
+      No selected RK3576 profile has a validated TTS route for hi, da, yue, th, ms,
+      tl, fa, or mk. The opt-in Supertonic 3 profile is limited to the explicit
+      language cells above and does not provide a fallback for these eight languages.
     reason_zh: >-
-      RK3576 的 TTS 仅有 Matcha icefall zh-en；多语 Kokoro ConvOnly 只有 TTS-only
-      profile，尚无 ASR+TTS 组合 profile。
+      hi、da、yue、th、ms、tl、fa、mk 八种语言目前没有经过验证的 RK3576 TTS 路由。
+      Supertonic 3 仅对上方显式语言单元开放，不对这些语言静默回退。
     evidence:
-      - configs/profiles/rk3576-default.json:38 - SHERPA_TTS_MODEL_DIR=/opt/tts/models/matcha-icefall-zh-en
-      - configs/profiles/rk3576-kokoro-convonly.json:4 - asr_backend null
+      - configs/profiles/rk3576-supertonic3.json:2 - explicit opt-in multilingual profile
+      - docs/perf/supertonic3-rk-20261219.md - unsupported-language selection boundary
 
   # ---------------------------------------------------------------- RK3588
   - device: rk3588
@@ -322,27 +319,39 @@ cells:
       - configs/profiles/rk3588-default.json:2 - Qwen3 ASR + Matcha validated by TTS-to-ASR closed loop; W8A8 default after the 2026-06-09 recheck
     planned_alternative: null
 
-  - device: rk3588
+  - &rk3588_supertonic
+    device: rk3588
     group: en
     status: measured
-    ovs_profile: rk3588-piper
+    ovs_profile: rk3588-supertonic3
     asr: {backend: rk.asr, model: Qwen3-ASR RKNN encoder + RKLLM decoder, quant: w8a8}
-    tts: {backend: rk.tts, model: piper-en-us-lessac, quant: ORT encoder + RKNN flow_decoder 512mel}
+    tts: {backend: rk.supertonic3, model: Supertonic 3 multilingual TTS, quant: "FP16 RKNN, 6 steps, 64/128 buckets"}
     env: {}
     evidence:
+      - docs/perf/supertonic3-rk-20261219.md - RK3588 median TTS 286.87 ms and ASR 868.75 ms across 21 one-sentence A rows
+      - docs/perf/supertonic3-rk-20261219.md - each language is limited to one measured sentence and row-level deviations are recorded
+    planned_alternative: null
 
-      - 'run on reComputer RK3588 2026-09-20 with OVS_PROFILE=rk3588-piper: a 3.84 s corpus recording (bench/perf/corpus/short/en_short_01.wav) transcribed word for word by the in-service ASR, answered by a cloud LLM, and spoken back by Piper; the reply audio transcribed back word for word through the spark trt_edgellm ASR'
-
-      - TTS first frame within 10 ms of the reply text; one decode of a full sentence is 190 ms for 5.2 s of audio (RTF 0.036), measured on the same board
-
-      - 'send vad=none: the RK ASR backend owns endpointing, and a client-side VAD races it and silently truncates the turn (observed here: 1.20 s of a 3.84 s utterance)'
-    planned_alternative:
-      description: Whisper base hybrid ASR + Kokoro RKNN TTS, per spec section 3
-      asr_profile: rk3588-whisper
-      tts_profile: rk3588-kokoro-rknn
-      blocked_on: rk3588-kokoro-rknn already pairs Qwen3 ASR with Kokoro; the Whisper-ASR variant needs the targeted bench
-      evidence:
-        - docs/perf/whisper-cross-device-20260827.md:53
+  - {<<: *rk3588_supertonic, group: other, language: es}
+  - {<<: *rk3588_supertonic, group: other, language: ru}
+  - {<<: *rk3588_supertonic, group: other, language: tr}
+  - {<<: *rk3588_supertonic, group: other, language: de}
+  - {<<: *rk3588_supertonic, group: other, language: id}
+  - {<<: *rk3588_supertonic, group: other, language: it}
+  - {<<: *rk3588_supertonic, group: other, language: sv}
+  - {<<: *rk3588_supertonic, group: other, language: pl}
+  - {<<: *rk3588_supertonic, group: other, language: pt}
+  - {<<: *rk3588_supertonic, group: other, language: cs}
+  - {<<: *rk3588_supertonic, group: other, language: el}
+  - {<<: *rk3588_supertonic, group: other, language: fr}
+  - {<<: *rk3588_supertonic, group: other, language: nl}
+  - {<<: *rk3588_supertonic, group: other, language: fi}
+  - {<<: *rk3588_supertonic, group: other, language: ro}
+  - {<<: *rk3588_supertonic, group: other, language: hu}
+  - {<<: *rk3588_supertonic, group: other, language: ja}
+  - {<<: *rk3588_supertonic, group: other, language: ko}
+  - {<<: *rk3588_supertonic, group: other, language: ar}
+  - {<<: *rk3588_supertonic, group: other, language: vi}
 
   - device: rk3588
     group: other
