@@ -1,6 +1,6 @@
 # Supertonic 3 RK multilingual acceptance
 
-This document is generated only from `rk3576-final.jsonl` and `rk3588-final.jsonl`.
+The tables and timing statistics were computed from `rk3576-final.jsonl` and `rk3588-final.jsonl`.
 The image release record is in [deploy/IMAGE-TAGS.md](../../deploy/IMAGE-TAGS.md).
 The client used the normalization function from the same image source for these
 calls. The 2026-12-14 empty-directory TTS download and read-only ASR reuse are

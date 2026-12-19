@@ -65,6 +65,101 @@ shipped profiles is in the README; a profile looks like:
 To add a device variant, copy the closest profile and edit `env` +
 `{asr,tts}_backend`. You do not touch Python.
 
+### RK3576/RK3588 multilingual voice profile
+
+#### Profile selection
+
+Run `tools/resolve_profile.py` before deployment to select a profile from the
+language and device matrix. The matrix routes these 21 languages to Supertonic
+on both RK boards, including `en`, `es`, `ru`, `tr`, `de`, `id`, `it`, `sv`, `pl`, `pt`,
+`cs`, `el`, `fr`, `nl`, `fi`, `ro`, `hu`, `ja`, `ko`, `ar`, and `vi`. Japanese,
+Korean, Arabic and Vietnamese are conditional recommendations. Greek, Romanian
+and Hungarian have short-sentence deviation evidence. Chinese (`zh`) keeps
+Matcha. The other eight languages are rejected on RK3576 and remain untested
+on the RK3588 Kokoro route.
+
+The profile selects the backend at deployment. Set `language` in each `/tts`
+JSON request. Supertonic defaults to English when the field is omitted. The
+service keeps the selected backend across requests. Chinese is unsupported by
+this backend. Hindi and Danish are accepted by the runtime but are not
+recommended. Select a different profile and redeploy when changing the backend.
+
+#### Deploy Supertonic
+
+The RK compose files use the shared ARM64 image
+`seeed-local-voice:rk-20261219-unified` by default. `SPEECH_IMAGE` overrides
+the image in `docker-compose.rk.yml` and `docker-compose.rk3588.yml`. The HA
+compose uses `VOICE_IMAGE`. Run only the command for your board. The release
+image digest is
+`sha256:b408d0f4797ad2211b612924d4d5648765b182ce2ec8b93d72f1e7357cd1ebed`.
+The image is based on `rk-20261209-asrfix` and does not contain `llama-server`.
+
+RK3576 deployment
+
+```bash
+OVS_PROFILE=rk3576-supertonic3 \
+SPEECH_IMAGE=sensecraft-missionpack.seeed.cn/solution/seeed-local-voice:rk-20261219-unified \
+docker compose -f deploy/docker-compose.rk.yml up -d
+```
+
+RK3588 deployment
+
+```bash
+OVS_PROFILE=rk3588-supertonic3 \
+SPEECH_IMAGE=sensecraft-missionpack.seeed.cn/solution/seeed-local-voice:rk-20261219-unified \
+docker compose -f deploy/docker-compose.rk3588.yml up -d
+```
+
+For model downloads, domestic-network devices use `HF_ENDPOINT`. The compose
+default is `https://hf-mirror.com`. RK artifact downloads retain a `.part`
+file and resume with HTTP Range requests after interruption. A completed file
+is replaced only after size and SHA-256 verification. The default domestic
+mirror can be selected with this environment setting.
+
+```bash
+HF_ENDPOINT=https://hf-mirror.com \
+RK_ARTIFACT_AUTO_DOWNLOAD=1 \
+OVS_PROFILE=rk3588-supertonic3 \
+docker compose -f deploy/docker-compose.rk3588.yml up -d
+```
+
+The Japanese option `TTS_SUPERTONIC_JA_KANA=1` applies only to common nouns and
+サ変接続名詞, also called verbal nouns. An entire input text containing Unicode
+decimal digits skips the dictionary. The existing rules for
+ASCII time, temperature, and minute expressions remain unchanged. The kanji
+十分 expression remains ambiguous. Handwritten kana can control the reading,
+but complete disambiguation is not guaranteed. The default is `0` and the
+setting does not change the language recommendation matrix.
+
+The explicit HTTP form carries the language in JSON.
+
+```bash
+curl -X POST http://127.0.0.1:8621/tts \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"受付で待ってください。","language":"ja","speaker_id":0}' \
+  --output response.wav
+```
+
+See the [Supertonic RK performance record](perf/supertonic3-rk-20261219.md).
+
+#### Rollback
+
+Rollback must restore the matching previous compose file, profile configs and
+environment together. Restoring only an image while keeping a Supertonic
+profile can select the wrong backend or artifact set. The exact previous
+speech image and variable values from commit `4955ba14` were
+
+| Compose file | Previous speech image | Previous profile variables |
+| --- | --- | --- |
+| `deploy/docker-compose.rk.yml` | `sensecraft-missionpack.seeed.cn/solution/seeed-local-voice:rk-20261209-asrfix` through `SPEECH_IMAGE` | `OVS_PROFILE` unset, `OVS_PROFILE_DEFAULT=rk3576-default`, `TTS_BACKEND=matcha_rknn`, `RK_ARTIFACT_SET=rk3576-multilang-2026-05-17`, `RK_ARTIFACT_AUTO_DOWNLOAD=1` |
+| `deploy/docker-compose.rk3588.yml` | `sensecraft-missionpack.seeed.cn/solution/seeed-local-voice:rk-qwen3asr-opt-20260610` | `OVS_PROFILE` unset, `OVS_PROFILE_DEFAULT=rk3588-default`, `TTS_BACKEND=matcha_rknn`, `RK_ARTIFACT_SET=rk3588-multilang-2026-05-17`, `RK_ARTIFACT_AUTO_DOWNLOAD=1` |
+| `deploy/docker-compose.rk3588-ha.yml` | `sensecraft-missionpack.seeed.cn/solution/openvoicestream:rk-20260803b` through `VOICE_IMAGE` | `OVS_PROFILE=rk3588-multilang`, `OVS_PROFILE_DEFAULT=rk3588-default`, `TTS_BACKEND=matcha_rknn`, `RK_ARTIFACT_SET=rk3588-multilang-2026-05-17`, `RK_ARTIFACT_AUTO_DOWNLOAD=1` |
+
+Use the matching previous compose and configs as a set, preserve existing
+model volumes, restore the previous `.env`, and unset any remaining Supertonic
+overrides before bringing the service back up. Keep pre-existing custom
+environment values that are unrelated to the Supertonic selection.
+
 ## Operator-facing env vars
 
 These are the knobs you might actually set. **Everything else** (the
