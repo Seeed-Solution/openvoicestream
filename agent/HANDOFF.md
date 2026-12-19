@@ -26,10 +26,10 @@ SLV `/v2v/stream` 适配层重写为 per-utterance ASR session 模型，修了�
 
 | 仓库 | 路径 | 说明 |
 |---|---|---|
-| **agent**（本项目） | `/Users/harvest/project/seeed-local-voice/agent/` | Mac 本机跑，对话/状态机/dashboard |
-| **edge-llm wrapper** | `/Users/harvest/project/edge-llm-chat-service/` | 包 TensorRT-Edge-LLM，HTTP 服务，docker 部署 Orin |
-| **SLV (上游)** | `/Users/harvest/project/seeed-local-voice/` 父目录 | ASR/TTS WebSocket 服务，**不要碰它的 app/ 或 deploy/** |
-| **TRT-Edge-LLM (上游 fork)** | `/Users/harvest/project/tensorrt-edge-llm/` | NVIDIA 引擎 + pybind，分支 `highperf/runtime-service` |
+| **agent**（本项目） | `agent/`（本仓子目录） | 本机/边缘端跑，对话/状态机/dashboard |
+| **edge-llm wrapper** | `../edge-llm-chat-service/` | 包 TensorRT-Edge-LLM，HTTP 服务，docker 部署 Orin |
+| **SLV (上游)** | `.`（本仓 `server/` 与 `deploy/`） | ASR/TTS WebSocket 服务，**改动前确认服务侧边界** |
+| **TRT-Edge-LLM (上游 fork)** | `../tensorrt-edge-llm/` | NVIDIA 引擎 + pybind，分支 `highperf/runtime-service` |
 
 ### Agent 关键文件
 
@@ -49,11 +49,11 @@ agent/ovs_agent/
     ├── llm_availability.py    # A1+A5 探活 + 5态机（含 UNKNOWN）
     └── static/{html,css,js}   # Dashboard 前端
 
-agent/apps/multi_mode/
+agent/ovs_agent/apps/multi_mode/
 ├── app.py                # MultiModeApp 入口
 └── config.yaml           # 默认配置（SLV URL / LLM / VAD / system prompt）
 
-agent/tests/               # 197 个 unit + non-Orin e2e 全通
+agent/tests/               # 离线 unit 测试（运行见 §6；历史快照 2026-05-19 为 197 用例）
 agent/tests/e2e/           # 含 mock LLM resilience 套 + 真 Orin 套
 ```
 
@@ -90,7 +90,7 @@ edge-llm-chat-service/
 ### 启动命令
 
 ```bash
-cd /Users/harvest/project/seeed-local-voice/agent
+cd agent
 
 NO_PROXY='100.82.225.102,localhost,127.0.0.1' \
 no_proxy='100.82.225.102,localhost,127.0.0.1' \
@@ -126,16 +126,16 @@ uv run ovs-agent run multi_mode
 ### A. LLM 回答太短 — 系统提示限制
 **症状：** 让它讲故事只说"好啊给你讲个 X 的故事"，不真讲。
 
-**根因：** `apps/multi_mode/config.yaml` system_prompt 写死了"控制在两三句话以内"。
+**根因：** `agent/ovs_agent/apps/multi_mode/config.yaml` system_prompt 写死了"控制在两三句话以内"。
 
 **修法：** 改 yaml 的 system_prompt 加一段"用户要求详细/讲故事时不限句数"，或 Dashboard 右下角 AGENT 设置面板里改。
 
-### B. Mac 内置麦 VAD 阈值临时调高了
-**位置：** `apps/multi_mode/config.yaml` 第 22 行 `client_vad_threshold: 0.03`（原值 0.005，注释里有 TEMP 标记）
+### B. Mac 内置麦 VAD 阈值临时调高（现状说明）
+**位置：** `agent/ovs_agent/apps/multi_mode/config.yaml` 第 23 行当前已提交 `client_vad_threshold: 0.03`（原默认 `0.005`，注释标有 TEMP，用于抑制 MacBook 内置麦环境噪声触发）。
 
-**TODO：**
-1. **不要 commit 0.03**（已超 demo 期了再 revert）
-2. 长期方案：给 yaml 加 `${OVS_VAD_THRESHOLD:-0.005}` env 覆盖，但需要在 `Config.__post_init__` 加 float 类型 coerce（yaml `_expand_env` 出来是 str）
+**后续收敛：**
+1. 如需切回低底噪外接麦默认行为，可将默认值改回 `0.005` 并同步回归实机采集验证；
+2. 长期方案：给 yaml 加 `${OVS_VAD_THRESHOLD:-0.005}` env 覆盖，并在 `Config.__post_init__` 加 float 类型 coerce（yaml `_expand_env` 出来是 str）。
 
 ### C. ASR 偶发卡死的链路 — 已基本解决但仍有可能
 路径上有 3 重保护，按触发顺序：
@@ -185,8 +185,8 @@ A1+A2+A3+A4+A5+A6 + H2-session 全一锅。要拆需要 `git rebase -i c0299bf~1
 ### 同步本机最新代码并重 build
 
 ```bash
-# Mac 本机
-fleet push orin-nx /Users/harvest/project/edge-llm-chat-service /home/harvest/edge-llm-chat-service
+# 本机（工作区根目录）
+fleet push orin-nx ../edge-llm-chat-service /home/harvest/edge-llm-chat-service
 fleet exec orin-nx -- 'cd /home/harvest/edge-llm-chat-service && bash ./deploy/edge-llm/build.sh > /tmp/build.log 2>&1; tail -5 /tmp/build.log'
 fleet exec orin-nx -- 'cd /home/harvest/edge-llm-chat-service/deploy/edge-llm && docker compose up -d'
 ```
@@ -258,24 +258,16 @@ curl -s -X POST http://100.82.225.102:8000/v1/chat/completions \
 ## 6. 测试速查
 
 ```bash
-# Agent 全套（非 Orin 依赖）
-cd /Users/harvest/project/seeed-local-voice/agent
-uv run pytest tests/ \
-  --ignore=tests/e2e/test_single_turn.py --ignore=tests/e2e/test_multi_turn.py \
-  --ignore=tests/e2e/test_barge_in.py --ignore=tests/e2e/test_wake_word.py \
-  --ignore=tests/e2e/test_stop_intent.py --ignore=tests/e2e/test_empty_final.py \
-  --ignore=tests/e2e/test_reconnect.py --ignore=tests/e2e/test_idle_stability.py \
-  --ignore=tests/test_e2e_orin.py
-# 期望：197 passed, 1 skipped
+# Agent 全套离线 unit 测试（与 .github/workflows/ci.yml 一致，以实际 pytest 输出为准）
+cd agent
+uv run --extra rebot --extra mcp pytest tests --ignore=tests/e2e --ignore=tests/test_e2e_orin.py
 
 # Agent 真 Orin e2e（需 SLV + edge-llm 都 healthy）
 uv run pytest tests/e2e/test_{single_turn,multi_turn,barge_in,wake_word,stop_intent,empty_final,reconnect,idle_stability}.py -v
-# 期望：9 passed, 1 skipped (test_stop_en_matches 是 ASR fixture 限制)
 
 # edge-llm 全套
-cd /Users/harvest/project/edge-llm-chat-service
+cd ../edge-llm-chat-service
 uv run --extra tokenizers pytest tests/ -v
-# 期望：41 passed
 ```
 
 ---

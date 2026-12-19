@@ -8,9 +8,10 @@
 #   version. This helper builds a local wheel only for pre-publication device
 #   qualification and records provenance beside it.
 #
-#   The wheel filename follows the version in voxedge/pyproject.toml. The
-#   v0.9.1 release contract requires exactly 0.0.9a0; a mismatch fails before a
-#   local qualification wheel is staged. The sidecar carries the exact source
+#   The wheel filename follows the version in voxedge/pyproject.toml and must
+#   match EXPECTED_VERSION (kept in sync with server/requirements.txt by
+#   tests/test_voxedge_version_pin.py); a mismatch fails before a local
+#   qualification wheel is staged. The sidecar carries the exact source
 #   revision and wheel digest.
 #
 # USAGE
@@ -24,7 +25,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VOXEDGE_SRC="${VOXEDGE_SRC:-$(cd "${REPO_ROOT}/../voxedge" && pwd)}"
 WHEELS_DIR="${REPO_ROOT}/deploy/wheels"
-EXPECTED_VERSION="0.0.15a3"
+EXPECTED_VERSION="0.0.15a4"
 
 if [[ ! -f "${VOXEDGE_SRC}/pyproject.toml" ]]; then
   echo "ERROR: voxedge source not found at ${VOXEDGE_SRC}" >&2

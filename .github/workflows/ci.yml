@@ -43,9 +43,9 @@ jobs:
         # instead of a bare `uv run` venv (which is why those steps used to fail
         # with ModuleNotFoundError: fastapi).
         run: |
-          uv pip install --system -r server/requirements.txt
-          uv pip install --system --prerelease=allow voxedge==0.0.15a1
-          uv pip install --system pytest pytest-asyncio httpx
+          uv pip install --system --prerelease=allow -r server/requirements.txt
+          uv pip install --system --prerelease=allow voxedge==0.0.15a4
+          uv pip install --system pytest pytest-asyncio httpx requests websocket-client pyyaml
 
       - name: Shell syntax
         run: bash -n deploy/install.sh deploy/verify.sh deploy/verify-llm.sh deploy/jetson-release-highperf.sh
@@ -78,23 +78,16 @@ jobs:
 
       - name: Service unit tests
         run: |
-          pytest \
-            server/tests/test_tts_language.py \
-            server/tests/test_profile_loader.py \
-            server/tests/test_admin_auth.py \
-            server/tests/test_tts_runtime.py \
-            server/tests/test_admin_routes.py \
-            server/tests/test_backend_manager.py \
-            server/tests/test_backend_unload.py \
-            server/tests/test_main_hot_swap.py \
-            server/tests/test_model_downloader_routing.py \
-            server/tests/test_model_level_artifacts.py \
-            server/tests/test_openai_compat.py \
-            server/tests/test_native_api_v1.py \
-            server/tests/test_tts_stream_prefetch.py \
-            server/tests/test_asr_slot_release_on_disconnect.py \
-            tests/test_v091_runtime_profile_packaging.py \
-            tests/test_v091_release_contract.py
+          PYTHONPATH=. pytest server/tests \
+            --ignore=server/tests/test_kokoro_dualbucket_execution.py
+
+      - name: Repository contract and offline integration tests
+        run: |
+          PYTHONPATH=. pytest tests \
+            --ignore=tests/test_v2v_latency.py \
+            --ignore=tests/test_promote_edgellm_v010_release_lock.py \
+            --ignore=tests/test_spark_llm_cache_patch.py \
+            --ignore=tests/test_v010_candidate_release_contract.py
 
       - name: ASR bench client tests
         # bench/asr_bench has its own dependency set (websockets, soundfile,

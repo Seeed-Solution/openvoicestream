@@ -32,3 +32,17 @@ RK3588 NPU. Final shipped state (2026-05-23): 34 % NPU residency
 | [kokoro-rk-zh-fix-misaki.md](../archive/specs/kokoro-rk-zh-fix-misaki.md) | 2026-05-23 | misaki v1.1 ZH G2P wired at the tokenizer front-end |
 | [kokoro-rk-bucket8-ttfa.md](../archive/specs/kokoro-rk-bucket8-ttfa.md) | 2026-05-23 | Bucket-8 router shipped — short EN TTFA 0.79 s |
 | [kokoro-rk-bucket16-mid-ttfa.md](../archive/specs/kokoro-rk-bucket16-mid-ttfa.md) | 2026-05-23 | Bucket-16 router shipped — mid TTFA 1.5-1.6 s; misaki baked into Dockerfile.rk |
+
+## Agent MCP & Dashboard dev-flow specs
+
+Active latest specs live in `docs/specs/`; superseded intermediate revisions
+(`spec-dev-flow-generic-mcp-stdio-v1.0.md` through `v2.4.md`) are archived under
+`docs/archive/specs/`.
+
+| Spec | Status | Scope |
+| --- | --- | --- |
+| [spec-dev-flow-mcp-and-frontend-v7.3.md](spec-dev-flow-mcp-and-frontend-v7.3.md) | Active | MCP configuration governance, `X-Admin-Token` + CSRF auth, and dashboard contract |
+| [spec-dev-flow-generic-mcp-stdio-v2.5.md](spec-dev-flow-generic-mcp-stdio-v2.5.md) | Active (latest) | Generic MCP stdio contract (`v1.0`–`v2.4` archived in `docs/archive/specs/`) |
+| [spec-dev-flow-llm-endpoint-config-v2.2.md](spec-dev-flow-llm-endpoint-config-v2.2.md) | Active | Web dashboard LLM endpoint configuration and connectivity probe |
+| [spec-dev-flow-sensecraft-white-theme-v2.2.md](spec-dev-flow-sensecraft-white-theme-v2.2.md) | Active | Dashboard SenseCraft light theme tokens and visual hierarchy |
+| [spec-dev-flow-settings-tabs-and-layout-v2.5.md](spec-dev-flow-settings-tabs-and-layout-v2.5.md) | Active | Settings drawer tabs and responsive top toolbar layout |

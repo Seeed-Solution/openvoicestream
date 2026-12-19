@@ -22,6 +22,16 @@ def _all_fields(cfg) -> dict:
     return {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
 
 
+def _tts_config_has_reference_artifact_verified() -> bool:
+    import dataclasses
+    from voxedge.backends.jetson.trt_edge_llm_tts import TRTEdgeLLMTTSConfig
+
+    return any(
+        f.name == "reference_artifact_verified"
+        for f in dataclasses.fields(TRTEdgeLLMTTSConfig)
+    )
+
+
 # ---------------------------------------------------------------------------
 # TTS parity
 # ---------------------------------------------------------------------------
@@ -138,6 +148,10 @@ class TestTTSBuilderParity:
         assert cfg.clone_encoder_dir == "/profile/clone"
         assert cfg.checkpoint_dir == "/profile/checkpoint"
 
+    @pytest.mark.skipif(
+        not _tts_config_has_reference_artifact_verified(),
+        reason="requires voxedge with TRTEdgeLLMTTSConfig.reference_artifact_verified",
+    )
     def test_strict_base_reference_proof_reads_locked_cache(self, tmp_path):
         from server.core.qwen3_artifact_downloader import _strict_cache_model, _strict_cache_repo
         from server.core.voxedge_backend_config import build_trt_edge_llm_tts_config
