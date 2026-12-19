@@ -18,6 +18,10 @@ from server.core.concurrency_capability import ConcurrencyCapability
 logger = logging.getLogger(__name__)
 
 
+class TTSInputError(ValueError):
+    """Invalid client input detected by a synthesizer before first audio."""
+
+
 class TTSCapability(str, Enum):
     """Capabilities a TTS backend may support."""
     BASIC_TTS = "basic_tts"
@@ -157,6 +161,7 @@ _TTS_REGISTRY: Dict[str, Tuple[str, str]] = {
     "jetson.sparktts":     ("voxedge.backends.jetson.sparktts_trt", "SparkTTSBackend"),
     "cpu.sherpa":          ("voxedge.backends.sherpa.tts",          "SherpaTTSBackend"),
     "rk.tts":              ("voxedge.backends.rk.tts",              "RKTTSBackend"),
+    "rk.supertonic3":      ("server.core.supertonic_tts",           "SupertonicBackend"),
 }
 
 

@@ -216,6 +216,11 @@ _SINGLE_SPEAKER: dict[int, SpeakerSpec] = {
     0: SpeakerSpec(id=0, type="preset", label="Default", payload="0"),
 }
 
+_SUPERTONIC3_PRESETS: dict[int, SpeakerSpec] = {
+    0: SpeakerSpec(id=0, type="preset", label="F1", payload="F1"),
+    1: SpeakerSpec(id=1, type="preset", label="M3", payload="M3"),
+}
+
 # SparkTTS interprets the generic ``speaker`` string as
 # ``<gender>_<pitch>_<speed>``. Without a model-scoped entry, the registry's
 # permissive unknown-id fallback turns the API default id=0 into speaker="0",
@@ -242,6 +247,8 @@ _PRESETS: dict[str, dict[int, SpeakerSpec]] = {
     "matcha-icefall-zh-en.rknn": _SINGLE_SPEAKER,
     "sherpa": _SINGLE_SPEAKER,
     "sparktts-0p5b": _SPARKTTS_PRESETS,
+    "supertonic3-rk3576": _SUPERTONIC3_PRESETS,
+    "supertonic3-rk3588": _SUPERTONIC3_PRESETS,
 }
 
 # ---------------------------------------------------------------------------

@@ -108,3 +108,13 @@ def backend_name() -> str:
 
 def is_ready() -> bool:
     return _backend is not None and _backend.is_ready()
+
+
+def stream_sentences(text: str, language: str | None) -> list[str]:
+    """Keep the full request when the backend validates and splits it itself."""
+    if getattr(get_backend(), "supports_full_text_stream", False) is True:
+        return [text]
+    from server.core.v2v import SentenceBuffer
+
+    buffer = SentenceBuffer(language=language)
+    return list(buffer.add(text or "")) + list(buffer.flush())

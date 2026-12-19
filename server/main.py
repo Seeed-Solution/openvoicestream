@@ -4270,24 +4270,8 @@ async def _finish_tts_stream_cleanup(
 
 
 def _tts_stream_error_response(exc: BaseException):
-    """Map a pre-header TTS streaming failure to an honest HTTP response."""
-    saturated, max_slots = _is_pool_saturated(exc)
-    if saturated:
-        return JSONResponse(
-            {
-                "error": "tts_backend_busy",
-                "detail": str(exc),
-                "max_slots": max_slots,
-            },
-            status_code=429,
-            headers={"Retry-After": "1"},
-        )
-    logger.exception("tts/stream failed before first PCM chunk", exc_info=exc)
-    return JSONResponse(
-        {"error": "tts_stream_start_failed", "detail": str(exc)},
-        status_code=503,
-        headers={"Retry-After": "1"},
-    )
+    from server.api.tts_stream_errors import stream_error_response
+    return stream_error_response(exc, _is_pool_saturated(exc))
 
 
 @app.options("/tts/stream")
@@ -4356,12 +4340,7 @@ async def tts_stream(
         _release_session()
         raise
 
-    # Sentence-level streaming: split the request text into sentences (via
-    # pysbd when the language is supported, regex fallback otherwise) and
-    # call the TTS backend per sentence.
-    from server.core.v2v import SentenceBuffer
-    sbuf = SentenceBuffer(language=req.language)
-    sentences = list(sbuf.add(req.text or "")) + list(sbuf.flush())
+    sentences = tts_service.stream_sentences(req.text, req.language)
     if not sentences:
         _release_session()
 

@@ -165,7 +165,7 @@ async def _execute_kokoro_call(call, cancel_event, disconnect_awaitable):
                     except BaseException as exc:
                         if not (
                             cancel_event.is_set()
-                            and _is_kokoro_convonly_cancelled(exc)
+                            and (_is_kokoro_convonly_cancelled(exc) or isinstance(exc, asyncio.CancelledError))
                         ):
                             logger.error(
                                 "finite TTS backend failed after client disconnect",
@@ -239,18 +239,19 @@ async def execute_tts(
 
     async def _call(backend: Any, synthesize) -> TTSExecutionResult:
         kwargs = dict(prepare(backend) if prepare is not None else voice_kwargs)
-        is_kokoro = _backend_name(backend) in KOKORO_BACKEND_NAMES
+        cancellable = (
+            _backend_name(backend) in KOKORO_BACKEND_NAMES
+            or getattr(backend, "supports_finite_cancellation", False) is True
+        )
         active_cancel_event = cancel_event
-        if is_kokoro and active_cancel_event is None:
-            active_cancel_event = threading.Event()
-        if is_kokoro and active_cancel_event is not None:
-            # The adapter accepts this transport-neutral thread Event and
-            # forwards it to rkvoice-stream.  Other backends never see it.
-            kwargs.setdefault("cancel_event", active_cancel_event)
+        if cancellable:
+            if active_cancel_event is None:
+                active_cancel_event = threading.Event()
+            kwargs["cancel_event"] = active_cancel_event
         async with coordinator.acquire("tts"):
             try:
                 call = functools.partial(synthesize, text=text, language=language, **kwargs)
-                if is_kokoro:
+                if cancellable:
                     audio, metadata = await _execute_kokoro_call(
                         call, active_cancel_event, disconnect_awaitable,
                     )

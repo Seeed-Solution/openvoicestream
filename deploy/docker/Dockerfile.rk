@@ -162,6 +162,7 @@ FROM runtime-os AS base
 #                Persisted in image so docker compose --force-recreate doesn't drop it.
 RUN pip install --no-cache-dir --index-url ${PIP_INDEX} \
         'numpy<2' \
+        'num2words==0.5.14' \
         soundfile \
         "pysbd>=0.3.4" \
         "webrtcvad-wheels>=2.0.14" \
