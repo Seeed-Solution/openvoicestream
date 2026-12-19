@@ -25,7 +25,7 @@
 # layers onto it rather than rebuilding the world from Dockerfile.jetson.slim.
 FROM sensecraft-missionpack.seeed.cn/solution/seeed-local-voice:prod-unified-v9
 
-ARG VOXEDGE_VERSION=0.0.5a0
+ARG VOXEDGE_VERSION=0.0.15a4
 
 # moss_tts_nano_worker links against libsentencepiece and dlopens the
 # unversioned onnxruntime SONAME. prod-unified-v9 ships neither the package nor

@@ -160,6 +160,9 @@ def test_worker_request_broken_pipe_raises_worker_exit():
         stdin = _DeadStdin()
         stdout = _Stdout()
 
+        def poll(self):
+            return -9
+
     proc = _Worker()
     backend._worker = proc
     backend._wio = WorkerIO(proc, concurrency=1)

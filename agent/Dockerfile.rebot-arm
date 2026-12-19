@@ -194,7 +194,7 @@ RUN pip install --no-cache-dir /opt/slv/agent
 # pypi.org is named explicitly: PIP_INDEX defaults to a mirror, and mirrors lag
 # hours to days behind a fresh release -- exactly how the stale-0.0.1a0 problem
 # started. The mirror stays as an extra index so a China build keeps a fallback.
-ARG VOXEDGE_VERSION=0.0.5a0
+ARG VOXEDGE_VERSION=0.0.15a4
 RUN pip install --no-cache-dir --force-reinstall --no-deps \
         --index-url https://pypi.org/simple \
         --extra-index-url ${PIP_INDEX} \

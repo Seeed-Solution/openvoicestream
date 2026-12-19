@@ -58,6 +58,10 @@ def test_default_image_guard_rejects_optional_dictionary(monkeypatch, present):
         guard()
 
 
+@pytest.mark.skipif(
+    not JAPANESE_FACTORY.exists(),
+    reason="requires third_party/rkvoice-stream submodule checkout",
+)
 def test_japanese_factory_uses_jag2p_without_unidic_request(monkeypatch):
     spec = importlib.util.spec_from_file_location("kokoro_long32_frontend_policy", JAPANESE_FACTORY)
     assert spec and spec.loader

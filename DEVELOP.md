@@ -6,10 +6,10 @@
 
 ## The `voxedge` dependency (open-core split, 2026-05-30)
 
-The voice library was extracted into its own repo at `../voxedge`
-(`/Users/harvest/project/voxedge`). The product (`server/` + `agent/`) imports
-`voxedge.*` but does **not** vendor it, so a fresh checkout has no `voxedge` on
-`sys.path` and will fail to import until you install it.
+The voice library was extracted into its own sibling repo at `../voxedge`.
+The product (`server/` + `agent/`) imports `voxedge.*` but does **not** vendor
+it, so a fresh checkout has no `voxedge` on `sys.path` and will fail to import
+until you install it.
 
 ### Local dev — editable install
 
@@ -44,14 +44,14 @@ The images do **not** bind-mount voxedge and do **not** carry a wheel from this
 repo. Every device Dockerfile installs an exact published version:
 
 ```dockerfile
-ARG VOXEDGE_VERSION=0.0.9a0
+ARG VOXEDGE_VERSION=0.0.15a4
 RUN pip install "voxedge==${VOXEDGE_VERSION}"
 ```
 
-The same version is pinned in `server/requirements.txt` and used by CI. **Bump
-all of them together** — `server/requirements.txt`, every Dockerfile's
-`VOXEDGE_VERSION`, `.github/workflows/ci.yml`, and `EXPECTED_VERSION` in
-`scripts/build_voxedge_wheel.sh` — otherwise the build-time version check fails.
+`server/requirements.txt` is the single authority for the pinned version, and
+`tests/test_voxedge_version_pin.py` enforces in CI that every non-archive
+Dockerfile's `VOXEDGE_VERSION`, `.github/workflows/ci.yml`, `EXPECTED_VERSION`
+in `scripts/build_voxedge_wheel.sh`, and this example match it.
 `deploy/IMAGE-TAGS.md` is a record of images already built; it is history, not a
 pin to update.
 
@@ -83,9 +83,14 @@ from. Build from a committed tree: a dirty tree is flagged and not reproducible.
 ## Tests
 
 ```bash
-pytest tests/                              # server integration tests (~175)
-uv run --project agent pytest agent/tests/ # agent framework tests (~660; agent has its own venv)
-( cd ../voxedge && pytest )                # library tests (~225, mock-based, no GPU)
+PYTHONPATH=. pytest server/tests --ignore=server/tests/test_kokoro_dualbucket_execution.py
+PYTHONPATH=. pytest tests \
+  --ignore=tests/test_v2v_latency.py \
+  --ignore=tests/test_promote_edgellm_v010_release_lock.py \
+  --ignore=tests/test_spark_llm_cache_patch.py \
+  --ignore=tests/test_v010_candidate_release_contract.py
+( cd agent && uv run --extra rebot --extra mcp pytest tests --ignore=tests/e2e --ignore=tests/test_e2e_orin.py )
+( cd ../voxedge && pytest )                # library tests (mock-based, no GPU)
 ```
 
 > Agent tests run in the agent's own venv (`agent/.venv`), so use

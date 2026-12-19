@@ -6,7 +6,7 @@ ARG UV_DIGEST=sha256:e7b6961bbf9feab10ced0007b45e59a45b345f8460132b554f2916a69c9
 FROM ${UV_IMAGE}@${UV_DIGEST} AS uv-stage
 FROM ${BASE}@${BASE_DIGEST}
 
-ARG VOXEDGE_VERSION=0.0.15a3
+ARG VOXEDGE_VERSION=0.0.15a4
 ARG VOXEDGE_WHEEL_SHA256
 ARG SOURCE_REVISION=unknown
 ARG JVE_SOURCE_REVISION=unknown
@@ -40,7 +40,7 @@ COPY configs/profiles/jetson-edgellm-v011-candidate-asr.json /opt/speech/configs
 COPY configs/profiles/jetson-edgellm-v011-candidate-customvoice.json /opt/speech/configs/profiles/
 COPY deploy/artifacts/v011-candidate-asr-inputs.json /opt/speech/deploy/artifacts/
 COPY deploy/artifacts/v011-candidate-llm-inputs.json /opt/speech/deploy/artifacts/
-COPY deploy/wheels/voxedge-0.0.15a3-py3-none-any.whl /tmp/voxedge-0.0.15a3-py3-none-any.whl
+COPY deploy/wheels/voxedge-0.0.15a4-py3-none-any.whl /tmp/voxedge-0.0.15a4-py3-none-any.whl
 
 RUN set -eux; \
     wheel="/tmp/voxedge-${VOXEDGE_VERSION}-py3-none-any.whl"; \
