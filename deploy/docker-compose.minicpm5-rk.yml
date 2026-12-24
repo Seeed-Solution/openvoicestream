@@ -1,5 +1,5 @@
 # OpenVoiceStream — Optional lightweight local LLM sidecar for Rockchip RK3588
-# (CPU ARM64, zero-NPU-card offline fallback; 8 GB+ RAM boards only).
+# (CPU ARM64, zero-NPU-card offline fallback; RK3588 8 GB+ only — not viable on RK3576).
 #
 # Reuses the existing `Dockerfile.rk` image (`openvoicestream:rk-slim` /
 # `SPEECH_IMAGE`), which already bakes `/usr/local/bin/llama-server` at
