@@ -1,0 +1,87 @@
+# Optional lightweight local-LLM preset for OpenVoiceStream using MiniCPM5-2B
+# (GGUF Q4_K_M served by llama.cpp >= b13681 with `--jinja --reasoning off --min-p 0.0`).
+#
+# Intended for 8 GB Jetson Orin Nano local co-residency (or zero-TRT-build Orin NX).
+# Does NOT replace the default `deploy/conversation/agent-config.yaml`.
+# See `docs/deploy/minicpm5-local-llm.md` and
+# `docs/perf/minicpm5-2b-edge-llm-evaluation-20261224.md`.
+
+slv_url: "${OVS_SLV_URL:-ws://127.0.0.1:8621/v2v/stream}"
+
+slv_config:
+  asr_language: "${ASR_LANGUAGE:-zh}"
+  tts_language: "${TTS_LANGUAGE:-zh}"
+  tts_speaker_id: null
+  tts_speed: 1.0
+  sample_rate: 16000
+  vad: none
+  multi_utterance: true
+
+client_vad_backend: silero
+client_vad_threshold: null
+client_vad_speech_min_ms: 200
+client_vad_silence_ms: 600
+client_vad_drive_eos: true
+barge_in_enabled: true
+barge_in_min_chars: 2
+barge_in_min_speaking_ms: 500
+playback_drain_enabled: true
+playback_drain_timeout_s: 15.0
+
+llm_backend: "${LLM_BACKEND:-openai_compat}"
+llm_base_url: "${LLM_BASE_URL:-http://127.0.0.1:8000/v1}"
+llm_api_key: "${LLM_API_KEY:-EMPTY}"
+llm_model: "${LLM_MODEL:-MiniCPM5-2B}"
+llm_enable_thinking: false
+
+# Keep Chinese voice instructions primary so MiniCPM5-2B preserves Chinese
+# device/entity names verbatim during tool calls (see evaluation report §4).
+system_prompt: "${SYSTEM_PROMPT:-你是一个自然、简洁的语音助手。请使用用户的语言回复，回答保持简短口语化，通常一到两句话即可。不要输出 Markdown、标题、列表符号或多余寒暄。如果信息不全，简短追问一个问题。当用户明确请求控制智能家居或机器人动作且存在对应工具时，直接调用工具，且设备名和参数必须保持用户原话的语言，不要擅自翻译。如果只是闲聊或没有对应工具，不要调用工具，直接用口语简短回复。}"
+
+audio_input_device: auto
+audio_output_device: auto
+mic_channels: auto
+mic_channel_select: auto
+audio_input_sample_rate: 16000
+audio_output_sample_rate: 24000
+
+pipeline_mode: "${PIPELINE_MODE:-always_on}"
+wake_sources: []
+wake_mic_skip_ms: "${WAKEWORD_MIC_SKIP_MS:-120}"
+wake_phrases:
+  - "${WAKEWORD_PHRASE:-你好小智}"
+wake_reply_text: "${WAKE_REPLY_TEXT:-}"
+exit_reply_text: "${EXIT_REPLY_TEXT:-}"
+stop_to_sleep: "${STOP_TO_SLEEP:-false}"
+default_mode: "${DEFAULT_MODE:-chat}"
+realtime_protocol_version: 1
+log_level: INFO
+
+metadata:
+  dashboard_port: 18000
+  llm_preset: minicpm5-2b-gguf
+  llm_recommended_server_flags: "--jinja --flash-attn on --reasoning off --min-p 0.0 -c 4096 -np 1"
+  wake_tone:
+    hz: 880
+    ms: 130
+    mic_suppress_tail_ms: 120
+  wakeword:
+    backend: "${WAKEWORD_BACKEND:-sherpa_onnx}"
+    phrases:
+      - "${WAKEWORD_PHRASE:-你好小智}"
+    model:
+      tokens: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/tokens.txt"
+      encoder: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx"
+      decoder: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/decoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx"
+      joiner: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx"
+      keywords_threshold: "${WAKEWORD_THRESHOLD:-0.25}"
+      keywords_score: "${WAKEWORD_SCORE:-1.0}"
+      num_trailing_blanks: 1
+      num_threads: 1
+    compiler:
+      tokens: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/tokens.txt"
+      lexicon: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/en.phone"
+      tokens_type: phone+ppinyin
+      timeout_s: 10
+    cooldown_s: "${WAKEWORD_COOLDOWN_S:-2.0}"
+    state_path: /var/lib/ovs-agent/wakeword.json

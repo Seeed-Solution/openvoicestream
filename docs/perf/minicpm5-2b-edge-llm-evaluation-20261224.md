@@ -1,0 +1,120 @@
+# MiniCPM5 Edge LLM Evaluation (Jetson Orin NX / Orin Nano vs 4B Baselines)
+
+**Date:** 2026-12-24  
+**Scope:** Pure-text MiniCPM5 LLMs (`MiniCPM5-2B`, `MiniCPM5-1B`; excludes MiniCPM-o / VoxCPM2) evaluated as local OpenAI-compatible LLM backends for OpenVoiceStream.  
+**Verdict:** **Conditionally usable — adopt `MiniCPM5-2B-Q4_K_M` (`llama.cpp` CUDA) as an optional lightweight local-LLM preset, primarily to unlock local LLM co-residency on 8 GB Jetson Orin Nano. Do NOT replace the 16 GB Orin NX default `Qwen3.5-4B` (TensorRT-Edge-LLM W4A16 GDN+MTP) baseline. Do NOT use `MiniCPM5-1B` for tool-calling voice agents.**
+
+---
+
+## 1. Environment, Models, and Provenance
+
+### Devices Tested
+
+| Device | Hardware / RAM | OS / Kernel / Drivers | Inference Engine | Background Load During Run |
+|---|---|---|---|---|
+| `orin-nx` | Jetson Orin NX 16 GB (`15,656 MiB` unified), `MAXN_SUPER` | L4T R36 (`5.15.148-tegra`), CUDA `12.6.68`, TensorRT `10.3.0.30`, SM `87` | `llama.cpp` `b13681` (`1d113fe`, CUDA SM87, `-fa on`) | Active CV containers (`edge-security-demo` + parking bench), baseline `GR3D` 15–48% (all 3 models tested back-to-back under identical load) |
+| `orin-nano` | Jetson Orin Nano Super 8 GB (`7,620 MiB` unified), `MAXN_SUPER` | L4T R36 (`5.15.148-tegra`), CUDA `12.6.68`, TensorRT `10.3.0.30`, SM `87` | `llama.cpp` `b13681` (`1d113fe`, CUDA SM87, `-fa on`) | Home Assistant + `edge-waste-app` (`3.1 GiB` baseline RAM); GPU idle (`GR3D` `0%`) |
+| `radxa` | Radxa ROCK 5T (RK3588 16 GB) + RK1828 PCIe NPU | Linux `6.1.84-8-rk2410` | `edge-llm-rk1828:20260731-kvreuse` (`:1828`) | Live `conversational-voice-llm` container (idle during probe) |
+
+> **Note on `seeed-orin-nx` and `rk3576-personal`:** `seeed-orin-nx` was unreachable over Tailscale (`connection timed out`); `rk3576-personal` had `3.8 GiB` total RAM (`774 MiB` available) and cannot host a local LLM; `radxa` had only `3.4 GiB` free on `/`, so it was used read-only for the live RK1828 `Qwen3-4B` baseline.
+
+### Models & Licenses
+
+| Model | HF Repository | Pinned Revision | Artifact / Quant | Architecture | License | File Size / MD5 |
+|---|---|---|---|---|---|---|
+| `MiniCPM5-2B` | `openbmb/MiniCPM5-2B-GGUF` (base `openbmb/MiniCPM5-2B` `@d51d4c66...`) | `8ad02b786ab81e33d465e1c80562640c55ab2877` | `MiniCPM5-2B-Q4_K_M.gguf` (2.52B params) | Standard `LlamaForCausalLM` (42L, 16Q/2KV GQA, 130,560 vocab) | **Apache-2.0** | `1,489.0 MiB` / `992b33f05c29648987c63e9376c88047` |
+| `MiniCPM5-1B` | `openbmb/MiniCPM5-1B-GGUF` (base `openbmb/MiniCPM5-1B` `@ac83f813...`) | `5385560dd3e232bcc3577fd9442c332cad2facbd` | `MiniCPM5-1B-Q4_K_M.gguf` (1.08B params) | Standard `LlamaForCausalLM` (24L, 16Q/2KV GQA) | **Apache-2.0** | `656.2 MiB` / `a5f29552a5abcc0533f18066851fe8dc` |
+| `Qwen3.5-4B` (same-engine baseline) | `ggml-org/Qwen3.5-4B-GGUF` (base `Qwen/Qwen3.5-4B`) | `8d43d974efc48399cb58957ad49c8b26bf5a109c` | `Qwen3.5-4B-Q4_K_M.gguf` (4.21B params) | Hybrid GDN + Attention (`qwen35`) | **Apache-2.0** | `2,891.6 MiB` / `81172fdbbd53ab5cffcc0f7bb00b799d` |
+| `Qwen3.5-4B` (production baseline) | `harvestsu/qwen3.5-4b-gdn-mtp-jetson-artifacts` | `adb1c78fb61513e2d7d8e7f889f6196dbefb1e5e` | TensorRT-Edge-LLM v0.9.1 W4A16 AWQ GDN+MTP 8K | Hybrid GDN + MTP | Apache-2.0 | `3,876 MiB` bundle (recorded in `bench/perf/baselines/edgellm-v091-orin-nx-qualification.json`) |
+| `Qwen3-4B` (RK1828 baseline) | `rk1828/opt/llm/qwen3-4b` | Deployed container `edge-llm-rk1828:20260731-kvreuse` | RK1828 NPU W4A16 | `Qwen3ForCausalLM` | Apache-2.0 | Live on `radxa:1828` |
+
+---
+
+## 2. Benchmark Results
+
+All live runs used the identical harness (`bench/perf/eval_minicpm5_voice_llm.py`): bilingual voice-assistant system prompt, 7 OpenAI tool schemas (`home_assistant` + `companion_robot`), thinking disabled, 2 chat + 1 tool warmup turns, 10 chat latency turns (~161 prompt tokens), 10 tool-prompt latency turns (~962–1,032 prompt tokens), 5 sustained 128-token decode turns, 12 tool-calling accuracy cases (9 positive + 3 negative), and 6 voice dialogue quality checks.
+
+### 2A. Same-Engine Comparison (`llama.cpp b13681 CUDA SM87`, `Q4_K_M`, `-c 4096 --flash-attn on --jinja`)
+
+> **Important measurement note:** `llama-server` enables KV prefix caching across turns (`cache_n ≈ 137–140` for chat, `948–1015` for tool prompts), matching multi-turn voice assistant behavior. Both cold first-turn prefill (from `server.log`) and warm prefix-cached p50/p95 TTFT are reported below.
+
+| Device / Model | Chat TTFT warm p50 / p95 (ms) | Tool TTFT warm p50 / p95 (ms) | Cold Prefill 150 / ~962–1031 tok (ms) | Decode p50 / p95 (tok/s) | `llama-bench` pp512 / tg128 (tok/s) | CUDA0 Mem `-np 1 -c 4096` (model + KV + comp) | Tool-Call Pass (Name / Strict Args / Neg) | Leaks (XML / `<think>` / MD) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Orin NX** · `Qwen3.5-4B-Q4_K_M` | 266.8 / 313.0 | 718.8 / 762.6 | 573.9 / 2,437.9 | 15.43 / 15.46 | 480.9 / 15.33 | **3,134 MiB** (2,881 + 178 + 75) | **10/12** (9/9, 7/9, 3/3) | 0 / 0 / 0 |
+| **Orin NX** · `MiniCPM5-2B-Q4_K_M` | **58.6 / 73.0** | **237.8 / 254.8** | **197.0 / 889.0** | **34.29 / 35.33** | **1,002.1 / 34.57** | **1,548 MiB** (1,340 + 168 + 40)* | **10/12** (9/9, 7/9, 3/3) | 0 / 0 / 0 |
+| **Orin NX** · `MiniCPM5-1B-Q4_K_M` | 26.7 / 37.8 | 32.8 / 40.4 | 79.0 / 334.2 | 70.33 / 71.18 | 2,702.9 / 72.32 | **670 MiB** (543 + 96 + 31)* | **5/12** (2/9, 2/9, 3/3) | 0 / 0 / 0 |
+| **Orin Nano 8GB** · `MiniCPM5-2B-Q4_K_M` | **52.8 / 79.2** | **209.0 / 222.8** | **222.4 / 728.5** | **39.98 / 42.86** | **1,233.0 / 40.83** | **1,548 MiB** (1,340 + 168 + 40) | **10/12** (9/9, 7/9, 3/3) | 0 / 0 / 0 |
+| **Orin Nano 8GB** · `MiniCPM5-1B-Q4_K_M` | 28.4 / 36.1 | 34.2 / 46.5 | 118.5 / 304.9 | 84.74 / 85.29 | 3,136.4 / 89.42 | **670 MiB** (543 + 96 + 31) | **5/12** (2/9, 2/9, 3/3) | 0 / 0 / 0 |
+
+\* CUDA0 self-allocation is identical on Orin NX and Orin Nano (same SM87 binary, `-np 1 -c 4096`); total process footprint adds ~168 MiB (`MiniCPM5-2B`) / ~127 MiB (`MiniCPM5-1B`) / ~371 MiB (`Qwen3.5-4B`) of pinned `CUDA_Host` buffers.  
+\*\* Orin Nano achieved higher throughput than Orin NX (`40.8` vs `34.6 tok/s` for `MiniCPM5-2B`) because both boards share `102 GB/s` LPDDR5 bandwidth in `MAXN_SUPER` mode and Orin Nano had `0%` background GPU load while Orin NX ran co-resident CV detectors (`15–48%` baseline `GR3D`).
+
+### 2B. Cross-Engine Reference Comparison (Different Engines & Quantization — Do Not Conflate with 2A)
+
+| Device / Model | Engine & Quant | Warm TTFT | Decode Throughput | Peak Memory | Tool-Call Pass (This Suite) |
+|---|---|---|---|---|---|
+| **Orin NX 16GB** · `Qwen3.5-4B` (production default) | TensorRT-Edge-LLM v0.9.1 W4A16 AWQ GDN+MTP 8K | 71–73 ms (short) / ~600 ms (long w/ prefix cache) | **48.26 tok/s** (MTP) / 39.24 tok/s (vanilla) | 2,393 MiB engine peak | Not re-run live here (no TRT container active on `orin-nx`); recorded in `docs/validation/edgellm-v091-production-migration.md` |
+| **Radxa RK3588 + RK1828** · `Qwen3-4B` (live) | RK1828 PCIe NPU W4A16 (`:1828`) | 148.5 / 159.5 ms (chat), 426.9 / 531.4 ms (tool) | **74.51 / 75.65 tok/s** | Dedicated RK1828 NPU RAM | **11/12** (8/9 pos, 3/3 neg; failed `tc12` as raw text `'turn_off("阳台灯")'`) |
+| **Orin Nano 8GB** · `MiniCPM5-2B` (optional candidate) | `llama.cpp` `b13681` CUDA SM87 `Q4_K_M` (`-c 4096 -np 1`) | **52.8 / 79.2 ms** (chat), **209.0 / 222.8 ms** (tool) | **39.98 / 42.86 tok/s** (`tg128`: 40.83) | **1,548 MiB CUDA0** (~1.72 GiB total) | **10/12** (9/9 tool name, 9/9 valid JSON, 7/9 strict args, 3/3 neg) |
+
+---
+
+## 3. Memory & 8 GB Orin Nano Co-Residency Analysis
+
+On 8 GB Jetson Orin Nano (`7,620 MiB` unified RAM):
+- OS + Docker baseline: `~1.3–1.6 GiB`
+- OpenVoiceStream speech stack (`Qwen3-ASR 0.6B TRT int4` + `Matcha TRT`): `~1.8–2.2 GiB`
+- Remaining budget for local LLM + safety margin: `~3.8–4.5 GiB`
+- **`MiniCPM5-2B-Q4_K_M` (`-np 1 -c 4096`)**: `1,548 MiB` CUDA0 + `168 MiB` pinned host = **`~1.72 GiB`** total (`tegrastats` measured `+1,187 MiB` net delta on live `orin-nano`, leaving `3,337 MiB` available even while Home Assistant and `edge-waste-app` were running). **Co-residency with ASR + Matcha TTS on 8 GB Orin Nano is feasible with `>1.8 GiB` headroom.**
+- **`Qwen3.5-4B-Q4_K_M` (`-np 1 -c 4096`)**: `3,134 MiB` CUDA0 + `371 MiB` pinned host = **`~3.50 GiB`** total (`2.02×` larger), leaving `<0.5 GiB` headroom alongside ASR + TTS on 8 GB Orin Nano and running at only `15.3 tok/s` in `llama.cpp`.
+
+---
+
+## 4. Tool-Calling & Voice Quality Findings (with Failure Cases)
+
+### Tool-Calling (12 Cases)
+
+- **Native XML parsing works out of the box in `llama.cpp >= b13681`:** `common/parsers/minicpm5.cpp` (`common_chat_dialect_minicpm5`) auto-detects MiniCPM5's `<function name="..."><param name="...">...</param></function>` format and attaches a lazy grammar triggered on `<function`. Result: **9/9 valid JSON**, **0 XML leaks**, **0 `<think>` leaks**, **0 chatter before tool calls**.
+- **`MiniCPM5-2B` vs `Qwen3.5-4B` (both 10/12 strict pass):**
+  - `tc01_zh_single_on` (`"把客厅灯打开"`): `MiniCPM5-2B` called `turn_on(device="living room light")` under the English system prompt and still exhibited this English-alias prior (`"living room light"`) in live `OpenAICompatBackend` testing even with Chinese tool/system prompts unless a very short explicit Chinese-only instruction was used (`"设备名必须保持用户原话的中文名称，不要翻译成英文"` yielded `"客厅灯"`). `Qwen3.5-4B` preserved `"客厅灯"` verbatim under the English tool schema. Note that `tc03` (`"书房台灯"`) and `tc04` (`"客厅空调"`) were preserved verbatim in Chinese by `MiniCPM5-2B`; for Home Assistant deployments, calling `list_devices()` first or supporting bilingual aliases mitigates this prior.
+  - `tc05_zh_robot_head` (`"把头往左转0.5弧度，抬头0.2弧度"`): `MiniCPM5-2B` passed (`yaw=0.5, pitch=0.2`); `Qwen3.5-4B` returned `yaw=-0.5, pitch=0.2` (sign-convention ambiguity).
+  - `tc12_tricky_negation` (`"别开卧室灯，把阳台灯关掉"`): **All models struggled** — both `MiniCPM5-2B` and `Qwen3.5-4B` called `turn_off(device="卧室灯")`, and `Qwen3-4B` RK1828 fell back to plain text `'turn_off("阳台灯")'`.
+- **`MiniCPM5-1B` failure (5/12 — disqualified for tool use):** Missed 7/9 positive tool calls by replying in natural text (e.g. `"我需要调用 set_temperature 函数..."`), and output Japanese (`"はい、確認しましょう。"`) on Chinese prompt `tc12`.
+
+### Voice Dialogue Quality (6 Cases)
+
+- **`MiniCPM5-2B`:** Concise, spoken Chinese and English (`avg 45–52 chars`), `0` Markdown formatting, `0` `<think>` leaks, and followed the clarification rule on `q03_zh_clarify` (`"好的，请告诉我您希望设置的闹钟时间。"` — whereas `Qwen3.5-4B` hallucinated `"好的，已为您设置明天早上的闹钟。"`). Like `Qwen3-4B` and `Qwen3.5-4B`, it kept Arabic digits in `q02_zh_spoken_numbers` (TTS text normalization handles pronunciation).
+- **`MiniCPM5-1B`:** Produced superficial/non-answers on `q02` (`"好的，我将为您播报这个信息。"`) and `q06` (`"好的，我明白了。"`).
+
+### Critical `llama-server` Integration Requirement
+
+OpenVoiceStream's `OpenAICompatBackend` (`agent/ovs_agent/app_mode.py`) sends top-level `{"enable_thinking": false}` when `llm_enable_thinking: false` is configured. In `llama.cpp` (`tools/server/server-common.cpp`), `llama-server` ignores top-level `enable_thinking` and reads `--reasoning off` (or `chat_template_kwargs.enable_thinking`). Therefore, `llama-server` **must** be started with `--reasoning off --jinja --min-p 0.0`.
+
+**Live `OpenAICompatBackend` smoke test (`orin-nano`, `MiniCPM5-2B-Q4_K_M`, `deploy/conversation/agent-config.minicpm5-2b.yaml`):**
+- `warmup(enable_thinking=False)`: `graph_warmed=True` (`211–308 ms`), HTTP 200.
+- Streaming Chinese chat: `'因为太阳光穿过空气时，短波蓝光更容易散射。'`, `0` `<think>` leaks.
+- Multi-turn grounded `ha_tools` workflow (after `list_devices()` returns `客厅灯` and `书房台灯`):
+  - `"把客厅灯打开"` → `turn_on({"device": "客厅灯"})`, `text=""`, `finish_reason="tool_calls"`.
+  - `"把书房台灯亮度调到百分之六十"` → `set_brightness({"device": "书房台灯", "percent": 60})`, `text=""`, `finish_reason="tool_calls"`.
+
+---
+
+## 5. Reproduction
+
+```bash
+# 1. Start llama-server (llama.cpp >= b13681, CUDA SM87)
+llama-server \
+  -m MiniCPM5-2B-Q4_K_M.gguf \
+  -a MiniCPM5-2B \
+  --host 127.0.0.1 --port 8000 \
+  -ngl 99 -c 4096 -np 1 \
+  --jinja --flash-attn on --reasoning off --min-p 0.0
+
+# 2. Run unified 5-metric voice LLM evaluation
+python3 bench/perf/eval_minicpm5_voice_llm.py \
+  --base-url http://127.0.0.1:8000/v1 \
+  --model MiniCPM5-2B \
+  --label minicpm5-2b-q4km \
+  --min-p 0.0 \
+  --out results/minicpm5-2b-q4km.eval.json
+```
