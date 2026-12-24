@@ -1,0 +1,68 @@
+# Optional Jetson Orin (SM87, JetPack 6.2 / CUDA 12.6) llama-server image for
+# MiniCPM5-2B-Q4_K_M. Builds upstream llama.cpp b13681 (native MiniCPM5 XML
+# tool-call parser + `--reasoning off`).
+#
+# Build on Jetson Orin (NX or Nano):
+#   docker build -f deploy/docker/Dockerfile.jetson.minicpm5 -t openvoicestream-minicpm5-jetson:local .
+#
+# Run via sidecar compose:
+#   docker compose -f deploy/docker-compose.minicpm5-jetson.yml up -d
+
+ARG BUILDER_IMAGE=nvcr.io/nvidia/l4t-jetpack:r36.4.0
+ARG RUNTIME_IMAGE=ubuntu:22.04
+
+FROM ${BUILDER_IMAGE} AS llama-cuda-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+ARG LLAMA_CPP_REPO=https://github.com/ggml-org/llama.cpp.git
+ARG LLAMA_CPP_COMMIT=1d113fe07ab3b8888d5d33d2930cb5bf342764f0
+ARG CUDA_ARCHITECTURES=87
+ARG BUILD_JOBS=4
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git ca-certificates cmake ninja-build build-essential \
+    && rm -rf /var/lib/apt/lists/* \
+    && git init /src/llama.cpp \
+    && cd /src/llama.cpp \
+    && git remote add origin "${LLAMA_CPP_REPO}" \
+    && git fetch --depth 1 origin "${LLAMA_CPP_COMMIT}" \
+    && git checkout --detach "${LLAMA_CPP_COMMIT}" \
+    && cmake -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DGGML_CUDA=ON \
+        -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}" \
+        -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
+        -DLLAMA_CURL=OFF \
+        -DLLAMA_OPENSSL=OFF \
+        -DLLAMA_BUILD_UI=OFF \
+        -DLLAMA_USE_PREBUILT_UI=OFF \
+        -DLLAMA_BUILD_TESTS=OFF \
+        -DLLAMA_BUILD_EXAMPLES=OFF \
+    && cmake --build build --target llama-server -j"${BUILD_JOBS}" \
+    && mkdir -p /opt/llama-dist/bin /opt/llama-dist/lib \
+    && cp build/bin/llama-server /opt/llama-dist/bin/llama-server \
+    && find build/bin -maxdepth 1 \( -type f -o -type l \) \
+        \( -name 'libllama*.so*' -o -name 'libggml*.so*' -o -name 'libmtmd*.so*' \) \
+        -exec cp -P {} /opt/llama-dist/lib/ \; \
+    && test -x /opt/llama-dist/bin/llama-server \
+    && rm -rf /src/llama.cpp
+
+FROM ${RUNTIME_IMAGE} AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV LD_LIBRARY_PATH=/usr/local/lib:/host-cuda:/host-nvidia-libs:/host-libs
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl libgomp1 libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=llama-cuda-builder /opt/llama-dist/bin/llama-server /usr/local/bin/llama-server
+COPY --from=llama-cuda-builder /opt/llama-dist/lib/ /usr/local/lib/
+COPY deploy/scripts/run-minicpm5-llama-server.sh /usr/local/bin/run-minicpm5-llama-server.sh
+
+RUN ldconfig && chmod +x /usr/local/bin/run-minicpm5-llama-server.sh
+
+LABEL org.opencontainers.image.title="OpenVoiceStream MiniCPM5-2B Jetson llama-server (optional)" \
+      org.opencontainers.image.description="Optional lightweight llama.cpp CUDA SM87 server for MiniCPM5-2B-Q4_K_M"
+
+ENTRYPOINT ["/usr/local/bin/run-minicpm5-llama-server.sh"]

@@ -286,6 +286,7 @@ async def transcribe(audio_chunks):
 - **部署与配置**：
   - [环境变量与 Compose Profile 配置手册](docs/CONFIGURATION.md)
   - [Orin NX 本地端侧大模型部署指南](docs/deploy/jetson-orin-nx-v091.md)
+  - [可选轻量本地大模型部署指南：MiniCPM5-2B（Jetson Orin 与 RK3588）](docs/deploy/minicpm5-local-llm.md)
   - [从零复现与构建指南 (Reproduce Guide)](docs/REPRODUCE.md)
 - **开发与架构**：
   - [API 完整开发参考手册](docs/API.md)

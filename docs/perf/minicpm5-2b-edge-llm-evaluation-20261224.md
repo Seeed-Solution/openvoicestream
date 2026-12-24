@@ -99,16 +99,43 @@ OpenVoiceStream's `OpenAICompatBackend` (`agent/ovs_agent/app_mode.py`) sends to
 
 ---
 
-## 5. Reproduction
+## 5. Rockchip RK3588 / RK3576 / RK1828 Evaluation & Path Audit
+
+### 5A. RK3588 CPU ARM64 Real-Device Measurement (`radxa`, `Dockerfile.rk` Pinned `llama.cpp 1e411d8f5a1e`)
+
+We checked `deploy/docker/Dockerfile.rk`'s pinned `llama.cpp` commit (`1e411d8f5a1e`, PR #22836 `STQ1_0`) and confirmed it **already includes** `common_chat_params_init_minicpm5` (`common/chat.cpp:2949`) and `--reasoning off` (`common/arg.cpp`). Building that exact commit natively on `radxa` (Radxa ROCK 5T, RK3588 16 GB, `cortex-a76.cortex-a55+crypto+dotprod`) inside `/dev/shm` (zero root-disk usage) and running `deploy/scripts/run-minicpm5-llama-server.sh` yielded:
+
+| Configuration (RK3588 CPU, `MiniCPM5-2B-Q4_K_M`, `1e411d8f5a1e`) | `pp128` (tok/s) | `pp512` (tok/s) | `tg64` (tok/s) | Warm Chat TTFT / Decode (`~63 tok`, `cache_n=44`) | Warm Tool TTFT / Decode (`~468 tok`, `cache_n=451`) | Cold Tool Prefill (`463 tok`) | Net RAM Delta / `VmHWM` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **4× Cortex-A76 big cores** (`taskset -c 4-7`, `-t 4`) | `27.61 ± 2.08` | `27.16 ± 0.19` | **`9.88 ± 1.79`** | **`841.9 ms`** / **`9.82 tok/s`** | **`0.93–1.40 s`** / **`11.3–11.8 tok/s`** | `16.9 s` | **`+1,549 MiB`** / `2,956 MiB` |
+| All 8 cores (`-t 8`, 4×A76 + 4×A55) | `30.58 ± 0.80` | `28.74 ± 1.63` | `7.65 ± 0.79` | — | — | — | — |
+
+- **Tool-calling & quality smoke on RK3588 (`1e411d8f5a1e`, grounded `list_devices()`):**
+  - `"把客厅灯打开"` → `turn_on({"device":"客厅灯"})`, `content=""`, `finish_reason="tool_calls"` (**PASS**)
+  - `"把书房台灯亮度调到百分之六十"` → `set_brightness({"device":"书房台灯","percent":60})`, `content=""`, `finish_reason="tool_calls"` (**PASS**)
+  - `"今天适合喝茶还是咖啡？"` → `tool_calls=[]`, natural Chinese spoken reply (**PASS**)
+  - Zero `<think>` or XML leaks; `Hy-MT1.5-1.8B-1.25bit` (`STQ1_0`) in `Dockerfile.rk` remains untouched.
+- **Operational conclusion for RK3588 CPU:** Usable as an **optional zero-NPU-card offline fallback** on 16 GB RK3588 (and 8 GB boards with `>3 GiB` free RAM) when pinned to the 4 big A76 cores (`cpuset: "4-7"`, `-t 4`) and warmed at startup so the `~16.9 s` cold tool-prompt prefill is amortized out of live turns.
+
+### 5B. RKLLM NPU & RK1828 PCIe NPU Path Audit
+
+- **RKLLM NPU (`rk3588` / `rk3576` built-in NPU):** **Not verified / blocked for immediate productization.**
+  1. `rkllm-toolkit` wheels (`rkllm_toolkit-*-linux_x86_64.whl`) require an `x86_64` conversion host (local `spark` is `aarch64` with legacy `rknn-llm` v1.2.3).
+  2. Upstream `airockchip/rknn-llm` `release-v2.0.0` (2026-12-22) officially lists `LLAMA` and `MiniCPM3/MiniCPM4` (not `MiniCPM5` with 130,560 vocab / XML tool parser), and OpenVoiceStream does not ship a generic RKLLM OpenAI chat/tool server.
+  3. On RK3588/RK3576 speech deployments, `Qwen3-ASR` already holds an active `librkllmrt.so` NPU context (`NPU_CORE_1`) and `Matcha` holds an RKNN context (`NPU_CORE_0`), leaving tight NPU contention on 2-core RK3576 / 3-core RK3588.
+- **RK1828 PCIe NPU (`radxa`):** **Keep existing `Qwen3-4B`.** Verified on `radxa:/home/radxa/rk1828/rknn3-model-zoo/examples/` and `deploy/rk1828-runtime/MANIFEST.json`: RKNN3/RKLLM3 V1.0.4 uses a closed model-zoo worker (`rknn_qwen3_demo`) with no `MiniCPM5` example or conversion recipe, and live `Qwen3-4B` already achieves `74.5 tok/s` / `11/12` tool-call accuracy (`~7.5×` faster than RK3588 CPU).
+- **RK3576 device fleet check:** `rk3576-personal` (`3.8 GiB` total RAM, `751 MiB` available) cannot host `MiniCPM5-2B-Q4_K_M` (OOM); `rk3576-armbian` timed out and `rk3576-devkit-key` failed SSH auth; `cat-remote` (`7.7 GiB` RAM, `3.7 GiB` available) was reserved by a peer agent soak and left untouched.
+
+---
+
+## 6. Reproduction
 
 ```bash
-# 1. Start llama-server (llama.cpp >= b13681, CUDA SM87)
-llama-server \
-  -m MiniCPM5-2B-Q4_K_M.gguf \
-  -a MiniCPM5-2B \
-  --host 127.0.0.1 --port 8000 \
-  -ngl 99 -c 4096 -np 1 \
-  --jinja --flash-attn on --reasoning off --min-p 0.0
+# 1. Start llama-server via the repo launcher (Jetson CUDA or RK3588 CPU)
+MINICPM5_PLATFORM=jetson deploy/scripts/run-minicpm5-llama-server.sh
+# or on RK3588 (4 big Cortex-A76 cores):
+# MINICPM5_PLATFORM=rk MINICPM5_THREADS=4 MINICPM5_CPU_AFFINITY=4-7 \
+#   deploy/scripts/run-minicpm5-llama-server.sh
 
 # 2. Run unified 5-metric voice LLM evaluation
 python3 bench/perf/eval_minicpm5_voice_llm.py \

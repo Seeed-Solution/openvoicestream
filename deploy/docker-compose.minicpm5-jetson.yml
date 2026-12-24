@@ -1,0 +1,71 @@
+# OpenVoiceStream — Optional lightweight local LLM sidecar for Jetson Orin
+# (8 GB Orin Nano primary target; 16 GB Orin NX zero-TRT-build alternative).
+#
+# Serves openbmb/MiniCPM5-2B-GGUF (Q4_K_M, Apache-2.0) via llama-server CUDA SM87
+# on loopback 127.0.0.1:8000 (OpenAI-compatible /v1/chat/completions + native XML
+# tool-call parsing). Does NOT replace the default Qwen3.5-4B TRT-Edge-LLM stack
+# on Orin NX.
+#
+# Usage (repo root as cwd):
+#   docker compose -f deploy/docker-compose.minicpm5-jetson.yml up -d --build
+#
+# Pair with agent preset:
+#   ovs-agent run conversation --config deploy/conversation/agent-config.minicpm5-2b.yaml
+#
+# See docs/deploy/minicpm5-local-llm.md and
+# docs/perf/minicpm5-2b-edge-llm-evaluation-20261224.md.
+
+services:
+  minicpm5-llm:
+    image: ${MINICPM5_LLM_IMAGE:-openvoicestream-minicpm5-jetson:local}
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.jetson.minicpm5
+      args:
+        BUILDER_IMAGE: ${MINICPM5_JETSON_BUILDER_IMAGE:-nvcr.io/nvidia/l4t-jetpack:r36.4.0}
+        CUDA_ARCHITECTURES: ${MINICPM5_CUDA_ARCHITECTURES:-87}
+        BUILD_JOBS: ${MINICPM5_BUILD_JOBS:-4}
+    container_name: ovs-minicpm5-llm-jetson
+    runtime: nvidia
+    init: true
+    ipc: host
+    network_mode: host
+    stop_grace_period: 15s
+    # Measured on 8 GB Orin Nano (-np 1 -c 4096): 1,548 MiB CUDA0 + ~168 MiB host
+    # (~1.72 GiB total). 2560m caps runaway growth while leaving headroom for
+    # Qwen3-ASR + Matcha TTS co-residency.
+    mem_limit: ${MINICPM5_MEM_LIMIT:-2560m}
+    environment:
+      MINICPM5_PLATFORM: jetson
+      MINICPM5_LLAMA_SERVER_BIN: /usr/local/bin/llama-server
+      MINICPM5_MODEL_DIR: /opt/models/minicpm5-2b
+      MINICPM5_MODEL_FILE: ${MINICPM5_MODEL_FILE:-MiniCPM5-2B-Q4_K_M.gguf}
+      MINICPM5_MODEL_ALIAS: ${MINICPM5_MODEL_ALIAS:-MiniCPM5-2B}
+      MINICPM5_HF_REPO: ${MINICPM5_HF_REPO:-openbmb/MiniCPM5-2B-GGUF}
+      MINICPM5_HF_REVISION: ${MINICPM5_HF_REVISION:-8ad02b786ab81e33d465e1c80562640c55ab2877}
+      MINICPM5_MODEL_MD5: ${MINICPM5_MODEL_MD5:-992b33f05c29648987c63e9376c88047}
+      MINICPM5_AUTO_DOWNLOAD: ${MINICPM5_AUTO_DOWNLOAD:-1}
+      MINICPM5_VERIFY_MD5: ${MINICPM5_VERIFY_MD5:-1}
+      HF_ENDPOINT: ${HF_ENDPOINT:-https://hf-mirror.com}
+      MINICPM5_HOST: ${MINICPM5_HOST:-127.0.0.1}
+      MINICPM5_PORT: ${MINICPM5_PORT:-8000}
+      MINICPM5_CTX: ${MINICPM5_CTX:-4096}
+      MINICPM5_SLOTS: ${MINICPM5_SLOTS:-1}
+      MINICPM5_MIN_P: ${MINICPM5_MIN_P:-0.0}
+      LD_LIBRARY_PATH: /usr/local/lib:/host-cuda:/host-nvidia-libs:/host-libs
+    volumes:
+      - minicpm5-models:/opt/models/minicpm5-2b
+      - /usr/local/cuda/lib64:/host-cuda:ro
+      - /usr/lib/aarch64-linux-gnu/nvidia:/host-nvidia-libs:ro
+      - /lib/aarch64-linux-gnu:/host-libs:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${MINICPM5_PORT:-8000}/health >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
+volumes:
+  minicpm5-models:
+    name: minicpm5-models

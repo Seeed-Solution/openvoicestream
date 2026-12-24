@@ -1,70 +1,95 @@
-# Optional Local LLM: MiniCPM5-2B (`llama.cpp` CUDA)
+# Optional Local LLM: MiniCPM5-2B (`llama.cpp` on Jetson & Rockchip)
 
-This guide documents running **`openbmb/MiniCPM5-2B-GGUF` (`Q4_K_M`)** as an optional lightweight OpenAI-compatible LLM for OpenVoiceStream.
+This guide documents running **`openbmb/MiniCPM5-2B-GGUF` (`Q4_K_M`, Apache-2.0, standard `LlamaForCausalLM`)** as an optional lightweight OpenAI-compatible local LLM sidecar for OpenVoiceStream on **Jetson Orin** and **Rockchip RK3588**.
 
-## Positioning
+All files are strictly **opt-in** and leave every default profile (`Qwen3.5-4B` TRT-Edge-LLM on Orin NX, `Qwen3-4B` on RK1828, `OVS_TRANSLATOR_BACKEND=none`, and `deploy/conversation/agent-config.yaml`) unchanged.
 
-| Target Board | Recommended Local LLM | Role of `MiniCPM5-2B-Q4_K_M` |
-|---|---|---|
-| **Jetson Orin Nano 8 GB** | **`MiniCPM5-2B-Q4_K_M`** (`llama.cpp` CUDA) | **Recommended optional local preset** (`~1.72 GiB` total, `40 tok/s`, `53 ms` chat TTFT, co-resides with Qwen3-ASR + Matcha TTS) |
-| **Jetson Orin NX 16 GB** | `Qwen3.5-4B` (TensorRT-Edge-LLM v0.9.1 W4A16 GDN+MTP) | Optional lightweight / zero-TRT-build alternative (`34–41 tok/s`, `1.51 GiB` CUDA0); does **not** replace the default `Qwen3.5-4B` TRT stack |
-| **RK3588 + RK1828** | `Qwen3-4B` (RK1828 PCIe NPU, `74.5 tok/s`) | Not recommended (no RK1828 NPU build) |
+## Platform Support Matrix
+
+| Target Platform / Path | Status | Measured Speed & Footprint | Recommended Role |
+|---|---|---|---|
+| **Jetson Orin Nano 8 GB** (CUDA SM87 `llama.cpp`) | **Verified usable** | `40.0 tok/s` (`tg128: 40.8`), `52.8 ms` chat TTFT, `209 ms` tool TTFT, `1,548 MiB` CUDA0 (`~1.72 GiB` total) | **Primary optional local-LLM preset** (co-resides with Qwen3-ASR + Matcha TTS on 8 GB) |
+| **Jetson Orin NX 16 GB** (CUDA SM87 `llama.cpp`) | **Verified usable** | `34.3 tok/s` (under ~45% CV load; `~40 tok/s` idle), `58.6 ms` chat TTFT, `1,548 MiB` CUDA0 | Optional lightweight / zero-TRT-build alternative; keep `Qwen3.5-4B` TRT-Edge-LLM (`48.3 tok/s`) as default |
+| **RK3588 16 GB** (CPU ARM64 via `Dockerfile.rk` `llama-server`) | **Verified usable (fallback)** | `9.8–11.8 tok/s` (4× A76 `cpuset 4-7`), `~842 ms` warm chat TTFT, `~0.93–1.40 s` warm tool TTFT, `+1.55 GiB` RAM | Optional **zero-NPU-card offline fallback**; cold tool prefill is `~16.9 s` so agent warmup is required |
+| **RK3588 + RK1828 PCIe NPU** | **Not applicable — keep `Qwen3-4B`** | Live `Qwen3-4B` RK1828: `74.5 tok/s`, `148 ms` chat TTFT, `11/12` tool-call | No `MiniCPM5` example/export in proprietary RKNN3 V1.0.4 model zoo; `Qwen3-4B` is `~7.5×` faster |
+| **RK3588 / RK3576 RKLLM NPU** (`librkllmrt`) | **Not yet supported / unverified** | N/A | `rkllm-toolkit` requires x86_64 conversion host, upstream `rknn-llm` v2.0.0 lists MiniCPM3/4 (not MiniCPM5), and OVS speech already occupies NPU cores for Qwen3-ASR RKLLM + Matcha RKNN |
+| **RK3576 4 GB** (e.g. `rk3576-personal`) | **Not feasible (OOM)** | Only `~751 MiB` free RAM alongside speech stack | Insufficient RAM for 1.49 GiB GGUF + KV cache; 8 GB RK3576 CPU (`cat-remote`, untested live due to peer soak) is config-compatible only if `>3 GiB` RAM is free |
 
 > **Do not use `MiniCPM5-1B` with tool calling / MCP:** in no-think voice-assistant testing it passed only `2/9` positive tool calls (`5/12` overall). See [evaluation report](../perf/minicpm5-2b-edge-llm-evaluation-20261224.md).
 
-## 1. Download Verified GGUF Weights
+---
 
-- Repository: `openbmb/MiniCPM5-2B-GGUF` (Apache-2.0, standard `LlamaForCausalLM`)
+## 1. Model Provenance (Pinned)
+
+- Repository: `openbmb/MiniCPM5-2B-GGUF` (Apache-2.0)
 - Pinned revision: `8ad02b786ab81e33d465e1c80562640c55ab2877`
 - Artifact: `MiniCPM5-2B-Q4_K_M.gguf` (`1,489.0 MiB`, MD5 `992b33f05c29648987c63e9376c88047`)
 
-```bash
-# On devices behind GFW, set HF_ENDPOINT=https://hf-mirror.com
-export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
-huggingface-cli download openbmb/MiniCPM5-2B-GGUF MiniCPM5-2B-Q4_K_M.gguf \
-  --revision 8ad02b786ab81e33d465e1c80562640c55ab2877 \
-  --local-dir /opt/models/minicpm5-2b
-```
+`deploy/scripts/run-minicpm5-llama-server.sh` automatically downloads this exact pinned artifact into `MINICPM5_MODEL_DIR` and verifies its MD5 before starting `llama-server`. For devices outside mainland China, set `HF_ENDPOINT=https://huggingface.co` (defaults to `https://hf-mirror.com` for domestic edge devices).
 
-## 2. Start `llama-server` (Requires `llama.cpp >= b13681`)
+---
 
-`llama.cpp >= b13681` includes the native MiniCPM5 XML tool-call dialect (`common/parsers/minicpm5.cpp`) with lazy grammar constraints.
+## 2. Jetson Orin Deployment (8 GB Orin Nano / 16 GB Orin NX)
+
+### Option A — Optional Sidecar Docker Compose (Recommended)
+
+Builds `deploy/docker/Dockerfile.jetson.minicpm5` (`llama.cpp` `1d113fe07a` / `b13681`, CUDA SM87) and launches loopback `127.0.0.1:8000`:
 
 ```bash
-# Build once on Jetson Orin (SM 87, CUDA 12.6):
-# cmake -B build -G Ninja -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=87 -DLLAMA_CURL=OFF -DCMAKE_BUILD_TYPE=Release
-# cmake --build build --target llama-server -j4
-
-llama-server \
-  -m /opt/models/minicpm5-2b/MiniCPM5-2B-Q4_K_M.gguf \
-  -a MiniCPM5-2B \
-  --host 127.0.0.1 \
-  --port 8000 \
-  -ngl 99 \
-  -c 4096 \
-  -np 1 \
-  --jinja \
-  --flash-attn on \
-  --reasoning off \
-  --min-p 0.0
+# From repo root on Jetson Orin (JetPack 6.2 / CUDA 12.6):
+docker compose -f deploy/docker-compose.minicpm5-jetson.yml up -d --build
+curl -fsS http://127.0.0.1:8000/health
 ```
 
-### Why Each Flag Matters
+### Option B — Host Binary Launcher (Verified Live on `orin-nano`)
 
-- **`--jinja`**: enables `common_chat_dialect_minicpm5` so `<function name="...">` XML tool calls are returned as standard OpenAI `tool_calls`.
-- **`--reasoning off`**: **mandatory** for OpenVoiceStream. `ovs-agent` sends top-level `enable_thinking: false` (DashScope / `edge-llm` convention), which `llama-server` ignores unless `--reasoning off` is set on the server.
-- **`--min-p 0.0`**: OpenBMB's recommended setting to prevent repetition loops caused by `llama.cpp`'s default `min_p=0.05`.
-- **`-np 1 -c 4096`**: allocates a single 4K KV slot (`168 MiB`), keeping total CUDA0 allocation at `1,548 MiB` for 8 GB Orin Nano co-residency.
+```bash
+MINICPM5_PLATFORM=jetson \
+MINICPM5_LLAMA_SERVER_BIN=/path/to/llama-server \
+MINICPM5_MODEL_DIR=/opt/models/minicpm5-2b \
+  deploy/scripts/run-minicpm5-llama-server.sh
+```
 
-## 3. Point `ovs-agent` at MiniCPM5-2B
+---
 
-Use the optional preset `deploy/conversation/agent-config.minicpm5-2b.yaml` (leaves the default `agent-config.yaml` unchanged):
+## 3. Rockchip RK3588 Deployment (CPU ARM64, No RK1828 Card)
+
+`deploy/docker/Dockerfile.rk` **already** builds `/usr/local/bin/llama-server` at `llama.cpp` commit `1e411d8f5a1e` (PR #22836 `STQ1_0`), which we verified directly on `radxa` (RK3588) already includes `common_chat_params_init_minicpm5` (XML tool calling) and `--reasoning off` without affecting `Hy-MT1.5-1.8B-1.25bit` translation.
+
+### Option A — Optional Sidecar Docker Compose (Reuses `Dockerfile.rk` Image)
+
+```bash
+# Build (or point SPEECH_IMAGE at) a Dockerfile.rk image containing /usr/local/bin/llama-server:
+#   docker build -f deploy/docker/Dockerfile.rk --target final-slim -t openvoicestream:rk-slim .
+SPEECH_IMAGE=openvoicestream:rk-slim \
+  docker compose -f deploy/docker-compose.minicpm5-rk.yml up -d
+curl -fsS http://127.0.0.1:8000/health
+```
+
+### Option B — Host Binary Launcher (Verified Live on `radxa` RK3588)
+
+```bash
+MINICPM5_PLATFORM=rk \
+MINICPM5_THREADS=4 \
+MINICPM5_CPU_AFFINITY=4-7 \
+MINICPM5_LLAMA_SERVER_BIN=/usr/local/bin/llama-server \
+MINICPM5_MODEL_DIR=/opt/models/minicpm5-2b \
+  deploy/scripts/run-minicpm5-llama-server.sh
+```
+
+> **Why `MINICPM5_CPU_AFFINITY=4-7` and `-t 4` on RK3588:** On RK3588's big.LITTLE topology (4× Cortex-A55 on `0-3`, 4× Cortex-A76 on `4-7`), pinning to the 4 big A76 cores achieved **`9.88 tok/s`** (`tg64`) vs **`7.65 tok/s`** across all 8 cores (`+29%` faster), while leaving `0-3` and all NPU cores free for OpenVoiceStream speech.
+
+---
+
+## 4. Connect `ovs-agent`
+
+Use the optional preset `deploy/conversation/agent-config.minicpm5-2b.yaml` (leaves the default `deploy/conversation/agent-config.yaml` unchanged):
 
 ```bash
 ovs-agent run conversation --config deploy/conversation/agent-config.minicpm5-2b.yaml
 ```
 
-Or override the default conversation compose via environment variables:
+Or override environment variables in an existing conversation stack:
 
 ```bash
 LLM_BACKEND=openai_compat \
@@ -73,4 +98,10 @@ LLM_API_KEY=EMPTY \
 LLM_MODEL=MiniCPM5-2B
 ```
 
-> **Known quirk for Chinese smart-home tool calls:** without prior device grounding, `MiniCPM5-2B` can emit an English device alias (e.g. `"living room light"` for `"客厅灯"`). In live multi-turn `OpenAICompatBackend` testing on `orin-nano`, once `list_devices()` returned the Chinese device list (`客厅灯`, `书房台灯`), `MiniCPM5-2B` emitted exact Chinese arguments (`turn_on({"device":"客厅灯"})`, `set_brightness({"device":"书房台灯","percent":60})`) verbatim. Pair with `list_devices()` grounding or bilingual alias matching in the downstream resolver.
+### Mandatory `llama-server` Flags & Operational Notes
+
+- **`--jinja`**: enables native MiniCPM5 XML tool-call parsing (`common_chat_dialect_minicpm5` / `common_chat_params_init_minicpm5`).
+- **`--reasoning off`**: **mandatory** for OpenVoiceStream. `ovs-agent` sends top-level `enable_thinking: false`, which `llama-server` ignores unless `--reasoning off` is set on the server.
+- **`--min-p 0.0`**: OpenBMB's recommended setting to avoid repetition loops from `llama.cpp`'s default `min_p=0.05`.
+- **`-np 1 -c 4096`**: allocates one 4K KV slot (`168 MiB` on Jetson) for single-session voice co-residency.
+- **Chinese smart-home device-name grounding:** without prior device grounding, `MiniCPM5-2B` can emit an English device alias (e.g. `"living room light"` for `"客厅灯"`). In live multi-turn `OpenAICompatBackend` testing on both `orin-nano` and `radxa` (RK3588), once `list_devices()` returned the Chinese device list (`客厅灯`, `书房台灯`), `MiniCPM5-2B` emitted exact Chinese arguments (`turn_on({"device":"客厅灯"})`, `set_brightness({"device":"书房台灯","percent":60})`) verbatim.
