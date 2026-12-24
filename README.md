@@ -286,6 +286,7 @@ The stack is open-source and optimized for major edge silicon families:
 - **Deployment & Operations**:
   - [Environment Variables & Compose Profiles](docs/CONFIGURATION.md)
   - [Orin NX On-Device LLM Deployment Guide](docs/deploy/jetson-orin-nx-v091.md)
+  - [Optional MiniCPM5-2B Local LLM Guide (Jetson Orin & RK3588)](docs/deploy/minicpm5-local-llm.md)
   - [End-to-End Reproduction Guide](docs/REPRODUCE.md)
 - **Architecture & Development**:
   - [Full API Specification](docs/API.md)
