@@ -104,6 +104,26 @@ def test_rk_compose_pins_big_cores_and_reuses_rk_image():
     assert "openvoicestream:rk-slim" in svc["image"]
 
 
+def test_dockerignore_allows_minicpm5_launcher_and_jetson_build_args_match():
+    dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    assert "!deploy/scripts/" in dockerignore
+    assert "!deploy/scripts/run-minicpm5-llama-server.sh" in dockerignore
+
+    dockerfile = (REPO_ROOT / "deploy" / "docker" / "Dockerfile.jetson.minicpm5").read_text(
+        encoding="utf-8"
+    )
+    compose = yaml.safe_load(JETSON_COMPOSE.read_text(encoding="utf-8"))
+    svc = compose["services"]["minicpm5-llm"]
+    build_args = svc["build"]["args"]
+    for arg_name in build_args:
+        assert f"ARG {arg_name}=" in dockerfile, f"missing ARG {arg_name} in Dockerfile.jetson.minicpm5"
+    # JetPack nvidia-container-runtime CSV mode only mounts /dev/nvmap and Tegra GPU nodes
+    # when NVIDIA_VISIBLE_DEVICES is set; without it llama-server silently falls back to CPU.
+    assert "ENV NVIDIA_VISIBLE_DEVICES=all" in dockerfile
+    assert "NVIDIA_VISIBLE_DEVICES" in svc["environment"]
+    assert "NVIDIA_DRIVER_CAPABILITIES" in svc["environment"]
+
+
 @pytest.mark.asyncio
 async def test_openai_compat_streams_minicpm5_tool_call_deltas(monkeypatch):
     """Verify OpenAICompatBackend assembles llama-server MiniCPM5 SSE tool_calls."""

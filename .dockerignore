@@ -4,6 +4,8 @@ media/
 deploy/
 !deploy/docker/
 !deploy/docker/**
+!deploy/scripts/
+!deploy/scripts/run-minicpm5-llama-server.sh
 !deploy/artifacts/
 !deploy/artifacts/**
 !deploy/jetson-workers/

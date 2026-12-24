@@ -31,15 +31,17 @@ All files are strictly **opt-in** and leave every default profile (`Qwen3.5-4B` 
 
 ## 2. Jetson Orin Deployment (8 GB Orin Nano / 16 GB Orin NX)
 
-### Option A — Optional Sidecar Docker Compose (Recommended)
+### Option A — Optional Sidecar Docker Compose (Recommended, Verified Live on `orin-nano`)
 
-Builds `deploy/docker/Dockerfile.jetson.minicpm5` (`llama.cpp` `1d113fe07a` / `b13681`, CUDA SM87) and launches loopback `127.0.0.1:8000`:
+Builds `deploy/docker/Dockerfile.jetson.minicpm5` (`ubuntu:22.04` + minimal CUDA 12.6 build packages → `482 MB` runtime image, `llama.cpp` `1d113fe07aaf9ab8cd2348b386df10c6df711374` / `b13681`, CUDA SM87) and launches loopback `127.0.0.1:8000` (`healthy` in `~14s` on Orin Nano):
 
 ```bash
 # From repo root on Jetson Orin (JetPack 6.2 / CUDA 12.6):
 docker compose -f deploy/docker-compose.minicpm5-jetson.yml up -d --build
 curl -fsS http://127.0.0.1:8000/health
 ```
+
+For builds in mainland China, pass mirror overrides via environment variables (`MINICPM5_JETSON_BASE_IMAGE`, `MINICPM5_UBUNTU_APT_MIRROR=mirrors.tuna.tsinghua.edu.cn`, `MINICPM5_CUDA_APT_REPO=https://developer.download.nvidia.cn/compute/cuda/repos/ubuntu2204/sbsa`). Both the Dockerfile and compose file set `NVIDIA_VISIBLE_DEVICES=all` and `NVIDIA_DRIVER_CAPABILITIES=compute,utility` so JetPack's `nvidia-container-runtime` mounts `/dev/nvmap` and `/dev/nvhost-gpu` for `CUDA0: Orin` offload.
 
 ### Option B — Host Binary Launcher (Verified Live on `orin-nano`)
 
@@ -56,11 +58,11 @@ MINICPM5_MODEL_DIR=/opt/models/minicpm5-2b \
 
 `deploy/docker/Dockerfile.rk` **already** builds `/usr/local/bin/llama-server` at `llama.cpp` commit `1e411d8f5a1e` (PR #22836 `STQ1_0`), which we verified directly on `radxa` (RK3588) already includes `common_chat_params_init_minicpm5` (XML tool calling) and `--reasoning off` without affecting `Hy-MT1.5-1.8B-1.25bit` translation.
 
-### Option A — Optional Sidecar Docker Compose (Reuses `Dockerfile.rk` Image)
+### Option A — Optional Sidecar Docker Compose (Reuses `Dockerfile.rk` Image, Verified on ARM64)
 
 ```bash
-# Build (or point SPEECH_IMAGE at) a Dockerfile.rk image containing /usr/local/bin/llama-server:
-#   docker build -f deploy/docker/Dockerfile.rk --target final-slim -t openvoicestream:rk-slim .
+# Build (or point MINICPM5_RK_IMAGE / SPEECH_IMAGE at) a Dockerfile.rk image containing /usr/local/bin/llama-server:
+#   docker build -f deploy/docker/Dockerfile.rk --target runtime-os -t openvoicestream:rk-slim .
 SPEECH_IMAGE=openvoicestream:rk-slim \
   docker compose -f deploy/docker-compose.minicpm5-rk.yml up -d
 curl -fsS http://127.0.0.1:8000/health

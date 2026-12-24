@@ -128,7 +128,23 @@ We checked `deploy/docker/Dockerfile.rk`'s pinned `llama.cpp` commit (`1e411d8f5
 
 ---
 
-## 6. Reproduction
+## 6. Containerized Build & End-to-End Verification (Jetson & RK)
+
+Both optional sidecar Docker builds and `docker compose up -d` E2E lifecycles were verified end-to-end:
+
+| Sidecar Stack | Build Host / Image | Image Size / Build Time | Startup to `healthy` | `docker stats` / Footprint | Live Container E2E Smoke (`/health`, Streaming Chat, Grounded `turn_on`) | Graceful `down` |
+|---|---|---|---|---|---|---|
+| **Jetson Orin Nano** (`deploy/docker/Dockerfile.jetson.minicpm5` + `deploy/docker-compose.minicpm5-jetson.yml`) | `orin-nano` (JetPack 6.2 / SM87), `openvoicestream-minicpm5-jetson:local` (`5f0c84f0add4`) | **`482 MB`** (`48m22s` cold `-j4` on Orin Nano; `1m22s` cached runtime rebuild) | **`14s`** (`running/healthy`, `3.20s` CUDA0 load) | `594.9 MiB / 2.5 GiB` cgroup RSS (+ ~1.55 GiB Tegra unified GPU `nvmap`; `2.2 GiB` host RAM still available alongside HA + `edge-waste-app`) | `/health` 200; CUDA0 `847 tok/s` prompt eval; streaming Chinese reply (`134 ms` TTFT); grounded `turn_on({"device":"客厅灯"})` (`text=""`, `finish="tool_calls"`, `0` `<think>`/XML leaks) | **`1s`**, port `8000` released |
+| **RK Sidecar** (`deploy/docker/Dockerfile.rk --target runtime-os` + `deploy/docker-compose.minicpm5-rk.yml`) | `spark` (ARM64 Linux), `openvoicestream:rk-minicpm5-test` (`7662166a7951`) | **`241 MB`** (`3.0s` using `llama-server-builder` `1e411d8f5a1e` cache; `curl`/`taskset`/`md5sum`/`libggml-cpu-armv8.*.so` verified) | **`12s`** (`running/healthy`, `MINICPM5_CPUSET=0-3`) | `2.045 GiB / 3.0 GiB` (68.15%) | `/health` 200; live `OpenAICompatBackend` (`agent-config.minicpm5-2b.yaml`) warmup (`4,217 ms`), streaming Chinese reply, grounded `turn_on({"device":"客厅灯"})` (`text=""`, `finish="tool_calls"`, `0` leaks) | **`0.3s`**, port `8000` released |
+
+**Real defects caught and fixed during container verification:**
+1. `.dockerignore` excluded `deploy/scripts/run-minicpm5-llama-server.sh` (`CopyIgnoredFile`) — added explicit `!deploy/scripts/` and `!deploy/scripts/run-minicpm5-llama-server.sh` allowlist entries.
+2. `Dockerfile.jetson.minicpm5` originally pulled a 5.35 GB `l4t-jetpack` builder, had a mistyped `LLAMA_CPP_COMMIT` suffix, and lacked `cuda-nvml-dev-12-6` (`nvml.h` required by `ggml-cuda.cu`) — refactored to minimal `ubuntu:22.04` + CUDA 12.6 build packages (`482 MB` final image) with exact `b13681` SHA `1d113fe07aaf9ab8cd2348b386df10c6df711374` and `cuda-nvml-dev-12-6`.
+3. Without `NVIDIA_VISIBLE_DEVICES=all` and `NVIDIA_DRIVER_CAPABILITIES=compute,utility` on a plain `ubuntu:22.04` runtime image, JetPack `nvidia-container-runtime` omitted `/dev/nvmap` (`NvRmMemInitNvmap failed`) and `llama-server` silently fell back to CPU — fixed in both `Dockerfile.jetson.minicpm5` and `deploy/docker-compose.minicpm5-jetson.yml`, verified `CUDA0: Orin` offload in container logs, and locked with a unit test in `agent/tests/test_minicpm5_preset.py`.
+
+---
+
+## 7. Reproduction
 
 ```bash
 # 1. Start llama-server via the repo launcher (Jetson CUDA or RK3588 CPU)

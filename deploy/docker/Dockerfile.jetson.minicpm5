@@ -1,44 +1,72 @@
 # Optional Jetson Orin (SM87, JetPack 6.2 / CUDA 12.6) llama-server image for
 # MiniCPM5-2B-Q4_K_M. Builds upstream llama.cpp b13681 (native MiniCPM5 XML
-# tool-call parser + `--reasoning off`).
+# tool-call parser + `--reasoning off`) on minimal Ubuntu 22.04 + CUDA 12.6
+# build packages (~550 MB vs 5+ GB l4t-jetpack images).
 #
-# Build on Jetson Orin (NX or Nano):
+# Build on Jetson Orin (or any ARM64 Linux host):
 #   docker build -f deploy/docker/Dockerfile.jetson.minicpm5 -t openvoicestream-minicpm5-jetson:local .
 #
 # Run via sidecar compose:
 #   docker compose -f deploy/docker-compose.minicpm5-jetson.yml up -d
 
-ARG BUILDER_IMAGE=nvcr.io/nvidia/l4t-jetpack:r36.4.0
-ARG RUNTIME_IMAGE=ubuntu:22.04
+ARG BASE_IMAGE=ubuntu:22.04
 
-FROM ${BUILDER_IMAGE} AS llama-cuda-builder
+FROM ${BASE_IMAGE} AS llama-cuda-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
+ARG UBUNTU_APT_MIRROR=""
+ARG CUDA_APT_REPO=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/sbsa
+
+RUN if [ -n "${UBUNTU_APT_MIRROR}" ]; then \
+        sed -i "s|http://ports.ubuntu.com|http://${UBUNTU_APT_MIRROR}|g; s|http://archive.ubuntu.com|http://${UBUNTU_APT_MIRROR}|g" /etc/apt/sources.list; \
+    fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl git cmake ninja-build build-essential \
+    && curl -fsSL "${CUDA_APT_REPO}/cuda-keyring_1.1-1_all.deb" -o /tmp/cuda-keyring.deb \
+    && dpkg -i /tmp/cuda-keyring.deb \
+    && rm -f /tmp/cuda-keyring.deb \
+    && sed -i "s|https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/sbsa|${CUDA_APT_REPO}|g" \
+        /etc/apt/sources.list.d/cuda-*.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        cuda-nvcc-12-6 \
+        cuda-cudart-dev-12-6 \
+        cuda-driver-dev-12-6 \
+        cuda-nvml-dev-12-6 \
+        libcublas-dev-12-6 \
+    && rm -rf /var/lib/apt/lists/*
+
 ARG LLAMA_CPP_REPO=https://github.com/ggml-org/llama.cpp.git
-ARG LLAMA_CPP_COMMIT=1d113fe07ab3b8888d5d33d2930cb5bf342764f0
+ARG LLAMA_CPP_COMMIT=1d113fe07aaf9ab8cd2348b386df10c6df711374
 ARG CUDA_ARCHITECTURES=87
 ARG BUILD_JOBS=4
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        git ca-certificates cmake ninja-build build-essential \
-    && rm -rf /var/lib/apt/lists/* \
+RUN STUB_LIB="$(find /usr/local/cuda-12.6 -name 'libcuda.so' -path '*/stubs/*' | head -n 1)" \
+    && STUB_DIR="$(dirname "${STUB_LIB}")" \
+    && ln -sf "${STUB_LIB}" "${STUB_DIR}/libcuda.so.1" \
     && git init /src/llama.cpp \
     && cd /src/llama.cpp \
     && git remote add origin "${LLAMA_CPP_REPO}" \
     && git fetch --depth 1 origin "${LLAMA_CPP_COMMIT}" \
     && git checkout --detach "${LLAMA_CPP_COMMIT}" \
-    && cmake -B build -G Ninja \
+    && PATH="/usr/local/cuda-12.6/bin:${PATH}" \
+       LD_LIBRARY_PATH="${STUB_DIR}:${LD_LIBRARY_PATH:-}" \
+       cmake -B build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DGGML_CUDA=ON \
         -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}" \
-        -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
+        -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.6/bin/nvcc \
+        -DCUDAToolkit_ROOT=/usr/local/cuda-12.6 \
+        -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,${STUB_DIR}" \
+        -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-rpath-link,${STUB_DIR}" \
         -DLLAMA_CURL=OFF \
         -DLLAMA_OPENSSL=OFF \
         -DLLAMA_BUILD_UI=OFF \
         -DLLAMA_USE_PREBUILT_UI=OFF \
         -DLLAMA_BUILD_TESTS=OFF \
         -DLLAMA_BUILD_EXAMPLES=OFF \
-    && cmake --build build --target llama-server -j"${BUILD_JOBS}" \
+    && PATH="/usr/local/cuda-12.6/bin:${PATH}" \
+       LD_LIBRARY_PATH="${STUB_DIR}:${LD_LIBRARY_PATH:-}" \
+       cmake --build build --target llama-server -j"${BUILD_JOBS}" \
     && mkdir -p /opt/llama-dist/bin /opt/llama-dist/lib \
     && cp build/bin/llama-server /opt/llama-dist/bin/llama-server \
     && find build/bin -maxdepth 1 \( -type f -o -type l \) \
@@ -47,12 +75,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && test -x /opt/llama-dist/bin/llama-server \
     && rm -rf /src/llama.cpp
 
-FROM ${RUNTIME_IMAGE} AS runtime
+FROM ${BASE_IMAGE} AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
+ARG UBUNTU_APT_MIRROR=""
+ENV NVIDIA_VISIBLE_DEVICES=all
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
 ENV LD_LIBRARY_PATH=/usr/local/lib:/host-cuda:/host-nvidia-libs:/host-libs
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN if [ -n "${UBUNTU_APT_MIRROR}" ]; then \
+        sed -i "s|http://ports.ubuntu.com|http://${UBUNTU_APT_MIRROR}|g; s|http://archive.ubuntu.com|http://${UBUNTU_APT_MIRROR}|g" /etc/apt/sources.list; \
+    fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl libgomp1 libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
