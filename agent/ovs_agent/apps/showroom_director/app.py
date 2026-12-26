@@ -147,19 +147,9 @@ class ShowroomDirectorApp(MultiModeApp):
         # 1. Fail fast BEFORE initializing pipeline / plugins.
         validate_runtime_guards(config)
         meta = dict(getattr(config, "metadata", None) or {})
-        self.showroom_config: ShowroomConfig = parse_showroom_config(meta.get("showroom"))
 
-        # P0 #1: Do NOT send slv.abort(keep_asr=True) on VAD/partial onset — the
-        # J4012 speech image predates keep_asr and drops in-flight ASR on abort.
-        # Stop words during playback are handled immediately in _on_raw_asr_partial
-        # and _is_stop_intent without cancelling ASR before recognition.
-        config.barge_in_enabled = False
-
-        # P0 #2: Never allow default exit_words ("结束"/"退出"/"退下"/"再见") to
-        # put the showroom assistant to sleep (which would disable voice stops).
-        config.exit_words = []
-
-        # 2. Wake-word phrase setup (mirrors ConversationApp).
+        # 2. Wake-word phrase setup (mirrors ConversationApp) before showroom
+        #    self-trigger validation so wake_phrases are active in the router check.
         wake = dict(meta.get("wakeword", {}) or {})
         kws_enabled = (
             getattr(config, "pipeline_mode", "always_on") == "wake_word"
@@ -172,6 +162,21 @@ class ShowroomDirectorApp(MultiModeApp):
         if kws_enabled:
             existing = list(getattr(config, "wake_phrases", []) or [])
             config.wake_phrases = list(dict.fromkeys([*phrases, *existing]))
+
+        self.showroom_config: ShowroomConfig = parse_showroom_config(
+            meta.get("showroom"),
+            wake_phrases=list(getattr(config, "wake_phrases", []) or []),
+        )
+
+        # P0 #1: Do NOT send slv.abort(keep_asr=True) on VAD/partial onset — the
+        # J4012 speech image predates keep_asr and drops in-flight ASR on abort.
+        # Stop words during playback are handled immediately in _on_raw_asr_partial
+        # and _is_stop_intent without cancelling ASR before recognition.
+        config.barge_in_enabled = False
+
+        # P0 #2: Never allow default exit_words ("结束"/"退出"/"退下"/"再见") to
+        # put the showroom assistant to sleep (which would disable voice stops).
+        config.exit_words = []
 
         # Pin default_mode to showroom so ModeManager starts directly on ShowroomMode.
         config.default_mode = "showroom"

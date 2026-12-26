@@ -168,7 +168,7 @@ def _make_showroom_config(
             ARM_BUSY="机械臂正忙，请稍等。",
             ARM_IN_TELEOP="机械臂正在遥操作中。",
             ARM_OFFLINE="机械臂目前离线。",
-            ARM_ESTOP="机械臂处于急停状态。",
+            ARM_ESTOP="机械臂已锁定。",
             unknown="机械臂暂时没有开始动作。",
         ),
         reachy=ReachyConfig(enabled=False),
@@ -216,7 +216,7 @@ def _make_app_config(
                     "ARM_BUSY": "机械臂正忙，请稍等。",
                     "ARM_IN_TELEOP": "机械臂正在遥操作中。",
                     "ARM_OFFLINE": "机械臂目前离线。",
-                    "ARM_ESTOP": "机械臂处于急停状态。",
+                    "ARM_ESTOP": "机械臂已锁定。",
                     "action_only_hint": "想看表演，请照着提示牌上的话跟我说。",
                     "unknown": "机械臂暂时没有开始动作。",
                 },
@@ -1104,7 +1104,7 @@ async def test_B13_arm_stop_fires_first_unblocked_by_hung_tts_llm_reachy() -> No
             )
             assert "arm_stop" in order  # Server actually received POST /api/actions/stop
 
-            # Now test arm stop FAILURE -> speaks "没能停下来，请按现场急停。"
+            # Now test arm stop FAILURE -> speaks emergency button alert
             async def _fail_stop(req: web.Request) -> web.Response:
                 return web.json_response({"code": "ARM_FAULT"}, status=503)
 
@@ -1113,7 +1113,7 @@ async def test_B13_arm_stop_fires_first_unblocked_by_hung_tts_llm_reachy() -> No
             fake_app.audio = FakeAudio()
             fail_res = await service.stop(source="voice", cancel_dialogue=False)
             assert fail_res.ok is False
-            assert "请按现场急停" in fail_res.spoken_text
+            assert "红色紧急按钮" in fail_res.spoken_text
             assert fake_app.slv.spoken == [cfg.replies.stop_failed]
             assert fake_app.audio.armed >= 1
         finally:

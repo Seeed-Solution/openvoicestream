@@ -488,7 +488,7 @@ async def test_B32_v11_run_polling_fallback_on_error_and_hard_cap_and_service_wi
                 actions={"dance": ActionConfig(key="dance", phrases=("跳舞",), start="好，看我跳。")},
                 stop_phrases=("别跳了",),
                 replies=RepliesConfig(
-                    ARM_BUSY="忙", ARM_IN_TELEOP="遥操", ARM_OFFLINE="离线", ARM_ESTOP="急停", unknown="未知"
+                    ARM_BUSY="忙", ARM_IN_TELEOP="遥操", ARM_OFFLINE="离线", ARM_ESTOP="已锁定", unknown="未知"
                 ),
                 reachy=r_cfg,
             )
@@ -557,7 +557,7 @@ async def test_B33_reachy_failures_never_block_voice_or_arm() -> None:
                 actions={"dance": ActionConfig(key="dance", phrases=("跳舞",), start="好，看我跳。")},
                 stop_phrases=("别跳了",),
                 replies=RepliesConfig(
-                    ARM_BUSY="忙", ARM_IN_TELEOP="遥操", ARM_OFFLINE="离线", ARM_ESTOP="急停", unknown="未知"
+                    ARM_BUSY="忙", ARM_IN_TELEOP="遥操", ARM_OFFLINE="离线", ARM_ESTOP="已锁定", unknown="未知"
                 ),
                 reachy=r_cfg,
             )

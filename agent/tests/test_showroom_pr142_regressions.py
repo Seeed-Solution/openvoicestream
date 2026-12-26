@@ -453,7 +453,7 @@ async def test_PR142_P0_3_stop_failed_fallback_alert_when_slv_abort_hangs(
             await abort_hang.wait()
 
         async def _on_speak(text: str) -> None:
-            if "急停" in text:
+            if "红色紧急按钮" in text:
                 alert_spoken.set()
 
         app = ShowroomDirectorApp(_make_app_config(arm.base_url))

@@ -93,7 +93,6 @@ _NON_STOP_COMPOUNDS = (
     "停暖",
     "停气",
     "停摆",
-    "结束再试",
 )
 
 # Permissive explicit non-"停" stop substrings (Chinese).

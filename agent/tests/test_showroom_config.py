@@ -43,7 +43,7 @@ def _valid_raw_showroom() -> dict[str, Any]:
             "ARM_BUSY": "机械臂正忙。",
             "ARM_IN_TELEOP": "机械臂正在遥操作。",
             "ARM_OFFLINE": "机械臂离线。",
-            "ARM_ESTOP": "机械臂急停了。",
+            "ARM_ESTOP": "机械臂已锁定。",
             "unknown": "机械臂暂时没有开始。",
         },
         "reachy": {
@@ -300,10 +300,10 @@ def test_B08b_anti_self_trigger_rejects_action_phrases_in_spoken_texts() -> None
             lambda r, k=reply_key, t=bad_text: r["replies"].__setitem__(k, t),
             match="self-trigger",
         )
-    # 6. Default reply colliding with a custom action phrase ("急停" in DEFAULT_REPLIES["stop_failed"])
+    # 6. Default reply colliding with a custom action phrase ("故障" in DEFAULT_REPLIES["ARM_FAULT"])
     _mutate_and_expect_error(
         lambda r: r["actions"].__setitem__(
-            "wave", {"phrases": ["急停"], "start": "好的。"}
+            "wave", {"phrases": ["故障"], "start": "好的。"}
         ),
         match="self-trigger",
     )

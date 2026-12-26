@@ -6,7 +6,7 @@ import math
 import os
 import re
 from dataclasses import dataclass, field, fields as dataclass_fields
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 from urllib.parse import urlsplit
 
 ACTION_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
@@ -115,11 +115,11 @@ DEFAULT_REPLIES: dict[str, str] = {
     "REQUEST_ID_CONFLICT": "请求出现冲突，请再说一次。",
     "auth_error": "机械臂暂时用不了。",
     "timeout": "机械臂没有及时回应，我现在不能确认是否开始，请稍后再试。",
-    "stopped": "这个动作已经被取消了。",
+    "stopped": "好的，这个动作不再执行。",
     "ambiguous": "你一次提到了好几个动作，请告诉我先做哪一个。",
     "llm_unavailable": "我现在聊不了天，不过你可以让我控制机械臂演示。",
     "action_only_hint": "想看表演，请照着提示牌上的话跟我说。",
-    "stop_failed": "没能停下来，请按现场急停。",
+    "stop_failed": "机械臂没有响应，请马上按下现场红色紧急按钮。",
 }
 
 
@@ -339,6 +339,7 @@ def parse_showroom_config(
     raw_showroom: Any,
     *,
     env: Mapping[str, str] | None = None,
+    wake_phrases: Iterable[str] = (),
 ) -> ShowroomConfig:
     """Strictly validate and parse `metadata.showroom` into typed dataclasses."""
     environ = os.environ if env is None else env
@@ -523,10 +524,11 @@ def parse_showroom_config(
         reply_kwargs[k] = v.strip()
     replies_cfg = RepliesConfig(**reply_kwargs)
 
-    # ── anti-self-trigger validation (contract v1.4+ §8.2 / B08b) ──
+    # ── anti-self-trigger validation (contract v1.4+ §8.2 / B08b + echo safety) ──
     # No spoken fixed text (action start lines, action_only_hint, or any reply
-    # including defaults) may contain any configured action phrase, preventing
-    # speaker audio picked up by the mic from self-triggering the arm.
+    # including defaults) may contain any configured action phrase OR have ANY
+    # prefix or suffix that routes to STOP or ACTION after custom stop_phrases
+    # and action phrases take effect.
     action_phrase_norms: list[tuple[str, str, str]] = [
         (a_key, raw_p, normalize_phrase(raw_p))
         for a_key, a_cfg in actions.items()
@@ -547,6 +549,29 @@ def parse_showroom_config(
                 raise ValueError(
                     f"{field_path} ({spoken_text!r}) must not contain action phrase "
                     f"{raw_p!r} from action {a_key!r} (self-trigger risk)"
+                )
+
+    from .router import RouteKind, ShowroomRouter
+
+    validation_router = ShowroomRouter(
+        actions,
+        stop_phrases=stop_phrases,
+        wake_phrases=wake_phrases,
+    )
+    for field_path, spoken_text in spoken_entries:
+        text_len = len(spoken_text)
+        slices: list[tuple[str, str]] = [
+            ("prefix", spoken_text[:i]) for i in range(1, text_len + 1)
+        ] + [
+            ("suffix", spoken_text[i:]) for i in range(1, text_len)
+        ]
+        for slice_kind, fragment in slices:
+            decision = validation_router.route(fragment)
+            if decision.kind in (RouteKind.STOP, RouteKind.ACTION):
+                raise ValueError(
+                    f"{field_path} ({spoken_text!r}) self-trigger risk: "
+                    f"{slice_kind} {fragment!r} routes to {decision.kind.value.upper()} "
+                    f"(matched={decision.matched_phrase!r})"
                 )
 
     # ── reachy ──

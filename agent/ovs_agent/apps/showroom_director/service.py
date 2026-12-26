@@ -10,7 +10,7 @@ Implements contract §8.2 & §8.3:
   and MUST NOT announce "started".
 - Stop cascade sends POST /api/actions/stop FIRST (timeout <= 2s) without
   waiting for TTS, LLM, or Reachy; if arm stop fails, announces
-  "没能停下来，请按现场急停。".
+  "机械臂没有响应，请马上按下现场红色紧急按钮。".
 """
 from __future__ import annotations
 

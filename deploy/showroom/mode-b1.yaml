@@ -98,10 +98,10 @@ metadata:
         start: "好，看我的。"
     stop_phrases: [别跳了, 不要动了]
     replies:
-      ARM_BUSY: "机械臂正在忙，请等当前动作结束再试。"
+      ARM_BUSY: "机械臂正在忙，请稍等一下。"
       ARM_IN_TELEOP: "机械臂正在遥操作模式中，请先切回待机。"
       ARM_OFFLINE: "机械臂目前离线，暂时无法演示。"
-      ARM_ESTOP: "机械臂处于急停状态，请现场确认安全后再解除。"
+      ARM_ESTOP: "机械臂已锁定，请工作人员现场确认安全后再解除。"
       action_only_hint: "想看表演，请照着提示牌上的话跟我说。"
       unknown: "机械臂暂时没有开始动作，请稍后再试。"
     reachy:
