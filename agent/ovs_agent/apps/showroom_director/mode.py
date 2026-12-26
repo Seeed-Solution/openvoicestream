@@ -109,12 +109,12 @@ class ShowroomMode(AppMode):
             return
 
         if decision.kind == RouteKind.STOP:
-            already_handled, early_task = self.service.consume_early_stop(text)
-            if already_handled:
-                self.service.cancel_dialogue_best_effort()
-                res = await early_task if early_task is not None else None
-            else:
-                res = await self.service.stop(source="voice_mode", ctx=ctx, cancel_dialogue=True)
+            res = await self.service.finalize_utterance_stop(
+                text,
+                source="voice_mode",
+                ctx=ctx,
+                cancel_dialogue=True,
+            )
             if res is None or not res.spoken_text:
                 self._restore_idle_if_silent()
             return

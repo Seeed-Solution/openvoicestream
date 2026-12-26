@@ -327,6 +327,29 @@ def test_B16_non_loopback_bind_requires_control_api_key() -> None:
         validate_dashboard_bind_security(env={"OVS_DEBUG_DASHBOARD_BIND": loopback})
 
 
+def test_B20_v18_placeholder_secrets_rejected_without_echoing_value() -> None:
+    """B20/B16 (v1-8 三): 以 replace-with- 开头的 REBOT_TRIGGER_TOKEN 及非回环 OVS_CONTROL_API_KEY 拒绝启动且不回显密钥值。"""
+    # 1. REBOT_TRIGGER_TOKEN starting with replace-with- (any case) -> rejected, value never echoed!
+    for bad_token in ("replace-with-arm-trigger-token", "REPLACE-WITH-SECRET-999"):
+        with pytest.raises(ValueError, match="placeholder") as exc_info:
+            parse_showroom_config(_valid_raw_showroom(), env={"REBOT_TRIGGER_TOKEN": bad_token})
+        assert bad_token not in str(exc_info.value)
+
+    # 2. Non-loopback bind + OVS_CONTROL_API_KEY starting with replace-with- -> rejected, value never echoed!
+    bad_key = "replace-with-director-control-api-key"
+    for host in ("0.0.0.0", "::", "192.168.1.50"):
+        with pytest.raises(ValueError, match="placeholder") as exc_info:
+            validate_dashboard_bind_security(
+                env={"OVS_DEBUG_DASHBOARD_BIND": host, "OVS_CONTROL_API_KEY": bad_key}
+            )
+        assert bad_key not in str(exc_info.value)
+
+    # 3. Loopback bind with placeholder control key is still permitted (only non-loopback requires real key).
+    validate_dashboard_bind_security(
+        env={"OVS_DEBUG_DASHBOARD_BIND": "127.0.0.1", "OVS_CONTROL_API_KEY": bad_key}
+    )
+
+
 # ── B21 & B22: A/B 配置完整构造应用 + 形态 A 零次 Reachy 请求 ─────────────
 
 @pytest.mark.parametrize(

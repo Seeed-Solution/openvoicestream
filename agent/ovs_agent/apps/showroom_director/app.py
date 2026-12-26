@@ -112,14 +112,14 @@ class ShowroomStopBridgePlugin(Plugin):
 
     async def on_user_stop_intent(self, data: str) -> None:
         logger.info("showroom_stop_bridge caught BaseApp stop intent: %r", data)
-        already_handled, early_task = self._service.consume_early_stop(data)
-        if already_handled:
-            if early_task is not None:
-                await early_task
-            return
         # BaseApp already cancelled _llm_turn_task and aborted TTS before broadcasting
-        # on_user_stop_intent; arm stop still fires immediately and idempotently.
-        await self._service.stop(source="base_stop_intent", cancel_dialogue=False)
+        # on_user_stop_intent. Re-uses succeeded same-utterance early stop, retries if
+        # early stop failed, and suppresses stale echoes from before a newer trigger.
+        await self._service.finalize_utterance_stop(
+            data,
+            source="base_stop_intent",
+            cancel_dialogue=False,
+        )
 
     async def on_wake(self, data: dict) -> None:  # noqa: ARG002
         if self._mode is not None:

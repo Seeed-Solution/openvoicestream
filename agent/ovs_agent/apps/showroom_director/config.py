@@ -11,6 +11,11 @@ from urllib.parse import urlsplit
 
 ACTION_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PLACEHOLDER_SECRET_PREFIX = "replace-with-"
+
+
+def _is_placeholder_secret(value: str) -> bool:
+    return value.strip().lower().startswith(_PLACEHOLDER_SECRET_PREFIX)
 
 _TRAD_TO_SIMP = str.maketrans(
     {
@@ -292,7 +297,7 @@ def validate_runtime_guards(config: Any, *, env: Mapping[str, str] | None = None
 
 
 def validate_dashboard_bind_security(*, env: Mapping[str, str] | None = None) -> None:
-    """Refuse startup when binding :18000 on a non-loopback host without OVS_CONTROL_API_KEY."""
+    """Refuse startup when binding :18000 on a non-loopback host without a real OVS_CONTROL_API_KEY."""
     environ = os.environ if env is None else env
     bind_host = (environ.get("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1") or "").strip() or "127.0.0.1"
     if not is_loopback_host(bind_host):
@@ -300,6 +305,11 @@ def validate_dashboard_bind_security(*, env: Mapping[str, str] | None = None) ->
         if not api_key:
             raise ValueError(
                 f"OVS_CONTROL_API_KEY is required when OVS_DEBUG_DASHBOARD_BIND={bind_host!r} is non-loopback"
+            )
+        if _is_placeholder_secret(api_key):
+            raise ValueError(
+                f"OVS_CONTROL_API_KEY must not use a placeholder value starting with "
+                f"{_PLACEHOLDER_SECRET_PREFIX!r} when OVS_DEBUG_DASHBOARD_BIND={bind_host!r} is non-loopback"
             )
 
 
@@ -332,6 +342,11 @@ def parse_showroom_config(
     if not token:
         raise ValueError(
             f"missing arm trigger token: environment variable {token_env!r} is unset or blank"
+        )
+    if _is_placeholder_secret(token):
+        raise ValueError(
+            f"invalid arm trigger token: environment variable {token_env!r} still uses a "
+            f"placeholder value starting with {_PLACEHOLDER_SECRET_PREFIX!r}; set a real secret"
         )
 
     connect_timeout_s = _parse_finite_float(

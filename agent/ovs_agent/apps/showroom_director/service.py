@@ -75,11 +75,65 @@ class ShowroomService:
         self._speak_timeout_s = speak_timeout_s
         self._stop_generation: int = 0
         self._trigger_epoch: int = 0
-        self._active_early_stop_task: asyncio.Task[StopResult] | None = None
-        self._active_early_stop_epoch: int | None = None
-        self._pending_early_stop_echoes: list[str] = []
+        # In-flight early-stop coalescing (only while task is NOT done).
+        self._inflight_early_stop_task: asyncio.Task[StopResult] | None = None
+        self._inflight_early_stop_coalesced: bool = False
+        # Most recent early-stop task for same-utterance downstream consume/retry.
+        self._last_early_stop_task: asyncio.Task[StopResult] | None = None
+        self._last_early_stop_epoch: int | None = None
+        # Stale downstream echo suppression across trigger epochs: (norm_text, epoch).
+        self._pending_early_stop_echoes: list[tuple[str, int]] = []
+        # Deduplicate spoken stop_failed alert within a single utterance.
+        self._utterance_stop_failed_spoken: bool = False
         self._inflight_triggers: set[asyncio.Task[Any]] = set()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    async def _run_early_stop(
+        self,
+        *,
+        source: str,
+    ) -> StopResult:
+        """Execute an early stop; if it fails after coalescing newer stop utterances, retry immediately."""
+        try:
+            res = await self.stop(
+                source=source,
+                cancel_dialogue=False,
+                _increment_generation=False,
+                speak_on_failure=False,
+            )
+            while not res.ok and self._inflight_early_stop_coalesced:
+                self._inflight_early_stop_coalesced = False
+                logger.warning(
+                    "in-flight coalesced stop failed; issuing immediate follow-up stop (source=%s)",
+                    source,
+                )
+                res = await self.stop(
+                    source=f"{source}_coalesced_retry",
+                    cancel_dialogue=False,
+                    _increment_generation=False,
+                    speak_on_failure=False,
+                )
+
+            if res.ok:
+                self._utterance_stop_failed_spoken = False
+                return res
+
+            spoken = ""
+            if not self._utterance_stop_failed_spoken:
+                self._utterance_stop_failed_spoken = True
+                spoken = self.config.replies.stop_failed
+                await self._speak_text(spoken, rearm_audio=True, best_effort=True)
+            return StopResult(
+                ok=False,
+                source=res.source,
+                http_status=res.http_status,
+                spoken_text=spoken,
+                error_kind=res.error_kind,
+            )
+        finally:
+            if self._inflight_early_stop_task is asyncio.current_task():
+                self._inflight_early_stop_task = None
+                self._inflight_early_stop_coalesced = False
 
     def dispatch_early_stop(
         self,
@@ -89,76 +143,138 @@ class ShowroomService:
     ) -> asyncio.Task[StopResult]:
         """Fire an immediate background arm+Reachy stop from on_user_utterance.
 
-        Contract v1.5 §8 & B13:
+        Safety invariants (v1.5 §8 & v1-8):
         - Never wait for BaseApp's slv.abort() (which can hang indefinitely).
-        - Deduplicate repeated broadcasts for the same utterance (mid-utterance
-          ASR segments + final + downstream on_user_stop_intent / ShowroomMode).
-        - Increment _stop_generation synchronously so any in-flight trigger
-          sees the stop immediately, while any LATER trigger starts with the
-          newer generation and is never mis-stopped by this stop.
+        - Coalesce ONLY while a previous early-stop task is still IN FLIGHT
+          (`not task.done()`). A completed task (whether ok or failed) NEVER
+          blocks a new stop dispatch (even when downstream never consumed it or
+          an action was started externally from the arm web UI).
+        - If a coalesced in-flight stop fails, `_run_early_stop` immediately
+          issues a follow-up stop so no stop utterance is ever lost.
+        - Increment `_stop_generation` synchronously so any in-flight trigger
+          sees the stop immediately, while any LATER trigger captures the newer
+          generation and is never mis-stopped.
         """
         norm = normalize_phrase(utterance_text)
-        if (
-            self._active_early_stop_task is not None
-            and self._active_early_stop_epoch == self._trigger_epoch
-        ):
-            if norm and norm not in self._pending_early_stop_echoes:
-                self._pending_early_stop_echoes.append(norm)
-            return self._active_early_stop_task
-
+        epoch = self._trigger_epoch
         self._stop_generation += 1
-        self._active_early_stop_epoch = self._trigger_epoch
+
+        inflight = self._inflight_early_stop_task
+        if inflight is not None and not inflight.done():
+            self._inflight_early_stop_coalesced = True
+            self._last_early_stop_task = inflight
+            self._last_early_stop_epoch = epoch
+            if norm and (norm, epoch) not in self._pending_early_stop_echoes:
+                self._pending_early_stop_echoes.append((norm, epoch))
+            return inflight
+
+        self._inflight_early_stop_coalesced = False
         if norm:
-            self._pending_early_stop_echoes.append(norm)
+            # Record one echo slot per distinct dispatched early-stop task so multiple
+            # hung utterances followed by a newer trigger all suppress their stale echoes.
+            self._pending_early_stop_echoes.append((norm, epoch))
         task: asyncio.Task[StopResult] = self._track_bg(
-            self.stop(
-                source=source,
-                cancel_dialogue=False,
-                _increment_generation=False,
-            ),
+            self._run_early_stop(source=source),
             name=f"showroom-early-stop-{source}",
         )
-        self._active_early_stop_task = task
+        self._inflight_early_stop_task = task
+        self._last_early_stop_task = task
+        self._last_early_stop_epoch = epoch
         return task
 
-    def consume_early_stop(
+    async def finalize_utterance_stop(
         self,
-        utterance_text: str = "",
-    ) -> tuple[bool, asyncio.Task[StopResult] | None]:
-        """Check whether an early stop already handled *utterance_text*.
+        utterance_text: str,
+        *,
+        source: str,
+        ctx: Any = None,
+        cancel_dialogue: bool = False,
+    ) -> StopResult | None:
+        """Downstream handler for `on_user_stop_intent` / `ShowroomMode` STOP.
 
-        Returns (already_handled, task_to_await_or_None):
-        - If an active early stop belongs to the current trigger epoch, clears
-          and returns (True, task).
-        - If a delayed downstream echo arrives AFTER a newer trigger started,
-          matches and pops from `_pending_early_stop_echoes` and returns
-          (True, None) so the stale echo NEVER mis-stops the new action.
-        - Otherwise returns (False, None) so the caller issues a fresh stop().
+        - If an early stop already ran for this utterance in the current trigger
+          epoch: await it. If it succeeded (`ok=True`), dedup (0 extra HTTP
+          calls). If it failed (`ok=False` or cancelled), RETRY `POST /api/actions/stop`
+          while keeping the spoken `stop_failed` alert at most once for this utterance!
+        - If a stale downstream echo arrives AFTER a newer trigger started
+          (`echo_epoch < _trigger_epoch`), consume and ignore it so the old
+          utterance NEVER mis-stops the newly triggered action.
+        - If no early stop ran (e.g. direct call without `on_user_utterance`),
+          issue a normal `stop()`.
         """
         norm = normalize_phrase(utterance_text)
-        if (
-            self._active_early_stop_task is not None
-            and self._active_early_stop_epoch == self._trigger_epoch
-        ):
-            task = self._active_early_stop_task
-            self._active_early_stop_task = None
-            self._active_early_stop_epoch = None
-            if norm and norm in self._pending_early_stop_echoes:
-                self._pending_early_stop_echoes.remove(norm)
-            elif self._pending_early_stop_echoes:
-                self._pending_early_stop_echoes.clear()
-            return True, task
 
-        if norm and norm in self._pending_early_stop_echoes:
-            self._pending_early_stop_echoes.remove(norm)
-            return True, None
-        return False, None
+        # 1) Same-epoch early stop exists -> await and retry if it failed.
+        if (
+            self._last_early_stop_task is not None
+            and self._last_early_stop_epoch == self._trigger_epoch
+        ):
+            task = self._last_early_stop_task
+            self._last_early_stop_task = None
+            self._last_early_stop_epoch = None
+            self._drop_echo(norm, epoch=self._trigger_epoch)
+            if cancel_dialogue:
+                self.cancel_dialogue_best_effort()
+            try:
+                res: StopResult | None = await task
+            except (asyncio.CancelledError, Exception):
+                res = None
+
+            if res is not None and res.ok:
+                self._utterance_stop_failed_spoken = False
+                return res
+
+            # Early stop failed or was cancelled -> retry arm stop (never swallow!),
+            # without repeating stop_failed speech if already spoken for this utterance.
+            already_spoken = self._utterance_stop_failed_spoken or bool(
+                res is not None and res.spoken_text
+            )
+            retry_res = await self.stop(
+                source=f"{source}_retry",
+                ctx=ctx,
+                cancel_dialogue=False,
+                speak_on_failure=not already_spoken,
+            )
+            self._utterance_stop_failed_spoken = False
+            return retry_res
+
+        # 2) Stale echo from an earlier trigger epoch -> ignore so new action is NOT mis-stopped!
+        if norm and self._consume_stale_echo(norm):
+            return None
+
+        # 3) No prior early stop -> execute fresh stop normally.
+        self._utterance_stop_failed_spoken = False
+        res = await self.stop(source=source, ctx=ctx, cancel_dialogue=cancel_dialogue)
+        self._utterance_stop_failed_spoken = False
+        return res
+
+    def _drop_echo(self, norm: str, *, epoch: int) -> None:
+        if norm:
+            self._pending_early_stop_echoes = [
+                (n, e)
+                for (n, e) in self._pending_early_stop_echoes
+                if not (n == norm and e == epoch)
+            ]
+        else:
+            self._pending_early_stop_echoes = [
+                (n, e) for (n, e) in self._pending_early_stop_echoes if e != epoch
+            ]
+
+    def _consume_stale_echo(self, norm: str) -> bool:
+        for idx, (n, e) in enumerate(self._pending_early_stop_echoes):
+            if n == norm and e < self._trigger_epoch:
+                self._pending_early_stop_echoes.pop(idx)
+                return True
+        return False
 
     def clear_active_early_stop(self) -> None:
-        """Reset active utterance early-stop slot on non-stop finalization."""
-        self._active_early_stop_task = None
-        self._active_early_stop_epoch = None
-        self._pending_early_stop_echoes.clear()
+        """Reset per-utterance early-stop state on non-stop finalization."""
+        self._last_early_stop_task = None
+        self._last_early_stop_epoch = None
+        self._utterance_stop_failed_spoken = False
+        self._pending_early_stop_echoes = [
+            (n, e) for (n, e) in self._pending_early_stop_echoes if e < self._trigger_epoch
+        ]
 
     def cancel_dialogue_best_effort(self) -> None:
         """Abort TTS / audio / LLM turn in bounded background tasks without re-stopping arm."""
@@ -416,8 +532,9 @@ class ShowroomService:
         # New trigger starts a fresh epoch so any subsequent voice stop is never
         # deduped against an earlier turn's stop (while stale echoes remain tracked).
         self._trigger_epoch += 1
-        self._active_early_stop_task = None
-        self._active_early_stop_epoch = None
+        self._last_early_stop_task = None
+        self._last_early_stop_epoch = None
+        self._utterance_stop_failed_spoken = False
 
         stop_gen = self._stop_generation
         http_task = asyncio.create_task(
@@ -534,6 +651,7 @@ class ShowroomService:
         ctx: Any = None,
         cancel_dialogue: bool = True,
         _increment_generation: bool = True,
+        speak_on_failure: bool = True,
     ) -> StopResult:
         """Stop cascade: send arm stop FIRST without waiting for TTS/LLM/Reachy."""
         if _increment_generation:
@@ -615,8 +733,9 @@ class ShowroomService:
                 arm_res.http_status,
                 arm_res.error_kind,
             )
-            spoken = self.config.replies.stop_failed
-            await self._speak_text(spoken, ctx=ctx, rearm_audio=True, best_effort=True)
+            if speak_on_failure:
+                spoken = self.config.replies.stop_failed
+                await self._speak_text(spoken, ctx=ctx, rearm_audio=True, best_effort=True)
 
         return StopResult(
             ok=arm_res.ok,
