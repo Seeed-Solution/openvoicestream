@@ -21,9 +21,10 @@ client_vad_speech_min_ms: 200
 client_vad_silence_ms: 600
 client_vad_drive_eos: true
 
-barge_in_enabled: true
+barge_in_enabled: false
 barge_in_min_chars: 2
 barge_in_min_speaking_ms: 500
+exit_words: []
 playback_drain_enabled: true
 playback_drain_timeout_s: 15.0
 

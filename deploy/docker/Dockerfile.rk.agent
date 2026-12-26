@@ -90,7 +90,7 @@ RUN cd /opt/slv/agent \
         "websockets>=12" "sounddevice>=0.4" "numpy>=1.24" "openai>=1.40" \
         "pyyaml>=6.0" "aiohttp>=3.9" "httpx>=0.27" \
         "fastapi>=0.110" "uvicorn[standard]>=0.27" \
-    && pip install --no-cache-dir --no-deps -e /opt/slv/agent \
+    && PIP_INDEX_URL=${PIP_INDEX} pip install --no-cache-dir --no-deps --index-url ${PIP_INDEX} -e /opt/slv/agent \
     && find /opt/slv/agent -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null; :
 
 # Fail the BUILD rather than the first boot if the app or its tools cannot be
@@ -104,6 +104,13 @@ want = {'list_devices','turn_on','turn_off','set_brightness','set_cover_position
 missing = want - set(names); \
 assert not missing, f'HA tools not registered: {sorted(missing)}'; \
 print('home_assistant ok; tools:', sorted(names))"
+
+# Verify showroom_director imports cleanly at build time (no real hardware needed).
+RUN python3 -c "\
+from ovs_agent.apps.showroom_director.app import App, ShowroomDirectorApp; \
+from ovs_agent.apps.showroom_director.config import parse_showroom_config; \
+from ovs_agent.apps.showroom_director.router import ShowroomRouter; \
+print('showroom_director ok:', App.__name__)"
 
 # Fail the build if the production image would silently fall back to the
 # energy VAD. The runtime path deliberately imports no torch, and the model is

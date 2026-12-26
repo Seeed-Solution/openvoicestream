@@ -9,9 +9,9 @@
 #   director     — showroom_director voice + button app (:18000)
 #
 # External sibling services (outside this compose, coupled over HTTP only):
-#   arm (:5000, Docker host network, nice -10) — Love4yzp/rebot-teleop-interact
+#   arm (:5000, Docker bridge port mapping 5000:8000, nice -10) — Love4yzp/rebot-teleop-interact
 #     (docker compose --env-file .env -f deploy/docker-compose.yml -f deploy/docker-compose.showroom.yml up -d)
-#   reachy-mini-daemon (:8000, Mode B2)        — wired USB Reachy Mini on this box
+#   reachy-mini-daemon (:8000, Mode B2) — wired USB Reachy Mini on this box
 #
 # Usage:
 #   cp deploy/showroom/.env.example deploy/showroom/.env
@@ -80,7 +80,7 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 120s
+      start_period: 900s
 
   director:
     # Build locally on J4012 from repo root (pure Debian arm64 + Python +

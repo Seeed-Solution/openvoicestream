@@ -12,7 +12,7 @@
 
 | 端口 | 服务 | 运行方式 | 说明 |
 |---|---|---|---|
-| `5000` | `arm` (`rebot-teleop-interact`) | Docker（`host` 网络，`nice -10`） | 由 arm 仓 `docker-compose.yml` + `docker-compose.showroom.yml` 启动，内置鉴权与 `MASTER_PORT=none` |
+| `5000` | `arm` (`rebot-teleop-interact`) | Docker（`bridge` 端口映射 `5000:8000`，`nice -10`） | 由 arm 仓 `docker-compose.yml` + `docker-compose.showroom.yml` 启动，内置鉴权与 `MASTER_PORT=none` |
 | `8000` | `reachy-mini-daemon` | 宿主机（有线 USB，开启媒体管道） | Reachy Mini 守护进程（**:8000 专供 Reachy，严禁被任何其它服务占用**） |
 | `8621` | `speech`（OVS 语音服务） | Docker (`host` 网络) | GPU TensorRT ASR + Matcha TTS（不含 `edge-llm`） |
 | `18000` | `director`（`showroom_director`） | Docker (`host` 网络) | 确定性语音路由 + 按钮入口；默认 `dialogue_enabled: false` + `NoopLLM`，零 LLM 请求 |
@@ -48,13 +48,13 @@ cp deploy/showroom/.env.example deploy/showroom/.env
 ```
 编辑 `deploy/showroom/.env`（**严禁把真实 token 写进 YAML、compose 或提交到 git**），确认以下关键项：
 - `REBOT_TRIGGER_TOKEN=<与 arm 仓一致的随机强触发 token>`（**必须替换 `replace-with-...` 占位符**，否则 `director` 启动拒绝运行）
-- `OVS_CONTROL_API_KEY=<随机强密钥>`（当 `OVS_DEBUG_DASHBOARD_BIND` 设为 `0.0.0.0` 等非回环地址时，未设置或仍为 `replace-with-...` 占位符都会被启动拒绝）
+- `OVS_CONTROL_API_KEY=<随机强密钥>`（展厅默认除 `/health` 外全部 `:18000` 路由均要求鉴权；无论回环还是非回环绑定，仍为 `replace-with-...` 占位符、多密钥混入占位符或纯逗号空密钥都会被启动拒绝）
 - `AGENT_IMAGE=ovs-agent:showroom-director`（本地构建镜像名）
 - `SHOWROOM_CONFIG=mode-b2.yaml`（首场默认 B2）
 - `DIALOGUE_ENABLED=false`、`LLM_BACKEND=noop`、`LLM_BASE_URL=`（默认仅动作模式，零 LLM）
 - `OVS_AUTO_DOWNLOAD_ARTIFACTS=1`（**首次启动必须联网**以填充全新 `showroom-speech-models` 卷；离线预置见第 6 步）
 - `SLEEP_TIMEOUT_S=90`（建议设 `90`–`120` 秒，须长于最长动作总时长；详见 §6 安全须知）
-- `ARM_AZIMUTH_DEG=<Reachy 看向机械臂的方位角，度>`
+- `ARM_AZIMUTH_DEG=<Reachy 看向机械臂的方位角，度；正左负右：正值为 Reachy 左侧/逆时针，负值为 Reachy 右侧/顺时针，0 为正前方>`
 - `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE`：先按第 1 步记下设备名填入，待第 3 步构建完成后可在容器内用 `sounddevice` 进一步核实并固定。
 
 ### 第 3 步：在 J4012 上本地构建 `director` 镜像并核实 PortAudio 独立声卡名
@@ -86,7 +86,7 @@ docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/sho
 
 在 `rebot-teleop-interact` 仓库中：
 1. 先按该仓库 README「展厅」一节完成前置准备：录制 `dance`、`lift` 动作并设置对应 `key`，通过 `scripts/check_showcase_actions.py` 校验，并在其 `.env` 中配置 `SLAVE_PORT=/dev/serial/by-id/...` 与互不相等的 `REBOT_ADMIN_TOKEN`、`REBOT_TRIGGER_TOKEN`（`REBOT_TRIGGER_TOKEN` 须与第 2 步一致）。
-2. 使用 arm 仓展厅覆盖文件启动（已内置 `nice -10`、鉴权、`MASTER_PORT=none`、关闭开机自动循环播放）：
+2. 使用 arm 仓展厅覆盖文件启动（`bridge` 网络并做端口映射 `5000:8000`，已内置 `nice -10`、鉴权、`MASTER_PORT=none`、关闭开机自动循环播放）：
    ```bash
    docker compose --env-file .env \
      -f deploy/docker-compose.yml \
@@ -99,22 +99,30 @@ docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/sho
 
 ### 第 5 步：启动宿主机有线 `reachy-mini-daemon`（`:8000`）并唤醒电机（启动 `director` 前必做）
 
-1. 在宿主机启动 `reachy-mini-daemon`（**保持媒体管道开启，严禁加 `--no-media`**，确认 `:8000` 未被任何其它进程占用）。
-2. 启动后端并唤醒电机（参考 `demo.py` 的 `_ensure_backend` / `_ensure_motors`，避免 daemon 以 `--no-wake-up-on-start` 启动后电机处于卸力状态）：
+1. **固定 Reachy 串口（避免误打开其它机械臂串口）**：启动前拔掉无关的 CH343 串口设备，确认 Reachy 的稳定串口路径 `/dev/serial/by-id/<reachy>`，并显式传入 `--serialport`（**不要依赖默认 `auto`**，默认会按 `1a86:55d3` 自动扫描，可能误打开其它 CH343 机械臂串口；同时**保持媒体管道开启，严禁加 `--no-media`**，且确认 `:8000` 未被占用）：
    ```bash
-   # 启动 daemon 后端并执行唤醒
-   curl -fsS -X POST "http://127.0.0.1:8000/api/daemon/start?wake_up=true"
-
-   # 确保电机力矩已使能
-   curl -fsS -X POST "http://127.0.0.1:8000/api/motors/set_mode/enabled"
+   reachy-mini-daemon --serialport /dev/serial/by-id/<reachy>
    ```
-3. 确认状态与电机均就绪后再继续下一步：
+2. **按官方顺序确认运行并唤醒电机**：
+   1. 轮询 `GET /api/daemon/status` 直到 `"state": "running"`：
+      ```bash
+      curl -fsS http://127.0.0.1:8000/api/daemon/status
+      ```
+   2. 使能电机力矩并确认状态为 enabled：
+      ```bash
+      curl -fsS -X POST http://127.0.0.1:8000/api/motors/set_mode/enabled
+      curl -fsS http://127.0.0.1:8000/api/motors/status
+      ```
+   3. 执行唤醒动作并确认完整状态就绪：
+      ```bash
+      curl -fsS -X POST http://127.0.0.1:8000/api/move/play/wake_up
+      curl -fsS http://127.0.0.1:8000/api/state/full
+      ```
+3. **首次断网前预热 Reachy 情绪动作集缓存（离线必做）**：
+   `reachy-mini-emotions-library` 首次播放时会联网拉取数据集缓存。在断外网前先联网触发一次安全情绪动作，让动作集缓存落盘：
    ```bash
-   # 预期 HTTP 200 且返回包含 head_pose 等完整状态
-   curl -fsS http://127.0.0.1:8000/api/state/full
-
-   # 预期返回 {"mode": "enabled"}（或 MotorControlMode.Enabled）
-   curl -fsS http://127.0.0.1:8000/api/motors/status
+   curl -fsS -X POST \
+     http://127.0.0.1:8000/api/move/play/recorded-move-dataset/pollen-robotics/reachy-mini-emotions-library/attentive2
    ```
 
 ### 第 6 步：校验并启动 J4012 Compose（不含 `edge-llm`）
