@@ -1,7 +1,8 @@
-"""Deterministic routing tests for showroom_director (B01–B05).
+"""Deterministic routing tests for showroom_director (B01–B05, whitelist actions + permissive stop).
 
-Table-driven coverage: >= 15 realistic showroom utterances per category,
-including wake words, punctuation, traditional chars, and filler words.
+Covers every review counterexample plus >=15 utterances per category, with both
+router-level classification checks and end-to-end HTTP stub assertions in
+`test_showroom_service.py`.
 """
 from __future__ import annotations
 
@@ -11,10 +12,15 @@ from ovs_agent.apps.showroom_director.config import ActionConfig
 from ovs_agent.apps.showroom_director.router import RouteKind, ShowroomRouter
 
 
-def _make_router() -> ShowroomRouter:
+def make_test_router() -> ShowroomRouter:
     actions = {
         "dance": ActionConfig(key="dance", phrases=("跳个舞", "跳舞"), start="好，看我跳。"),
-        "lift": ActionConfig(key="lift", phrases=("举起来", "抬起来"), start="好，我举起来。"),
+        "lift": ActionConfig(
+            key="lift",
+            phrases=("举起来", "抬起来"),
+            objects=("把机械臂", "把手臂", "把它", "把盒子", "把箱子", "把东西"),
+            start="好，我举起来。",
+        ),
     }
     return ShowroomRouter(
         actions=actions,
@@ -23,7 +29,7 @@ def _make_router() -> ShowroomRouter:
     )
 
 
-# ── B01: 正例命令 (>= 15 句) ─────────────────────────────────────────────
+# ── B01: 正例命令 (>= 15 句，含唤醒词、对象词、标点、语气词、繁体) ────────
 
 B01_POSITIVE_COMMANDS = [
     ("跳个舞", "dance"),
@@ -37,49 +43,80 @@ B01_POSITIVE_COMMANDS = [
     ("请表演跳舞", "dance"),
     ("帮我跳个舞", "dance"),
     ("快跳个舞呀", "dance"),
+    ("机械臂，跳个舞", "dance"),
     ("举起来", "lift"),
     ("抬起来！", "lift"),
     ("小智举起来", "lift"),
     ("你好小智，把机械臂举起来", "lift"),
+    ("帮我把盒子举起来", "lift"),
+    ("把它举起来吧", "lift"),
+    ("请把箱子抬起来谢谢", "lift"),
+    ("把东西举起来一下", "lift"),
     ("帮我抬起来吧", "lift"),
     ("请举起来一下", "lift"),
-    ("給我們跳個舞！", "dance"),  # 繁体 + 标点
+    ("給我們跳個舞！", "dance"),
     ("小智小智，抬起来呀", "lift"),
 ]
 
 
 @pytest.mark.parametrize("text,expected_action", B01_POSITIVE_COMMANDS)
 def test_B01_positive_commands(text: str, expected_action: str) -> None:
-    """B01: 命令正例（含唤醒词、标点、语气词、繁体）均命中唯一动作。"""
-    router = _make_router()
+    """B01: 白名单整句正例（含唤醒词、对象、标点、语气词、繁体）均命中唯一动作。"""
+    router = make_test_router()
     decision = router.route(text)
     assert decision.kind == RouteKind.ACTION, f"{text!r} -> {decision}"
     assert decision.action_key == expected_action
 
 
-# ── B02: 否定、疑问、转述、假设、闲聊反例 (>= 15 句，实为 35+ 句) ──────────
+# ── B02: 误触发反例（全部 18 条架构审查非停句 + 35 条真实展厅反例）：0 trigger ──
 
-B02_NEGATIVE_AND_NON_COMMAND_CASES = [
-    # 否定类
-    "不要跳舞",
-    "别跳舞",
-    "先别跳舞",
-    "千万别举起来",
-    "我没让你跳舞",
-    "不是要你举起来",
-    "不用跳舞",
-    "现在不要抬起来",
-    "不想看跳舞",
-    "不准举起来",
-    "小智，不要跳舞！",
-    "你好小智，别抬起来",
-    "暂时不要跳个舞",
-    "算了，不用举起来",
-    # 疑问/能力询问类
+B02_REVIEW_FALSE_POSITIVE_CASES = [
+    # 架构审查第 1 节全部非停止类句子（「停止跳舞」归入 B03 必须停且 0 触发）
+    "她在跳舞",
+    "他会跳舞",
+    "我不会跳舞",
+    "我想学跳舞",
+    "我喜欢跳舞",
+    "我女儿跳舞很棒",
+    "街上有人跳舞",
+    "那个跳舞的机器人在哪",
+    "跳舞机",
+    "跳舞太难了",
+    "没看到跳舞",
+    "你跳舞的样子",
+    "不停地跳舞",
+    "我们去跳舞吧",
+    "跳舞比赛开始了",
+    "大家把手举起来",
+    "手举起来拍照",
+    "爸爸抱我举起来",
+]
+
+B02_EXTRA_SHOWROOM_FALSE_POSITIVES = [
+    # 额外 15+ 条真实展厅反例
+    "你跳舞吗？",
+    "跳舞吗？",
+    "举起来吗？",
+    "小朋友在旁边跳舞",
+    "这个跳舞动作叫什么",
+    "跳个舞要充多久电",
+    "我看视频里机器人在跳舞",
+    "把手机举起来拍个照",
+    "把牌子举起来看看",
+    "这只机械臂能举起来几公斤",
+    "广场舞也是跳舞",
+    "那台设备用来把货物抬起来",
+    "我把箱子抬起来放这儿",
+    "昨天看过它跳舞",
+    "把椅子抬起来一点",
+    # 疑问 / 能力 / 转述 / 假设类
     "你会跳舞吗",
     "你会跳舞吗？",
     "小智，你会不会跳舞？",
+    "机械臂会跳舞",
     "机械臂会跳舞吗？",
+    "它能跳舞吗？",
+    "机械臂可以举起来吗？",
     "它能举起来多重？",
     "举起来有多高啊？",
     "跳舞要多久？",
@@ -89,10 +126,7 @@ B02_NEGATIVE_AND_NON_COMMAND_CASES = [
     "为啥要抬起来？",
     "你除了跳舞还会什么？",
     "你喜欢跳舞吗？",
-    "它能跳舞吗？",
-    "机械臂可以举起来吗？",
     "这个举起来会不会掉？",
-    # 转述/引用类
     "他说跳个舞",
     "她说举起来",
     "刚才有人说跳舞",
@@ -104,7 +138,6 @@ B02_NEGATIVE_AND_NON_COMMAND_CASES = [
     "孩子问你会不会跳舞",
     "别人叫你抬起来",
     "有人让我说跳个舞",
-    # 假设/条件/回顾/评论类
     "如果我让你跳舞会怎样",
     "要是说举起来它会动吗",
     "等会儿再跳舞吧",
@@ -113,21 +146,46 @@ B02_NEGATIVE_AND_NON_COMMAND_CASES = [
     "我觉得它挺会跳舞的",
     "原来你还能跳个舞啊",
     "介绍一下跳舞这个功能",
+    "我没让你跳舞",
+    "不是要你举起来",
+    "不想看跳舞",
+    "把盒子跳舞",  # dance 不允许 lift 的 objects
 ]
 
+B02_ALL_NON_TRIGGER_CASES = B02_REVIEW_FALSE_POSITIVE_CASES + B02_EXTRA_SHOWROOM_FALSE_POSITIVES
 
-@pytest.mark.parametrize("text", B02_NEGATIVE_AND_NON_COMMAND_CASES)
-def test_B02_negation_question_reported_never_triggers(text: str) -> None:
-    """B02: 否定、疑问、转述、假设等真实展厅反例必须被拦截，不得产出 ACTION。"""
-    router = _make_router()
+
+@pytest.mark.parametrize("text", B02_ALL_NON_TRIGGER_CASES)
+def test_B02_whitelist_blocks_all_false_positives(text: str) -> None:
+    """B02: 架构审查第 1 节全量反例与 35+ 展厅反例均不得触发 ACTION（且非停止词不误停）。"""
+    router = make_test_router()
     decision = router.route(text)
     assert decision.kind in (RouteKind.BLOCKED, RouteKind.CHAT), f"{text!r} -> {decision}"
     assert decision.kind != RouteKind.ACTION
 
 
-# ── B03: 停止句 (>= 15 句，含「小智停下」「别跳了」) ───────────────────────
+# ── B03: 宽松停止句（含审查第 2 节全量 12 句 + 否定+动作短语 + 额外 12+ 句）──
 
-B03_STOP_UTTERANCES = [
+B03_REVIEW_STOP_CASES = [
+    # 架构审查第 2 节全部 12 句
+    "停止跳舞",
+    "别跳舞了",
+    "不要跳舞了",
+    "不要跳了",
+    "不要再跳了",
+    "不要继续跳了",
+    "不要举了",
+    "别举起来了",
+    "放下来",
+    "停手",
+    "够了停下",
+    "停机",
+    # 否定 + 动作短语（一律走幂等停止，绝不触发动作）
+    "不要跳舞",
+    "别举起来",
+]
+
+B03_EXTRA_STOP_CASES = [
     "停",
     "停下",
     "停下来！",
@@ -150,33 +208,60 @@ B03_STOP_UTTERANCES = [
     "停下停下",
     "stop",
     "小智 stop now",
+    # 额外 12+ 停止场景
+    "小智停止跳舞",
+    "不要再举了",
+    "别抬起来了",
+    "不要抬起来",
+    "别继续跳了",
+    "住手",
+    "快停手",
+    "够了停下来吧",
+    "别动了停机",
+    "不要停，算了还是停下吧",  # 含排除词但另含明确停止词 -> 仍必须停
+    "千万别举起来",
+    "先别跳舞",
+    "放下吧",
+    "暂时不要跳个舞",
+    "不准举起来",
+    "现在不要抬起来",
 ]
 
+B03_ALL_STOP_UTTERANCES = B03_REVIEW_STOP_CASES + B03_EXTRA_STOP_CASES
 
-@pytest.mark.parametrize("text", B03_STOP_UTTERANCES)
-def test_B03_stop_phrases(text: str) -> None:
-    """B03: 停止句（含唤醒词、标点、语气词）全部命中 STOP。"""
-    router = _make_router()
+
+@pytest.mark.parametrize("text", B03_ALL_STOP_UTTERANCES)
+def test_B03_permissive_stop_phrases(text: str) -> None:
+    """B03: 审查第 2 节全部 12 句、否定+动作短语及扩展停词均命中 STOP（绝不漏停）。"""
+    router = make_test_router()
     decision = router.route(text)
     assert decision.kind == RouteKind.STOP, f"{text!r} -> {decision}"
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "不要停",
-        "别停啊",
-        "停车场在哪",
-        "刚才他说停下",
-        "怎么让它停下来",
-        "这个动作停顿几秒",
-    ],
-)
-def test_B03_anti_stop_and_meta_not_stop(text: str) -> None:
-    """B03 补充: 反停止或转述/疑问不误判为 STOP。"""
-    router = _make_router()
+B03_ANTI_STOP_EXCLUSIONS = [
+    "不要停",
+    "别停啊",
+    "停车场在哪",
+    "这个动作停顿几秒",
+    "那边停电了",
+    "在这里停留一下",
+    "不停地跳舞",
+]
+
+
+@pytest.mark.parametrize("text", B03_ANTI_STOP_EXCLUSIONS)
+def test_B03_anti_stop_exclusions_neither_stop_nor_trigger(text: str) -> None:
+    """B03 排除词: 「不要停/别停/停车/停电/停留/不停」既不误停也不误触发动作。"""
+    router = make_test_router()
     decision = router.route(text)
-    assert decision.kind != RouteKind.STOP, f"{text!r} -> {decision}"
+    assert decision.kind not in (RouteKind.STOP, RouteKind.ACTION), f"{text!r} -> {decision}"
+
+
+def test_B03_reported_stop_never_triggers_action() -> None:
+    """B03 审查: 转述停止句（「他说别跳了」）可停可不停，但绝不触发动作。"""
+    router = make_test_router()
+    decision = router.route("他说别跳了")
+    assert decision.kind != RouteKind.ACTION
 
 
 # ── B04: 礼貌请求算命令 (>= 15 句) ───────────────────────────────────────
@@ -188,6 +273,8 @@ B04_POLITE_REQUESTS = [
     ("可以跳个舞吗", "dance"),
     ("可以跳个舞吗？", "dance"),
     ("你可以跳个舞吗？", "dance"),
+    ("你能跳个舞吗？", "dance"),
+    ("你能跳个舞吗", "dance"),
     ("你能不能帮我跳个舞", "dance"),
     ("能帮我跳个舞吗？", "dance"),
     ("可以给我跳个舞吗", "dance"),
@@ -195,6 +282,8 @@ B04_POLITE_REQUESTS = [
     ("你好小智，能不能举起来呀？", "lift"),
     ("可以举起来吗？", "lift"),
     ("能不能把机械臂举起来", "lift"),
+    ("能不能把盒子举起来？", "lift"),
+    ("可以把箱子抬起来吗？", "lift"),
     ("可以让机械臂抬起来吗？", "lift"),
     ("麻烦帮我举起来好吗？", "lift"),
     ("跳个舞好不好？", "dance"),
@@ -208,7 +297,7 @@ B04_POLITE_REQUESTS = [
 @pytest.mark.parametrize("text,expected_action", B04_POLITE_REQUESTS)
 def test_B04_polite_requests_trigger(text: str, expected_action: str) -> None:
     """B04: 礼貌请求算命令，路由到对应动作。"""
-    router = _make_router()
+    router = make_test_router()
     decision = router.route(text)
     assert decision.kind == RouteKind.ACTION, f"{text!r} -> {decision}"
     assert decision.action_key == expected_action
@@ -239,7 +328,7 @@ B05_AMBIGUOUS_MULTI_ACTION = [
 @pytest.mark.parametrize("text", B05_AMBIGUOUS_MULTI_ACTION)
 def test_B05_multi_action_ambiguous_never_triggers(text: str) -> None:
     """B05: 同时命中多个动作时判为 AMBIGUOUS，不触发物理动作。"""
-    router = _make_router()
+    router = make_test_router()
     decision = router.route(text)
     assert decision.kind == RouteKind.AMBIGUOUS, f"{text!r} -> {decision}"
     assert set(decision.action_keys) == {"dance", "lift"}
@@ -247,7 +336,7 @@ def test_B05_multi_action_ambiguous_never_triggers(text: str) -> None:
 
 def test_B01_bare_wake_word_returns_empty() -> None:
     """纯唤醒词不触发任何动作或对话。"""
-    router = _make_router()
+    router = make_test_router()
     for text in ("你好小智", "你好小智！", "小智", "   "):
         decision = router.route(text)
         assert decision.kind == RouteKind.EMPTY, f"{text!r} -> {decision}"

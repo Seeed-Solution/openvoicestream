@@ -194,6 +194,12 @@ def test_B20_yaml_validation_all_failure_paths() -> None:
     _mutate_and_expect_error(
         lambda r: r["actions"]["dance"].__setitem__("start", "  "), match="start"
     )
+    _mutate_and_expect_error(
+        lambda r: r["actions"]["lift"].__setitem__("objects", "not-a-list"), match="objects"
+    )
+    _mutate_and_expect_error(
+        lambda r: r["actions"]["lift"].__setitem__("objects", ["   "]), match="empty"
+    )
 
     # 7. Duplicate phrases within action and across actions
     _mutate_and_expect_error(

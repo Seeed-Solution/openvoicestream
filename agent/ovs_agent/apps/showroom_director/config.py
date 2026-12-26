@@ -71,7 +71,7 @@ _ARM_KEYS = frozenset(
         "azimuth_deg",
     }
 )
-_ACTION_ITEM_KEYS = frozenset({"phrases", "start"})
+_ACTION_ITEM_KEYS = frozenset({"phrases", "objects", "start"})
 _REACHY_KEYS = frozenset(
     {
         "enabled",
@@ -196,6 +196,7 @@ class ActionConfig:
     key: str
     phrases: tuple[str, ...]
     start: str
+    objects: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -410,6 +411,29 @@ def parse_showroom_config(
             seen_phrases[norm] = raw_key
             clean_phrases.append(p.strip())
 
+        raw_objects = raw_item.get("objects", [])
+        if raw_objects is None:
+            raw_objects = []
+        if not isinstance(raw_objects, list):
+            raise ValueError(
+                f"metadata.showroom.actions.{raw_key}.objects must be a list"
+            )
+        clean_objects: list[str] = []
+        seen_objs: set[str] = set()
+        for idx, obj in enumerate(raw_objects):
+            if not isinstance(obj, str):
+                raise ValueError(
+                    f"metadata.showroom.actions.{raw_key}.objects[{idx}] must be a string"
+                )
+            norm_obj = normalize_phrase(obj)
+            if not norm_obj:
+                raise ValueError(
+                    f"metadata.showroom.actions.{raw_key}.objects[{idx}] is empty after normalization: {obj!r}"
+                )
+            if norm_obj not in seen_objs:
+                seen_objs.add(norm_obj)
+                clean_objects.append(obj.strip())
+
         start_text = raw_item.get("start")
         if not isinstance(start_text, str) or not start_text.strip():
             raise ValueError(
@@ -419,6 +443,7 @@ def parse_showroom_config(
             key=raw_key,
             phrases=tuple(clean_phrases),
             start=start_text.strip(),
+            objects=tuple(clean_objects),
         )
 
     # ── stop_phrases ──

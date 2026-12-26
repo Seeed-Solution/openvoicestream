@@ -90,6 +90,7 @@ metadata:
         start: "好，看我跳。"
       lift:
         phrases: [举起来, 抬起来]
+        objects: [把机械臂, 把手臂, 把它, 把盒子, 把箱子, 把东西]
         start: "好，我举起来。"
     stop_phrases: [别跳了, 不要动了]
     replies:

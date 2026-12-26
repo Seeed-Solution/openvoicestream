@@ -1,14 +1,25 @@
 """Deterministic showroom voice intent router.
 
-Follows contract §8.1 strictly:
-  0. Normalize text (traditional->simplified, strip punctuation/whitespace, strip wake phrases)
-  1. Stop intent ("停", "停下", "小智停下", "别跳了", "不要动了", ...)
-  2. Negation / question / reported-speech / hypothetical / commentary block
-     (polite requests such as "能不能跳个舞", "可以跳个舞吗" pass as commands)
-  3. Action phrase matching (YAML phrases); multiple matched actions -> AMBIGUOUS (no trigger)
-  4. Everything else -> CHAT
-
-Safety rule: when uncertain, NEVER trigger physical motion.
+Design principles (safety-asymmetric):
+  1. STOP is permissive (false stop is cheap & idempotent; missed stop is unsafe):
+     - Strip known non-stop compounds containing "停" ("别停", "不要停", "不停",
+       "停车", "停电", "停留", "停顿") ONLY on a working copy so any explicit
+       stop word elsewhere in the same sentence still triggers STOP.
+     - Explicit stop substrings ("停下", "停止", "停手", "停机", "放下来",
+       "别跳", "不要跳", "不要再跳", "不要继续跳", "别举", "不要举", "别动",
+       "不要动", YAML stop_phrases, English stop/halt) -> STOP.
+     - Negation + any configured action phrase (e.g. "不要跳舞", "别举起来")
+       -> STOP (idempotent when idle; never triggers motion).
+  2. ACTION is a strict full-sentence whitelist grammar (ZERO leftover chars):
+     `[opener]* [request_modal]? [beneficiary/address]* [verb]? [action.objects]? <phrase> [suffix]*`
+     - Any unrecognized character/word (e.g. "她在跳舞", "我想学跳舞", "跳舞机",
+       "大家把手举起来", "你会跳舞吗", "它能跳舞吗", "机械臂会跳舞") fails the
+       full-sentence match and NEVER triggers physical motion.
+     - Question-like utterances (ending in 吗/么 or containing ?/？) require an
+       explicit polite-request modal or polite-request suffix (e.g. "能不能跳个舞",
+       "可以跳个舞吗", "你能跳个舞吗", "跳个舞好不好").
+  3. Multi-action commands matching >= 2 distinct actions -> AMBIGUOUS (no trigger).
+  4. Everything else -> CHAT / BLOCKED (0 arm triggers).
 """
 from __future__ import annotations
 
@@ -21,352 +32,280 @@ from .config import ActionConfig, normalize_phrase
 
 _WAKE_GREETING_PREFIXES = ("你好", "嗨", "哈喽", "喂", "hello", "hi", "hey")
 _LEADING_SEPARATORS = " \t\r\n\u3000.,!?;:'\"`~，。！？；：、‘’“”（）【】—…·"
-_TRAILING_PARTICLES_RE = re.compile(r"(?:啊|呀|吧|啦|哦|喔|嘛|呢|哈|噢)+$")
 
-# Core Chinese & English stop phrases (exact after stripping wrappers & particles).
-_BUILTIN_STOP_EXACT = frozenset(
-    {
-        "停",
-        "停下",
-        "停下来",
-        "停止",
-        "停一下",
-        "停一停",
-        "暂停",
-        "暂停一下",
-        "别动",
-        "别动了",
-        "不要动",
-        "不要动了",
-        "别再动了",
-        "停止动作",
-        "停止演示",
-        "停止表演",
-        "别演了",
-        "别演示了",
-        "别表演了",
-        "不用演了",
-        "不用演示了",
-        "不用跳了",
-        "不跳了",
-        "别跳了",
-        "别再跳了",
-        "别举了",
-        "别再举了",
-        "不用举了",
-        "不举了",
-        "放下来停",
-        "stop",
-        "stopit",
-        "stopnow",
-        "stopplease",
-        "halt",
-    }
-)
+# ── 1. Permissive STOP patterns ──────────────────────────────────────────
 
-# Wrappers that can precede a stop command without negating it.
-_STOP_PREFIX_RE = re.compile(
-    r"^(?:"
-    r"哎呀|哎|诶|喂|呃|嗯|好了|行了|算了|快点|快|赶紧|赶快|马上|立刻|立即|现在|"
-    r"先|请|麻烦|帮我|给我|叫它|让它|把机械臂|让机械臂|把手臂|让手臂|机械臂|手臂|"
-    r"你能不能|能不能|你可以|可以|你能|能|请帮我|麻烦帮我"
-    r")+"
-)
-_STOP_SUFFIX_RE = re.compile(
-    r"(?:一下|一停|了好吗|了吗|了啊|了呀|了吧|了|好吗|行吗|可以吗|吗|么|啊|呀|吧|啦|哦|嘛|呢)+$"
-)
-
-# Phrases that contain "停" or stop-words but mean the opposite or unrelated things.
-_ANTI_STOP_MARKERS = (
-    "别停",
+# Non-stop phrases containing "停" stripped ONLY from the stop-detection copy;
+# if the rest of the utterance still contains an explicit stop cue, it still stops.
+_NON_STOP_COMPOUNDS = (
+    "不要停下来",
+    "别停下来",
+    "不要停下",
+    "别停下",
     "不要停",
     "不用停",
-    "不停",
+    "别停",
     "停不下",
-    "停顿",
+    "不停",
+    "停车场",
     "停车",
     "停留",
+    "停顿",
     "停电",
-    "停机",
-    "停产",
     "停水",
+    "停产",
 )
 
-# Meta/reported markers that block even a substring stop phrase (e.g. "他说别跳了", "怎么停下来").
-_STOP_META_MARKERS = (
-    "他说",
-    "她说",
-    "他们说",
-    "她们说",
-    "有人说",
-    "别人说",
-    "刚才说",
-    "刚刚说",
-    "听说",
-    "写着",
-    "为什么",
-    "为啥",
-    "怎么",
-    "怎样",
-    "如何",
-    "如果",
-    "要是",
-    "假如",
-    "之后会",
-    "以后会",
-    "停下来会",
+# Permissive explicit stop substrings (Chinese).
+_STOP_SUBSTRINGS = (
+    "停下",
+    "停止",
+    "停手",
+    "停机",
+    "停一下",
+    "停一停",
+    "暂停",
+    "放下来",
+    "放下",
+    "住手",
+    "快停",
+    "赶紧停",
+    "赶快停",
+    "马上停",
+    "立刻停",
+    "立即停",
+    "给我停",
+    "先停",
+    "够了停",
+    "好了停",
+    "行了停",
+    "别动",
+    "不要动",
+    "别再动",
+    "不要再动",
+    "别演",
+    "不要演",
+    "别跳",
+    "不要跳",
+    "别再跳",
+    "不要再跳",
+    "不要继续跳",
+    "别继续跳",
+    "不用跳",
+    "不跳了",
+    "别举",
+    "不要举",
+    "别再举",
+    "不要再举",
+    "不要继续举",
+    "别继续举",
+    "不用举",
+    "不举了",
+    "别抬",
+    "不要抬",
+    "别再抬",
+    "不要再抬",
+    "不要继续抬",
+    "别继续抬",
+    "不用抬",
+    "不抬了",
 )
 
-# ── Step 2 hard blockers (block action trigger even if a polite marker is present) ──
-
-_REPORTED_SPEECH_MARKERS = (
-    "他说",
-    "她说",
-    "他们说",
-    "她们说",
-    "有人说",
-    "别人说",
-    "朋友说",
-    "老师说",
-    "导游说",
-    "主持人说",
-    "工作人员说",
-    "讲解员说",
-    "爸爸说",
-    "妈妈说",
-    "老板说",
-    "客户说",
-    "同事说",
-    "小孩说",
-    "孩子说",
-    "旁边说",
-    "刚才说",
-    "刚刚说",
-    "听说",
-    "据说",
-    "写着",
-    "上面写",
-    "牌子上写",
-    "牌子写",
-    "立牌写",
-    "说明书",
-    "介绍里写",
-    "新闻里说",
-    "视频里说",
-    "让我说",
-    "叫我说",
-    "教我说",
-    "问你会",
-    "问你能",
-    "问它",
-    "跟他说",
-    "跟她说",
-    "告诉他",
-    "告诉她",
-    "对他说",
-    "对她说",
-    "说要",
-    "说想",
-    "说可以",
-    "说能",
-    "说会",
-    "引用",
-    "举例",
-    "比如",
+# Bare stop utterance wrappers (for single-char "停" / "停停停" / English "stop").
+_BARE_STOP_RE = re.compile(
+    r"^(?:哎呀|哎|诶|喂|呃|嗯|够了|好了|行了|算了|快点|快|赶紧|赶快|马上|立刻|立即|现在|先|请|麻烦|帮我|给我)*"
+    r"(?:停+|stop(?:it|now|please)?|halt)"
+    r"(?:一下|吧|啊|呀|啦|哦|嘛|呢|了)*$"
 )
+_EN_STOP_WORD_RE = re.compile(r"(?<![a-z0-9])(?:stop|halt)(?![a-z0-9])")
 
-# Note: "不能" and "不可以" are checked via regex so "能不能" and "可不可以" do NOT trigger negation.
-_NEGATION_MARKERS = (
+# Negation markers that, when followed by a configured action phrase, route to STOP.
+_NEG_ACTION_PREFIX_ALTS = (
+    "不要继续",
+    "别继续",
+    "不要再",
+    "别再",
+    "千万不要",
+    "千万别",
+    "暂时不要",
+    "暂时别",
+    "先不要",
+    "先别",
+    "不用再",
     "不要",
-    "别",
-    "不想",
-    "不愿",
     "不用",
-    "不需",
-    "不必",
-    "没让",
-    "没叫",
-    "没有让",
-    "没有叫",
-    "不是要",
-    "不是让",
-    "不是叫",
-    "不是说",
     "不准",
     "禁止",
-    "先不",
-    "暂时不",
-    "暂不",
-    "拒绝",
     "取消",
-    "算了",
-    "还是不",
-    "千万不",
-    "绝不",
+    "停止",
+    "别",
 )
-_NEGATION_REGEXES = (
-    re.compile(r"(?<!能)不能"),
-    re.compile(r"(?<!可)不可以"),
-    re.compile(r"(?<!能)不行"),
+_NEG_ACTION_FILLER = (
+    r"(?:给我|帮我|给它|把机械臂|把手臂|把它|把盒子|把箱子|把东西|机械臂|手臂|再|继续|去|着)?"
 )
 
-_HYPOTHETICAL_OR_META_MARKERS = (
-    "如果",
-    "要是",
-    "假如",
-    "假设",
-    "万一",
-    "一旦",
-    "等会",
-    "等一下再",
-    "待会",
-    "一会儿再",
-    "稍后再",
-    "过会儿再",
-    "下次",
-    "以后再",
-    "明天再",
-    "刚才",
-    "刚刚",
-    "上次",
-    "之前",
-    "以前",
-    "曾经",
-    "昨天",
-    "真好看",
-    "很好看",
-    "挺好看",
-    "好厉害",
-    "真厉害",
-    "很酷",
-    "真酷",
-    "有意思",
-    "太快",
-    "太慢",
-    "不错",
-    "怎么样",
-    "好不好看",
-    "好不好玩",
-    "关于",
-    "聊聊",
-    "介绍一下",
-    "讲讲",
-    "说说",
-    "我看见",
-    "我看到",
-    "我看过",
-    "我见过",
-    "有个",
-    "有一个",
-    "这里有",
-    "那边有",
-    "原来",
-    "难怪",
-    "怪不得",
-    "以为",
-    "觉得",
-    "感觉",
-    "好像",
-    "似乎",
-    "应该会",
-    "可能会",
-    "大概会",
-    "肯定会",
-    "居然会",
-    "竟然会",
-    "居然能",
-    "竟然能",
-    "真会",
-    "挺会",
-    "很会",
-    "特别会",
-    "用来",
-    "用于",
-    "功能是",
-    "特点是",
-    "原理是",
-    "意思是",
-    "指的是",
-    "叫做",
-    "称为",
+# ── 2. Strict Whitelist Full-Sentence ACTION Grammar ─────────────────────
+# Stage order prevents third-person capability questions ("机械臂可以举起来吗",
+# "它能跳舞吗", "你会跳舞吗") from parsing while admitting natural imperative
+# and polite requests ("能不能跳个舞", "可以跳个舞吗", "你能跳个舞吗",
+# "麻烦帮我把盒子举起来好吗").
+
+_OPENERS = (
+    "请问",
+    "麻烦",
+    "拜托",
+    "请",
+    "好的",
+    "好",
+    "嗯",
+    "诶",
+    "哎",
+    "喂",
+    "那",
+    "来吧",
+    "来",
+    "现在",
+    "先",
+    "再",
+    "快点",
+    "快",
+    "赶紧",
+    "赶快",
+    "马上",
+    "立刻",
+    "一起",
 )
 
-_INTERROGATIVE_CONTENT_MARKERS = (
-    "为什么",
-    "为啥",
-    "怎么",
-    "怎样",
-    "如何",
-    "多久",
-    "多长",
-    "多高",
-    "多重",
-    "多快",
-    "多远",
-    "多少",
-    "几公斤",
-    "几斤",
-    "几克",
-    "几秒",
-    "几分钟",
-    "几次",
-    "几个",
-    "什么",
-    "啥",
-    "哪个",
-    "哪儿",
-    "哪里",
-    "谁",
-    "何时",
-    "什么时候",
-    "会不会",
-    "是不是",
-    "有没有",
-    "懂不懂",
-    "喜不喜欢",
-    "安全吗",
-    "危险吗",
-    "好看吗",
-    "好玩吗",
-    "累吗",
-    "难吗",
-    "真的会",
-    "真的能",
-    "真的可以",
-    "除了",
-    "还会",
-    "还能",
-    "也会",
-    "也能",
-    "能不能撑",
-    "能不能扛",
-    "能不能承受",
-    "可以撑",
-    "可以扛",
+_POLITE_REQUEST_MODALS = (
+    "你能不能",
+    "您能不能",
+    "你可不可以",
+    "您可不可以",
+    "能不能",
+    "可不可以",
+    "你可以",
+    "您可以",
+    "你能",
+    "您能",
+    "可以",
+    "能",
+    "方不方便",
+    "方便",
 )
 
-_CAPABILITY_RE = re.compile(
-    r"(?:你|您|它|机械臂|机器人|这个|手臂|大家)(?:会|懂|喜欢|擅长|真的会|真的能)"
-)
-# Third-person capability question like "它能跳舞吗" / "机械臂可以举起来吗"
-# (NOT preceded by causative "让"/"叫"/"把" as in "可以让机械臂跳个舞吗").
-_THIRD_PERSON_CAPABILITY_RE = re.compile(
-    r"(?<![让叫把])(?:它|机械臂|机器人|这个|手臂)(?:能|可以|能不能|可不可以)"
+_NON_POLITE_SUBJECT_PREFIXES = (
+    "你",
+    "您",
 )
 
-# Polite request forms that ARE allowed to have question markers ("能不能跳个舞", "可以跳个舞吗", ...).
-_POLITE_PREFIX_RE = re.compile(
-    r"^(?:请问|麻烦|拜托|请|你好|哈喽|喂|诶|哎)*"
-    r"(?:你|您)?"
-    r"(?:能不能|可不可以|可以|能|方便|方不方便)"
+_BENEFICIARY_AND_ADDRESS = (
+    "帮我们",
+    "帮大家",
+    "帮我",
+    "给我们",
+    "给大家",
+    "给我",
+    "为我们",
+    "为大家",
+    "为我",
+    "让机械臂",
+    "叫机械臂",
+    "让手臂",
+    "叫手臂",
+    "让机器人",
+    "叫机器人",
+    "机械臂",
+    "机器人",
 )
-_POLITE_SUFFIX_RE = re.compile(
-    r"(?:一下|看看|给我看|给我看看|演示一下|表演一下)?"
-    r"(?:可以吗|可以嘛|行吗|行嘛|行不行|好吗|好嘛|好不好|成吗|方便吗|吗|么)$"
+
+_PERFORMANCE_VERBS = (
+    "表演一下",
+    "表演一个",
+    "表演个",
+    "表演",
+    "演示一下",
+    "演示一个",
+    "演示个",
+    "演示",
+    "展示一下",
+    "展示",
+    "来一个",
+    "来个",
+    "做一个",
+    "做个",
 )
-_POLITE_SUFFIX_ONLY_RE = re.compile(
-    r"(?:可以吗|可以嘛|行吗|行嘛|行不行|好吗|好嘛|好不好|成吗)$"
+
+_POLITE_REQUEST_SUFFIXES = (
+    "可以吗",
+    "可以嘛",
+    "行不行",
+    "行吗",
+    "行嘛",
+    "好不好",
+    "好吗",
+    "好嘛",
+    "成吗",
+    "方便吗",
 )
+
+_SOFT_SUFFIXES = (
+    "给我看看",
+    "给我看",
+    "看一看",
+    "看看",
+    "一下",
+    "谢谢你",
+    "谢谢",
+    "感谢",
+    "吧",
+    "啊",
+    "呀",
+    "啦",
+    "哦",
+    "嘛",
+    "呢",
+    "哈",
+)
+
+_QUESTION_TAIL_PARTICLES = ("吗", "么")
+
+_MULTI_ACTION_CONNECTORS = (
+    "然后再",
+    "然后",
+    "接着再",
+    "接着",
+    "并且",
+    "顺便",
+    "或者",
+    "还是",
+    "以及",
+    "再",
+    "并",
+    "和",
+    "又",
+    "跟",
+    "与",
+)
+
+
+def _alt(items: Iterable[str]) -> str:
+    ordered = sorted({x for x in items if x}, key=len, reverse=True)
+    return "|".join(re.escape(x) for x in ordered)
+
+
+_OPENER_ALT = _alt(_OPENERS)
+_POLITE_MODAL_ALT = _alt(_POLITE_REQUEST_MODALS)
+_PLAIN_SUBJ_ALT = _alt(_NON_POLITE_SUBJECT_PREFIXES)
+_BENEFICIARY_ALT = _alt(_BENEFICIARY_AND_ADDRESS)
+_VERB_ALT = _alt(_PERFORMANCE_VERBS)
+_POLITE_SUFFIX_ALT = _alt(_POLITE_REQUEST_SUFFIXES)
+_SOFT_SUFFIX_ALT = _alt(_SOFT_SUFFIXES)
+_Q_TAIL_ALT = _alt(_QUESTION_TAIL_PARTICLES)
+_CONNECTOR_ALT = _alt(_MULTI_ACTION_CONNECTORS)
+
+# Lightweight diagnostic hints for logging why a non-matching sentence wasn't triggered.
+_LOG_REASON_QUESTION = ("吗", "么", "为什么", "为啥", "怎么", "多久", "多高", "多重", "会不会", "是不是")
+_LOG_REASON_REPORTED = ("他说", "她说", "有人说", "别人说", "听说", "写着", "朋友说", "导游说", "主持人说")
 
 
 class RouteKind(str, Enum):
@@ -399,11 +338,10 @@ def _derive_wake_variants(wake_phrases: Iterable[str]) -> tuple[str, ...]:
         for prefix in _WAKE_GREETING_PREFIXES:
             if norm.startswith(prefix) and len(norm) - len(prefix) >= 2:
                 variants.add(norm[len(prefix) :])
-    # Longest first so "你好小智" strips before "小智".
     return tuple(sorted(variants, key=len, reverse=True))
 
 
-def _phrase_matches(norm_text: str, norm_phrase: str) -> bool:
+def _phrase_present(norm_text: str, norm_phrase: str) -> bool:
     if not norm_phrase:
         return False
     if norm_phrase.isascii():
@@ -411,8 +349,15 @@ def _phrase_matches(norm_text: str, norm_phrase: str) -> bool:
     return norm_phrase in norm_text
 
 
+def _build_action_clause_pattern(phrases: Iterable[str], objects: Iterable[str]) -> str:
+    phrase_alt = _alt(phrases)
+    obj_list = [o for o in objects if o]
+    obj_part = f"(?:{_alt(obj_list)})?" if obj_list else ""
+    return f"(?:{_VERB_ALT})?{obj_part}(?:{phrase_alt})"
+
+
 class ShowroomRouter:
-    """Deterministic showroom command router."""
+    """Deterministic showroom command router (whitelist actions + permissive stop)."""
 
     def __init__(
         self,
@@ -421,9 +366,60 @@ class ShowroomRouter:
         wake_phrases: Iterable[str] = (),
     ) -> None:
         self._actions: dict[str, tuple[tuple[str, str], ...]] = {}
+        self._action_objects: dict[str, tuple[str, ...]] = {}
+        self._single_action_regexes: dict[str, re.Pattern[str]] = {}
+        self._action_clause_patterns: dict[str, str] = {}
+
+        all_norm_phrases: list[str] = []
         for key, cfg in actions.items():
             pairs = tuple((p, normalize_phrase(p)) for p in cfg.phrases if normalize_phrase(p))
+            objs = tuple(normalize_phrase(o) for o in getattr(cfg, "objects", ()) if normalize_phrase(o))
             self._actions[key] = pairs
+            self._action_objects[key] = objs
+            norm_phrases = [np for _, np in pairs]
+            all_norm_phrases.extend(norm_phrases)
+
+            clause = _build_action_clause_pattern(norm_phrases, objs)
+            self._action_clause_patterns[key] = clause
+
+            # Full-sentence whitelist regex for single action:
+            #   opener* + (polite_modal | plain_subj)? + opener* + beneficiary* + clause + soft* + (polite_suffix | q_tail)? + soft*
+            pattern = (
+                rf"^(?:{_OPENER_ALT})*"
+                rf"(?:(?P<polite_modal>{_POLITE_MODAL_ALT})|(?P<plain_subj>{_PLAIN_SUBJ_ALT}))?"
+                rf"(?:{_OPENER_ALT})*"
+                rf"(?:{_BENEFICIARY_ALT})*"
+                rf"(?P<clause>{clause})"
+                rf"(?:{_SOFT_SUFFIX_ALT})*"
+                rf"(?:(?P<polite_suffix>{_POLITE_SUFFIX_ALT})|(?P<q_tail>{_Q_TAIL_ALT}))?"
+                rf"(?:{_SOFT_SUFFIX_ALT})*$"
+            )
+            self._single_action_regexes[key] = re.compile(pattern)
+
+        # Dynamic negation + any configured action phrase -> STOP.
+        if all_norm_phrases:
+            self._neg_action_re: re.Pattern[str] | None = re.compile(
+                rf"(?:{_alt(_NEG_ACTION_PREFIX_ALTS)}){_NEG_ACTION_FILLER}(?:{_alt(all_norm_phrases)})"
+            )
+        else:
+            self._neg_action_re = None
+
+        # Multi-action command regex: parses commands joining >=2 action clauses.
+        if len(self._action_clause_patterns) >= 2:
+            any_clause = "|".join(f"(?:{c})" for c in self._action_clause_patterns.values())
+            self._multi_action_re: re.Pattern[str] | None = re.compile(
+                rf"^(?:{_OPENER_ALT})*"
+                rf"(?:{_POLITE_MODAL_ALT}|{_PLAIN_SUBJ_ALT})?"
+                rf"(?:{_OPENER_ALT})*"
+                rf"(?:{_BENEFICIARY_ALT})*"
+                rf"(?:{any_clause})"
+                rf"(?:(?:{_CONNECTOR_ALT})?(?:{_OPENER_ALT})*(?:{_BENEFICIARY_ALT})*(?:{any_clause}))+"
+                rf"(?:{_SOFT_SUFFIX_ALT})*"
+                rf"(?:{_POLITE_SUFFIX_ALT}|{_Q_TAIL_ALT})?"
+                rf"(?:{_SOFT_SUFFIX_ALT})*$"
+            )
+        else:
+            self._multi_action_re = None
 
         self._custom_stop_phrases: tuple[str, ...] = tuple(
             sorted(
@@ -431,9 +427,6 @@ class ShowroomRouter:
                 key=len,
                 reverse=True,
             )
-        )
-        self._all_stop_exact: frozenset[str] = _BUILTIN_STOP_EXACT | frozenset(
-            self._custom_stop_phrases
         )
         self._wake_variants: tuple[str, ...] = _derive_wake_variants(wake_phrases)
 
@@ -452,15 +445,14 @@ class ShowroomRouter:
                 if norm_s == w:
                     return ""
                 if norm_s.startswith(w):
-                    # Consume the matching characters from the raw string while
-                    # preserving punctuation (like '?') in the remainder.
                     consumed = 0
                     matched_norm_len = 0
                     while consumed < len(s) and matched_norm_len < len(w):
                         ch = s[consumed]
                         consumed += 1
-                        if normalize_phrase(ch):
-                            matched_norm_len += len(normalize_phrase(ch))
+                        norm_ch = normalize_phrase(ch)
+                        if norm_ch:
+                            matched_norm_len += len(norm_ch)
                     s = s[consumed:].lstrip(_LEADING_SEPARATORS)
                     changed = True
                     break
@@ -469,101 +461,52 @@ class ShowroomRouter:
     def _match_stop(self, norm: str) -> str | None:
         if not norm:
             return None
-        for anti in _ANTI_STOP_MARKERS:
-            if anti in norm:
-                return None
-        for meta in _STOP_META_MARKERS:
-            if meta in norm:
-                return None
 
-        # Direct exact match (including trailing particles stripped)
-        if norm in self._all_stop_exact:
-            return norm
-        no_tail = _TRAILING_PARTICLES_RE.sub("", norm)
-        if no_tail in self._all_stop_exact:
-            return no_tail
+        # Strip non-stop compounds ("别停", "不要停", "不停", "停车", "停电", ...)
+        # from a working copy so any explicit stop cue elsewhere in the sentence still fires!
+        cleaned = norm
+        for compound in _NON_STOP_COMPOUNDS:
+            if compound in cleaned:
+                cleaned = cleaned.replace(compound, "")
+        if not cleaned:
+            return None
 
-        # Repeated stop phrase like "停下停下", "别跳了别跳了", "停停停"
-        if set(no_tail) == {"停"} and len(no_tail) >= 1:
-            return "停"
-        for sp in self._all_stop_exact:
-            if len(sp) >= 2 and no_tail == sp * 2:
-                return sp
-
-        # Wrapper stripping: "快停下吧", "请帮我把机械臂停一下", "可以停下来了吗"
-        core = _STOP_PREFIX_RE.sub("", norm)
-        core = _STOP_SUFFIX_RE.sub("", core)
-        if core in self._all_stop_exact:
-            return core
-        if core and set(core) == {"停"}:
-            return "停"
-
-        # Explicit multi-char configured stop phrases (e.g. "别跳了", "不要动了")
+        # 1. Explicit YAML stop_phrases
         for sp in self._custom_stop_phrases:
-            if len(sp) >= 2 and _phrase_matches(norm, sp):
+            if len(sp) >= 2 and _phrase_present(cleaned, sp):
                 return sp
-        # Also allow clear multi-char core stop phrases like "停下来", "别动了", "停止演示", "停止动作"
-        for sp in ("停下来", "别动了", "不要动了", "别再跳了", "别再动了", "停止演示", "停止动作", "停止表演", "别演示了", "别表演了", "不用跳了", "别举了", "别再举了"):
-            if sp in norm:
+            if len(sp) == 1 and cleaned == sp:
                 return sp
+
+        # 2. Permissive built-in stop substrings
+        for sp in _STOP_SUBSTRINGS:
+            if sp in cleaned:
+                return sp
+
+        # 3. Negation + any configured action phrase ("不要跳舞", "别举起来", ...) -> STOP
+        if self._neg_action_re is not None:
+            m = self._neg_action_re.search(cleaned)
+            if m is not None:
+                return m.group(0)
+
+        # 4. Bare "停" / "停停" / English "stop" / "halt"
+        if _BARE_STOP_RE.match(cleaned):
+            return cleaned
+        m_en = _EN_STOP_WORD_RE.search(cleaned)
+        if m_en is not None:
+            return m_en.group(0)
 
         return None
 
-    def _check_block_reason(self, norm: str, *, has_question_mark: bool) -> str | None:
-        # 1. Reported speech / quotes
-        for m in _REPORTED_SPEECH_MARKERS:
-            if m in norm:
-                return f"reported_speech:{m}"
-
-        # 2. Negation
-        for m in _NEGATION_MARKERS:
-            if m in norm:
-                return f"negation:{m}"
-        for rx in _NEGATION_REGEXES:
-            if rx.search(norm):
-                return f"negation:{rx.pattern}"
-
-        # 3. Hypothetical / past / commentary / descriptive
-        for m in _HYPOTHETICAL_OR_META_MARKERS:
-            if m in norm:
-                return f"meta_or_hypothetical:{m}"
-
-        # 4. Interrogative content words (wh-questions, capability A-not-A)
-        for m in _INTERROGATIVE_CONTENT_MARKERS:
-            if m in norm:
-                return f"question_word:{m}"
-
-        # 5. Capability verb ("你会跳舞吗", "机械臂会跳舞", "它懂跳舞")
-        if _CAPABILITY_RE.search(norm):
-            return "capability_question"
-
-        # 6. Third-person capability ("它能跳舞吗", "机械臂可以举起来吗")
-        if _THIRD_PERSON_CAPABILITY_RE.search(norm):
-            return "third_person_capability"
-
-        # 7. Question form gate: allow ONLY explicit polite requests
-        is_question_form = (
-            has_question_mark
-            or norm.endswith(("吗", "么", "呢", "嘛"))
-            or any(q in norm for q in ("能不能", "可不可以", "行不行", "好不好", "方不方便"))
-        )
-        if is_question_form:
-            is_polite_prefix = _POLITE_PREFIX_RE.search(norm) is not None
-            is_polite_suffix = _POLITE_SUFFIX_ONLY_RE.search(norm) is not None
-            if is_polite_prefix:
-                # Polite prefix like "能不能跳个舞" / "可以跳个舞吗" / "你可以帮我举起来吗"
-                # Reject if it ends with non-request question particle like "呢" with no request cue?
-                # Note: "能不能跳个舞呢" is still a polite request; "你会跳舞吗" was already blocked above.
-                return None
-            if is_polite_suffix:
-                # Suffix request like "跳个舞好不好" / "举起来行吗" / "跳个舞可以吗"
-                return None
-            return "question_form"
-
-        return None
+    def _classify_non_command_reason(self, norm: str, *, has_question_mark: bool) -> str:
+        if any(m in norm for m in _LOG_REASON_REPORTED):
+            return "not_command:reported_or_narration"
+        if has_question_mark or any(m in norm for m in _LOG_REASON_QUESTION):
+            return "not_command:question"
+        return "not_command:outside_whitelist"
 
     def route(self, raw_text: str) -> RouteDecision:
-        """Deterministically classify *raw_text* per contract §8.1."""
+        """Deterministically classify *raw_text*: permissive STOP, strict whitelist ACTION."""
         remainder = self._strip_wake_prefixes(raw_text or "")
         has_question_mark = ("?" in remainder) or ("？" in remainder)
         norm = normalize_phrase(remainder)
@@ -576,7 +519,7 @@ class ShowroomRouter:
                 reason="empty_or_bare_wake",
             )
 
-        # 1. Stop intent
+        # 1. Permissive STOP check (safety-first: runs before action matching!)
         stop_hit = self._match_stop(norm)
         if stop_hit is not None:
             return RouteDecision(
@@ -587,15 +530,15 @@ class ShowroomRouter:
                 reason="stop_intent",
             )
 
-        # Find candidate action matches
-        matched_actions: list[tuple[str, str]] = []
+        # Identify which actions' phrases appear anywhere in the sentence (for ambiguity/logging).
+        mentioned_actions: list[tuple[str, str]] = []
         for action_key, phrase_pairs in self._actions.items():
             for raw_p, norm_p in phrase_pairs:
-                if _phrase_matches(norm, norm_p):
-                    matched_actions.append((action_key, raw_p))
+                if _phrase_present(norm, norm_p):
+                    mentioned_actions.append((action_key, raw_p))
                     break
 
-        if not matched_actions:
+        if not mentioned_actions:
             return RouteDecision(
                 kind=RouteKind.CHAT,
                 raw_text=raw_text,
@@ -603,36 +546,58 @@ class ShowroomRouter:
                 reason="no_action_match",
             )
 
-        # 2. Negation / question / reported speech / hypothetical intercept
-        block_reason = self._check_block_reason(norm, has_question_mark=has_question_mark)
-        if block_reason is not None:
+        # 2. Multi-action ambiguity check (whitelist multi-action command mentioning >=2 actions)
+        if len(mentioned_actions) >= 2:
+            if self._multi_action_re is not None and self._multi_action_re.match(norm):
+                return RouteDecision(
+                    kind=RouteKind.AMBIGUOUS,
+                    raw_text=raw_text,
+                    normalized=norm,
+                    action_keys=tuple(k for k, _ in mentioned_actions),
+                    reason="multiple_actions_matched",
+                )
             return RouteDecision(
                 kind=RouteKind.BLOCKED,
                 raw_text=raw_text,
                 normalized=norm,
-                action_keys=tuple(k for k, _ in matched_actions),
-                reason=block_reason,
+                action_keys=tuple(k for k, _ in mentioned_actions),
+                reason=self._classify_non_command_reason(norm, has_question_mark=has_question_mark),
             )
 
-        # 3. Multi-action ambiguity check
-        if len(matched_actions) > 1:
+        # 3. Single-action STRICT whitelist full-sentence match (zero leftover chars!)
+        action_key, matched_phrase = mentioned_actions[0]
+        m = self._single_action_regexes[action_key].match(norm)
+        if m is not None:
+            has_polite_modal = bool(m.group("polite_modal"))
+            has_polite_suffix = bool(m.group("polite_suffix"))
+            has_q_tail = bool(m.group("q_tail"))
+            # Question-form utterances ("跳舞吗？", "你跳舞吗") must carry an explicit
+            # polite-request cue ("能不能", "可以...吗", "你能...吗", "...好不好").
+            if (has_question_mark or has_q_tail) and not (has_polite_modal or has_polite_suffix):
+                return RouteDecision(
+                    kind=RouteKind.BLOCKED,
+                    raw_text=raw_text,
+                    normalized=norm,
+                    action_keys=(action_key,),
+                    reason="not_command:bare_question",
+                )
             return RouteDecision(
-                kind=RouteKind.AMBIGUOUS,
+                kind=RouteKind.ACTION,
                 raw_text=raw_text,
                 normalized=norm,
-                action_keys=tuple(k for k, _ in matched_actions),
-                reason="multiple_actions_matched",
+                action_key=action_key,
+                action_keys=(action_key,),
+                matched_phrase=matched_phrase,
+                reason="action_whitelist_matched",
             )
 
-        action_key, matched_phrase = matched_actions[0]
+        # Sentence mentions an action word but has leftover words outside the command whitelist -> NO trigger.
         return RouteDecision(
-            kind=RouteKind.ACTION,
+            kind=RouteKind.BLOCKED,
             raw_text=raw_text,
             normalized=norm,
-            action_key=action_key,
             action_keys=(action_key,),
-            matched_phrase=matched_phrase,
-            reason="action_matched",
+            reason=self._classify_non_command_reason(norm, has_question_mark=has_question_mark),
         )
 
 
