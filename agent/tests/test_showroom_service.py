@@ -320,6 +320,27 @@ async def test_B07_llm_unavailable_action_works_chat_gets_fixed_reply(
 
         await app.showroom_service.close()
 
+        # 5. Unconfigured LLM (empty LLM_BASE_URL, e.g. RK3576 without external LLM):
+        #    starts cleanly, chat immediately speaks fixed fallback, arm still triggers!
+        cfg_no_llm = _make_app_config(arm.base_url)
+        cfg_no_llm.llm_base_url = ""
+        cfg_no_llm.llm_api_key = ""
+        app2 = ShowroomDirectorApp(cfg_no_llm)
+        app2.slv = FakeSLV()
+        app2.audio = FakeAudio()
+        await app2.modes.start("showroom")
+        try:
+            await app2.on_user_utterance("你是谁")
+            assert len(arm.triggers) == 1
+            assert app2.slv.spoken[-1] == app2.showroom_config.replies.llm_unavailable
+
+            await app2.on_user_utterance("举起来")
+            assert len(arm.triggers) == 2
+            assert arm.triggers[-1]["action"] == "lift"
+            assert app2.slv.spoken[-1] == "好，我举起来。"
+        finally:
+            await app2.showroom_service.close()
+
 
 # ── B10: 每个错误码、401/403、未知码、非 JSON、超时、连接拒绝的播报；非 running 绝不说开始 ──
 

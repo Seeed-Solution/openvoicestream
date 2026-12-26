@@ -6,6 +6,7 @@ import logging
 from typing import Any
 
 from ovs_agent.app_mode import AppMode, LLMTimeoutError, ModeContext
+from ovs_agent.llm.noop import NoopLLM
 from ovs_agent.plugins.llm_availability import LLMUnavailable
 
 from .config import ShowroomConfig
@@ -59,6 +60,13 @@ class ShowroomMode(AppMode):
             sl_fn = getattr(cfg, "server_loop_enabled", None)
             if (callable(sl_fn) and sl_fn()) or bool(getattr(cfg, "server_loop", False)):
                 raise RuntimeError("showroom_director forbids server-loop mode")
+
+        if isinstance(getattr(ctx, "llm", None), NoopLLM) or (
+            cfg is not None and not str(getattr(cfg, "llm_base_url", "") or "").strip()
+        ):
+            logger.info("LLM not configured; speaking fixed showroom fallback")
+            await ctx.speak(self.config.replies.llm_unavailable)
+            return
 
         try:
             await ctx.run_default_dialogue_turn(text)

@@ -105,6 +105,15 @@ class ShowroomDirectorApp(MultiModeApp):
         # Pin default_mode to showroom so ModeManager starts directly on ShowroomMode.
         config.default_mode = "showroom"
 
+        # Allow running without any external LLM configured (e.g. RK3576 with empty
+        # LLM_BASE_URL or llm_backend=noop): switch to NoopLLM and disable background
+        # LLM health probing so startup never fails and chat speaks the fixed fallback.
+        raw_llm_backend = str(getattr(config, "llm_backend", "") or "").strip().lower()
+        raw_llm_url = str(getattr(config, "llm_base_url", "") or "").strip()
+        if raw_llm_backend == "noop" or not raw_llm_url:
+            config.llm_backend = "noop"
+            config.llm_availability_enabled = False
+
         super().__init__(config)
 
         # 3. Guarantee an isolated, empty ToolRegistry (arm is NEVER an LLM tool).
