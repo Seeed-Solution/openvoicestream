@@ -135,13 +135,29 @@ class ShowroomService:
             else:
                 logger.warning("speak failed for %r", text, exc_info=True)
 
-    def _notify_reachy_arm_started(self, expected_duration_s: float | None) -> None:
+    def _notify_reachy_arm_started(
+        self,
+        expected_duration_s: float | None,
+        *,
+        run_id: str | None = None,
+    ) -> None:
         if self.reachy is None:
             return
         fn = getattr(self.reachy, "on_arm_started", None)
         if callable(fn):
+            async def _invoke() -> None:
+                try:
+                    await fn(
+                        expected_duration_s,
+                        run_id=run_id,
+                        get_run=self.arm_client.get_run,
+                    )
+                except TypeError:
+                    # Fallback for simple test doubles accepting only expected_duration_s.
+                    await fn(expected_duration_s)
+
             self._track_bg(
-                self._safe_call(fn(expected_duration_s), "reachy.on_arm_started"),
+                self._safe_call(_invoke(), "reachy.on_arm_started"),
                 name="showroom-reachy-arm-started",
             )
 
@@ -285,7 +301,10 @@ class ShowroomService:
 
         # ONLY 202 + status == "running" may announce started.
         if resp.is_running_accepted:
-            self._notify_reachy_arm_started(resp.expected_duration_s)
+            self._notify_reachy_arm_started(
+                resp.expected_duration_s,
+                run_id=resp.run_id,
+            )
             reply = action_cfg.start
             if speak:
                 await self._speak_text(reply, ctx=ctx, best_effort=(ctx is None))

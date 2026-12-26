@@ -31,7 +31,7 @@ import logging
 import math
 import random
 import time
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import aiohttp
 
@@ -49,6 +49,10 @@ SAFE_MOVE_POOL: tuple[str, ...] = (
     "attentive2",
     "displeased1",
     "thoughtful1",
+)
+TERMINAL_RUN_STATUSES: frozenset[str] = frozenset({"completed", "stopped", "failed"})
+ACTIVE_RUN_PHASES: frozenset[str] = frozenset(
+    {"homing_start", "approach", "playing", "homing_end"}
 )
 _MAX_HEAD_YAW_RAD = 0.8
 
@@ -231,6 +235,9 @@ class ReachyPlugin(Plugin):
         base_backoff_s: float = 1.0,
         max_backoff_s: float = 30.0,
         restart_cooldown_s: float = 60.0,
+        run_poll_interval_s: float = 0.5,
+        run_poll_failure_limit: int = 3,
+        run_poll_hard_max_s: float = 180.0,
         rng: random.Random | None = None,
     ) -> None:
         super().__init__(app)
@@ -246,11 +253,16 @@ class ReachyPlugin(Plugin):
         self._base_backoff_s = base_backoff_s
         self._max_backoff_s = max_backoff_s
         self._restart_cooldown_s = restart_cooldown_s
+        self._run_poll_interval_s = max(0.01, float(run_poll_interval_s))
+        self._run_poll_failure_limit = max(1, int(run_poll_failure_limit))
+        self._run_poll_hard_max_s = max(0.05, float(run_poll_hard_max_s))
         self._rng = rng or random.Random()
 
         self._phase: str = "idle"
         self._tracking_on: bool = False
         self._arm_watching: bool = False
+        self._arm_watch_gen: int = 0
+        self._last_arm_run_phase: str | None = None
         self._face_lost_at: float | None = None
         self._last_scan_at: float = 0.0
         self._last_gaze_at: float = 0.0
@@ -619,15 +631,145 @@ class ReachyPlugin(Plugin):
                         return "error"
                 return "noop"
 
-    async def on_arm_started(self, expected_duration_s: float | None = None) -> bool:
-        """Look toward arm azimuth when arm motion starts (202 + running)."""
+    async def _watch_arm_run(
+        self,
+        watch_gen: int,
+        *,
+        run_id: str | None,
+        expected_duration_s: float | None,
+        get_run: Callable[[str], Awaitable[dict[str, Any] | None]] | None,
+    ) -> None:
+        """Keep Reachy looking at the arm until GET /api/runs/{id} hits terminal state.
+
+        Contract v1.1 §4.1 & §5:
+        - Triggered playback includes homing_start -> approach -> playing -> homing_end.
+        - Poll GET /api/runs/{run_id} at bounded interval with hard duration cap.
+        - If run queries fail repeatedly (or get_run/run_id is unavailable), fall back
+          to expected_duration_s so Reachy still recovers reliably.
+        """
+        started_mono = time.monotonic()
+        has_valid_expected = (
+            expected_duration_s is not None
+            and math.isfinite(expected_duration_s)
+            and expected_duration_s > 0
+        )
+        fallback_deadline: float | None = (
+            started_mono + float(expected_duration_s) if has_valid_expected else None
+        )
+        if has_valid_expected:
+            # Allow headroom beyond expected_duration_s for real homing/transition variance,
+            # while enforcing a strict upper bound so a stuck run never polls forever.
+            budget = max(float(expected_duration_s) * 3.0 + 15.0, float(expected_duration_s) + 30.0)
+            max_poll_deadline = started_mono + min(self._run_poll_hard_max_s, budget)
+        else:
+            max_poll_deadline = started_mono + self._run_poll_hard_max_s
+
+        fell_back_on_error = False
+        try:
+            if run_id and callable(get_run):
+                consecutive_failures = 0
+                while self._arm_watching and self._arm_watch_gen == watch_gen:
+                    now = time.monotonic()
+                    if now >= max_poll_deadline:
+                        logger.warning(
+                            "arm run poll hit hard cap (run_id=%s); recovering Reachy",
+                            run_id,
+                        )
+                        break
+
+                    sleep_s = min(self._run_poll_interval_s, max(0.0, max_poll_deadline - now))
+                    if sleep_s > 0:
+                        await asyncio.sleep(sleep_s)
+
+                    if not self._arm_watching or self._arm_watch_gen != watch_gen:
+                        return
+
+                    try:
+                        info = await get_run(run_id)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning("arm get_run(%s) raised: %s", run_id, exc)
+                        info = None
+
+                    status = info.get("status") if isinstance(info, dict) else None
+                    if status in TERMINAL_RUN_STATUSES:
+                        self._last_arm_run_phase = info.get("phase") if isinstance(info, dict) else None
+                        logger.info(
+                            "arm run %s reached terminal status=%s reason=%r; recovering Reachy",
+                            run_id,
+                            status,
+                            info.get("reason") if isinstance(info, dict) else None,
+                        )
+                        break
+
+                    if status == "running":
+                        consecutive_failures = 0
+                        phase = info.get("phase") if isinstance(info, dict) else None
+                        if phase != self._last_arm_run_phase:
+                            logger.debug("arm run %s phase -> %r", run_id, phase)
+                            self._last_arm_run_phase = str(phase) if isinstance(phase, str) else None
+                        continue
+
+                    # Query failed (None / non-200 / malformed status)
+                    consecutive_failures += 1
+                    logger.warning(
+                        "arm run poll failed (%d/%d) for run_id=%s",
+                        consecutive_failures,
+                        self._run_poll_failure_limit,
+                        run_id,
+                    )
+                    if consecutive_failures >= self._run_poll_failure_limit:
+                        fell_back_on_error = True
+                        logger.warning(
+                            "arm run poll exhausted failures for run_id=%s; falling back to expected_duration_s=%r",
+                            run_id,
+                            expected_duration_s,
+                        )
+                        break
+            else:
+                fell_back_on_error = True
+
+            if fell_back_on_error and self._arm_watching and self._arm_watch_gen == watch_gen:
+                if fallback_deadline is not None:
+                    remaining = fallback_deadline - time.monotonic()
+                    if remaining > 0:
+                        await asyncio.sleep(remaining)
+                elif not (run_id and callable(get_run)):
+                    # Neither polling nor expected_duration_s provided: stay until explicit stop_motion().
+                    return
+
+            if self._arm_watching and self._arm_watch_gen == watch_gen:
+                await self.on_arm_ended(watch_gen=watch_gen)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if self._arm_timer_task is asyncio.current_task():
+                self._arm_timer_task = None
+
+    async def on_arm_started(
+        self,
+        expected_duration_s: float | None = None,
+        *,
+        run_id: str | None = None,
+        get_run: Callable[[str], Awaitable[dict[str, Any] | None]] | None = None,
+    ) -> bool:
+        """Look toward arm azimuth when arm motion starts (202 + running).
+
+        Stays oriented toward the arm until `GET /api/runs/{run_id}` reaches a
+        terminal status (`completed`/`stopped`/`failed`), `stop_motion()` is
+        called, or polling fails and falls back to `expected_duration_s`.
+        """
         if not self.config.enabled:
             return False
         if self._arm_timer_task is not None and not self._arm_timer_task.done():
             self._arm_timer_task.cancel()
             self._arm_timer_task = None
 
+        self._arm_watch_gen += 1
+        watch_gen = self._arm_watch_gen
         self._arm_watching = True
+        self._last_arm_run_phase = None
         turned = False
         async with self._lock:
             await self._stop_running_moves_best_effort()
@@ -648,35 +790,37 @@ class ReachyPlugin(Plugin):
                 except Exception as exc:
                     await self._record_failure("arm_started_goto", exc)
 
-        if (
+        has_valid_expected = (
             expected_duration_s is not None
             and math.isfinite(expected_duration_s)
             and expected_duration_s > 0
-        ):
-            async def _recover_after(delay: float) -> None:
-                try:
-                    await asyncio.sleep(delay)
-                    await self.on_arm_ended()
-                except asyncio.CancelledError:
-                    pass
-
+        )
+        if (run_id and callable(get_run)) or has_valid_expected:
             self._arm_timer_task = asyncio.create_task(
-                _recover_after(float(expected_duration_s)),
-                name="showroom-reachy-arm-recover",
+                self._watch_arm_run(
+                    watch_gen,
+                    run_id=run_id,
+                    expected_duration_s=expected_duration_s,
+                    get_run=get_run,
+                ),
+                name="showroom-reachy-arm-watch",
             )
         return turned
 
-    async def on_arm_ended(self) -> None:
+    async def on_arm_ended(self, *, watch_gen: int | None = None) -> None:
         """Return from arm-watching azimuth back to neutral / current phase."""
         if not self.config.enabled:
+            return
+        if watch_gen is not None and watch_gen != self._arm_watch_gen:
             return
         if self._arm_timer_task is not None and not self._arm_timer_task.done():
             current = asyncio.current_task()
             if self._arm_timer_task is not current:
                 self._arm_timer_task.cancel()
-            self._arm_timer_task = None
+                self._arm_timer_task = None
 
         self._arm_watching = False
+        self._last_arm_run_phase = None
         async with self._lock:
             if await self._confirm_tracking_disabled():
                 try:
@@ -696,11 +840,13 @@ class ReachyPlugin(Plugin):
         """Stop all running Reachy moves and recover from arm-watching mode."""
         if not self.config.enabled:
             return
+        self._arm_watch_gen += 1
         if self._arm_timer_task is not None and not self._arm_timer_task.done():
             self._arm_timer_task.cancel()
             self._arm_timer_task = None
         was_arm_watching = self._arm_watching
         self._arm_watching = False
+        self._last_arm_run_phase = None
 
         async with self._lock:
             await self._stop_running_moves_best_effort()
@@ -733,4 +879,11 @@ class ReachyPlugin(Plugin):
             await asyncio.sleep(self._loop_tick_s)
 
 
-__all__ = ["EMOTIONS_DATASET", "ReachyClient", "ReachyPlugin", "SAFE_MOVE_POOL"]
+__all__ = [
+    "ACTIVE_RUN_PHASES",
+    "EMOTIONS_DATASET",
+    "ReachyClient",
+    "ReachyPlugin",
+    "SAFE_MOVE_POOL",
+    "TERMINAL_RUN_STATUSES",
+]

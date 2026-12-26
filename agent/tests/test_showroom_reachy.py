@@ -283,7 +283,7 @@ async def test_B32_arm_started_looks_at_azimuth_and_recovers_on_stop_or_timeout(
             assert gotos[-1]["head_pose"]["yaw"] == pytest.approx(0.0)
             assert gotos[-1]["body_yaw"] == pytest.approx(0.0)
 
-            # Also verify auto-recovery timer when expected_duration_s expires.
+            # Also verify auto-recovery timer when expected_duration_s expires (no get_run).
             await plugin.on_arm_started(expected_duration_s=0.05)
             assert plugin._arm_timer_task is not None
             await plugin._arm_timer_task
@@ -292,6 +292,221 @@ async def test_B32_arm_started_looks_at_azimuth_and_recovers_on_stop_or_timeout(
             _assert_every_motion_preceded_by_confirmed_tracking_disable(reachy_srv.calls)
         finally:
             await plugin.stop()
+
+
+@pytest.mark.asyncio
+async def test_B32_v11_run_polling_holds_through_all_four_phases_until_terminal() -> None:
+    """B32 (v1.1): Reachy 持续看向机械臂直到 GET /api/runs/{id} 走完四阶段并进入终态，即使超过 expected_duration_s。"""
+    async with FakeReachyServer() as reachy_srv:
+        cfg = ReachyConfig(enabled=True, base_url=reachy_srv.base_url, transport="wired")
+        plugin = ReachyPlugin(
+            app=None,
+            config=cfg,
+            arm_azimuth_deg=35.0,
+            run_poll_interval_s=0.01,
+            run_poll_failure_limit=3,
+            run_poll_hard_max_s=10.0,
+        )
+
+        # Deterministic step-by-step run phase sequence controlled by events (no sleep luck).
+        phases = [
+            {"run_id": "run-v11", "status": "running", "phase": "homing_start"},
+            {"run_id": "run-v11", "status": "running", "phase": "approach"},
+            {"run_id": "run-v11", "status": "running", "phase": "playing"},
+            {"run_id": "run-v11", "status": "running", "phase": "homing_end"},
+            {"run_id": "run-v11", "status": "completed", "phase": None, "reason": None},
+        ]
+        poll_idx = 0
+        homing_end_seen = asyncio.Event()
+        allow_complete = asyncio.Event()
+
+        async def _fake_get_run(run_id: str) -> dict[str, Any] | None:
+            nonlocal poll_idx
+            assert run_id == "run-v11"
+            idx = min(poll_idx, len(phases) - 1)
+            poll_idx += 1
+            item = phases[idx]
+            if item["phase"] == "homing_end":
+                homing_end_seen.set()
+            if item["status"] == "completed":
+                await allow_complete.wait()
+            return item
+
+        try:
+            # Deliberately tiny expected_duration_s (0.02s) to prove polling does NOT
+            # prematurely return to neutral while run is still running in homing_end!
+            await plugin.on_arm_started(
+                expected_duration_s=0.02,
+                run_id="run-v11",
+                get_run=_fake_get_run,
+            )
+            await asyncio.wait_for(homing_end_seen.wait(), timeout=2.0)
+
+            # Still watching during homing_end; head is STILL at azimuth 35 deg (NOT neutral)!
+            assert plugin._arm_watching is True
+            assert plugin._last_arm_run_phase == "homing_end"
+            gotos = [b for _, p, b in reachy_srv.calls if p == "/api/move/goto"]
+            assert len(gotos) == 1
+            assert gotos[-1]["head_pose"]["yaw"] == pytest.approx(math.radians(35.0), abs=1e-3)
+
+            # Release terminal 'completed' -> watcher finishes and returns head to neutral.
+            allow_complete.set()
+            assert plugin._arm_timer_task is not None
+            await asyncio.wait_for(plugin._arm_timer_task, timeout=2.0)
+
+            assert plugin._arm_watching is False
+            gotos = [b for _, p, b in reachy_srv.calls if p == "/api/move/goto"]
+            assert len(gotos) == 2
+            assert gotos[-1]["head_pose"]["yaw"] == pytest.approx(0.0)
+            _assert_every_motion_preceded_by_confirmed_tracking_disable(reachy_srv.calls)
+
+            # Also verify 'failed' terminal status triggers immediate recovery.
+            async def _failed_run(run_id: str) -> dict[str, Any]:
+                return {"run_id": run_id, "status": "failed", "phase": None, "reason": "safety_gate"}
+
+            await plugin.on_arm_started(expected_duration_s=30.0, run_id="run-fail", get_run=_failed_run)
+            assert plugin._arm_timer_task is not None
+            await asyncio.wait_for(plugin._arm_timer_task, timeout=2.0)
+            assert plugin._arm_watching is False
+            gotos = [b for _, p, b in reachy_srv.calls if p == "/api/move/goto"]
+            assert gotos[-1]["head_pose"]["yaw"] == pytest.approx(0.0)
+        finally:
+            allow_complete.set()
+            await plugin.stop()
+
+
+@pytest.mark.asyncio
+async def test_B32_v11_run_polling_fallback_on_error_and_hard_cap_and_service_wiring() -> None:
+    """B32 (v1.1): 轮询连续失败按 expected_duration_s 兜底恢复；永不终态受上限约束；Service 端到端走 /api/runs/{id}。"""
+    async with FakeReachyServer() as reachy_srv:
+        cfg = ReachyConfig(enabled=True, base_url=reachy_srv.base_url, transport="wired")
+        plugin = ReachyPlugin(
+            app=None,
+            config=cfg,
+            arm_azimuth_deg=25.0,
+            run_poll_interval_s=0.01,
+            run_poll_failure_limit=2,
+            run_poll_hard_max_s=0.12,
+        )
+
+        # Case 1: get_run fails repeatedly -> stops polling after failure_limit & recovers via expected_duration_s.
+        fail_calls = 0
+
+        async def _always_none(run_id: str) -> dict[str, Any] | None:
+            nonlocal fail_calls
+            fail_calls += 1
+            return None
+
+        try:
+            await plugin.on_arm_started(
+                expected_duration_s=0.04,
+                run_id="run-err",
+                get_run=_always_none,
+            )
+            assert plugin._arm_timer_task is not None
+            await asyncio.wait_for(plugin._arm_timer_task, timeout=2.0)
+            assert fail_calls == 2  # Stopped polling at failure_limit
+            assert plugin._arm_watching is False
+            gotos = [b for _, p, b in reachy_srv.calls if p == "/api/move/goto"]
+            assert gotos[-1]["head_pose"]["yaw"] == pytest.approx(0.0)
+
+            # Case 2: run stays 'running' forever -> bounded by run_poll_hard_max_s!
+            stuck_calls = 0
+
+            async def _always_running(run_id: str) -> dict[str, Any]:
+                nonlocal stuck_calls
+                stuck_calls += 1
+                return {"run_id": run_id, "status": "running", "phase": "playing"}
+
+            await plugin.on_arm_started(
+                expected_duration_s=60.0,
+                run_id="run-stuck",
+                get_run=_always_running,
+            )
+            assert plugin._arm_timer_task is not None
+            await asyncio.wait_for(plugin._arm_timer_task, timeout=2.0)
+            assert stuck_calls >= 1
+            assert plugin._arm_watching is False
+            gotos = [b for _, p, b in reachy_srv.calls if p == "/api/move/goto"]
+            assert gotos[-1]["head_pose"]["yaw"] == pytest.approx(0.0)
+        finally:
+            await plugin.stop()
+
+    # Case 3: End-to-end ShowroomService -> FakeArmServer (/api/trigger + /api/runs/{id}) -> ReachyPlugin.
+    run_queries: list[tuple[str, str | None]] = []
+    run_done = asyncio.Event()
+
+    async def _arm_trigger(req: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "run_id": "run-e2e-v11",
+                "status": "running",
+                "expected_duration_s": 30.0,
+                "deduplicated": False,
+            },
+            status=202,
+        )
+
+    async def _arm_get_run(req: web.Request) -> web.Response:
+        rid = req.match_info["run_id"]
+        run_queries.append((rid, req.headers.get("Authorization")))
+        if len(run_queries) == 1:
+            return web.json_response({"run_id": rid, "status": "running", "phase": "homing_end"})
+        run_done.set()
+        return web.json_response({"run_id": rid, "status": "completed", "phase": None})
+
+    arm_app = web.Application()
+    arm_app.router.add_post("/api/trigger", _arm_trigger)
+    arm_app.router.add_get("/api/runs/{run_id}", _arm_get_run)
+    arm_runner = web.AppRunner(arm_app)
+    await arm_runner.setup()
+    arm_site = web.TCPSite(arm_runner, "127.0.0.1", 0)
+    await arm_site.start()
+    arm_port = arm_site._server.sockets[0].getsockname()[1]
+
+    try:
+        async with FakeReachyServer() as reachy_srv:
+            r_cfg = ReachyConfig(enabled=True, base_url=reachy_srv.base_url, transport="wired")
+            reachy_plugin = ReachyPlugin(
+                app=None,
+                config=r_cfg,
+                arm_azimuth_deg=40.0,
+                run_poll_interval_s=0.01,
+                run_poll_hard_max_s=5.0,
+            )
+            s_cfg = ShowroomConfig(
+                arm=ArmConfig(
+                    base_url=f"http://127.0.0.1:{arm_port}",
+                    token_env="REBOT_TRIGGER_TOKEN",
+                    token="tok-v11-poll",
+                    azimuth_deg=40.0,
+                ),
+                actions={"dance": ActionConfig(key="dance", phrases=("跳舞",), start="好，看我跳。")},
+                stop_phrases=("别跳了",),
+                replies=RepliesConfig(
+                    ARM_BUSY="忙", ARM_IN_TELEOP="遥操", ARM_OFFLINE="离线", ARM_ESTOP="急停", unknown="未知"
+                ),
+                reachy=r_cfg,
+            )
+            service = ShowroomService(s_cfg, ArmClient(s_cfg.arm), reachy=reachy_plugin)
+            try:
+                res = await service.trigger("dance", speak=False)
+                assert res.started is True
+                await asyncio.wait_for(run_done.wait(), timeout=2.0)
+                if reachy_plugin._arm_timer_task is not None:
+                    await asyncio.wait_for(reachy_plugin._arm_timer_task, timeout=2.0)
+
+                assert len(run_queries) >= 2
+                assert all(rid == "run-e2e-v11" for rid, _ in run_queries)
+                assert all(auth == "Bearer tok-v11-poll" for _, auth in run_queries)
+                gotos = [b for _, p, b in reachy_srv.calls if p == "/api/move/goto"]
+                assert gotos[0]["head_pose"]["yaw"] == pytest.approx(math.radians(40.0), abs=1e-3)
+                assert gotos[-1]["head_pose"]["yaw"] == pytest.approx(0.0)
+            finally:
+                await service.close()
+                await reachy_plugin.stop()
+    finally:
+        await arm_runner.cleanup()
 
 
 # ── B33: Reachy 超时/5xx/断连不影响语音与机械臂 ───────────────────────────
