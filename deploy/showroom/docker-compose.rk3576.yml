@@ -87,9 +87,11 @@ services:
       WAKEWORD_PHRASE: ${WAKEWORD_PHRASE:-你好小智}
       WAKEWORD_THRESHOLD: ${WAKEWORD_THRESHOLD:-0.25}
       WAKEWORD_MIC_SKIP_MS: ${WAKEWORD_MIC_SKIP_MS:-120}
-      # External LLM only (NO local edge-llm on RK3576). Leave LLM_BASE_URL empty
-      # to start cleanly with fixed chat fallback while arm actions stay active.
-      LLM_BACKEND: ${LLM_BACKEND:-openai_compat}
+      # Action-only default (contract v1.3): NoopLLM, zero LLM traffic.
+      # External LLM is optional: set DIALOGUE_ENABLED=true, LLM_BACKEND=openai_compat,
+      # and LLM_BASE_URL=... to enable chat (NO local edge-llm on RK3576).
+      DIALOGUE_ENABLED: ${DIALOGUE_ENABLED:-false}
+      LLM_BACKEND: ${LLM_BACKEND:-noop}
       LLM_BASE_URL: ${LLM_BASE_URL:-}
       LLM_API_KEY: ${LLM_API_KEY:-EMPTY}
       LLM_MODEL: ${LLM_MODEL:-qwen3.5-flash}

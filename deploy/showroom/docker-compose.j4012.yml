@@ -1,20 +1,20 @@
-# Universal Showroom Director — Jetson Orin NX / reComputer J4012 (preferred tier).
+# Universal Showroom Director — Jetson Orin NX / reComputer J4012 (contract v1.3).
+#
+# First-field default: J4012 + Wired Reachy Mini (Mode B2) + Arm, Action-Only
+# (`dialogue_enabled: false`, NO local edge-llm service in this compose).
 #
 # Services:
 #   profile-init — resolves (LANGUAGE, orin_nx_v091) -> OVS speech profile
 #   speech       — OpenVoiceStream GPU TensorRT ASR + TTS server (:8621)
-#   llm          — OPTIONAL local edge-llm (:1828, opt-in via --profile local-llm)
 #   director     — showroom_director voice + button app (:18000)
 #
 # External host services (outside this compose, coupled over HTTP only):
 #   arm (:5000, nice -10)               — Love4yzp/rebot-teleop-interact
-#   reachy-mini-daemon (:8000, Mode B)  — local USB (B2) or on wireless Reachy (B1)
+#   reachy-mini-daemon (:8000, Mode B2) — wired USB Reachy Mini on this box
 #
 # Usage:
-#   cp .env.example .env   # fill REBOT_TRIGGER_TOKEN (and OVS_CONTROL_API_KEY if non-loopback)
-#   docker compose -f deploy/showroom/docker-compose.j4012.yml up -d
-#   # With optional local edge-llm on :1828:
-#   docker compose -f deploy/showroom/docker-compose.j4012.yml --profile local-llm up -d
+#   cp deploy/showroom/.env.example deploy/showroom/.env
+#   docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env up -d
 
 services:
   profile-init:
@@ -78,43 +78,6 @@ services:
       retries: 3
       start_period: 120s
 
-  llm:
-    profiles: ["local-llm"]
-    image: ${LLM_IMAGE:-sensecraft-missionpack.seeed.cn/solution/edge-llm-chat-service:v0.9.1-gdn-mtp-runtime-20260804-v13}
-    container_name: showroom-edge-llm
-    runtime: nvidia
-    privileged: true
-    ipc: host
-    network_mode: host
-    shm_size: 512m
-    environment:
-      EDGELLM_MODEL_PROFILE: qwen35-4b-gdn-mtp
-      EDGELLM_MODEL_NAME: Qwen/Qwen3.5-4B
-      EDGELLM_ENGINE_PROFILE: 8k
-      EDGELLM_ENGINE_DIR: /workspace/models/qwen3.5-4b-gdn-mtp-8k
-      EDGELLM_MAX_INPUT_TOKENS: "8192"
-      EDGELLM_MAX_CONTEXT_TOKENS: "8192"
-      HF_ENDPOINT: ${HF_ENDPOINT:-https://hf-mirror.com}
-      # Port 1828 per showroom contract v1.1 §1 (MANDATORY: :8000 is owned by
-      # reachy-mini-daemon in Mode B2; do NOT use docker-compose.jetson-rebot.yml's
-      # default EDGE_LLM_HOST_PORT=8000 or it will collide with Reachy).
-      PORT: "1828"
-      WARMUP_TIMEOUT: "300"
-      WARMUP_INFERENCE_TIMEOUT: "300"
-    volumes:
-      - showroom-edge-llm-models:/workspace/models
-      - /usr/local/cuda/lib64:/host-cuda:ro
-      - /usr/local/cuda/targets/aarch64-linux/lib:/host-cudla:ro
-      - /usr/lib/aarch64-linux-gnu/nvidia:/host-nvidia-libs:ro
-      - /lib/aarch64-linux-gnu:/host-libs:ro
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:1828/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 300s
-
   director:
     # Build from repo root (pure Debian arm64 + Python/PortAudio/ONNX, works on
     # both J4012 and RK3576):
@@ -159,8 +122,12 @@ services:
       WAKEWORD_PHRASE: ${WAKEWORD_PHRASE:-你好小智}
       WAKEWORD_THRESHOLD: ${WAKEWORD_THRESHOLD:-0.25}
       WAKEWORD_MIC_SKIP_MS: ${WAKEWORD_MIC_SKIP_MS:-120}
-      LLM_BACKEND: ${LLM_BACKEND:-openai_compat}
-      LLM_BASE_URL: ${LLM_BASE_URL:-http://127.0.0.1:1828/v1}
+      # Action-only default (contract v1.3): NoopLLM, zero LLM traffic.
+      # To opt into external dialogue later, set DIALOGUE_ENABLED=true,
+      # LLM_BACKEND=openai_compat, and LLM_BASE_URL=http://<host>:1828/v1 (never :8000).
+      DIALOGUE_ENABLED: ${DIALOGUE_ENABLED:-false}
+      LLM_BACKEND: ${LLM_BACKEND:-noop}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
       LLM_API_KEY: ${LLM_API_KEY:-EMPTY}
       LLM_MODEL: ${LLM_MODEL:-Qwen/Qwen3.5-4B}
     restart: unless-stopped
@@ -168,6 +135,5 @@ services:
 volumes:
   showroom-resolved-profile:
   showroom-speech-models:
-  showroom-edge-llm-models:
   showroom-voice-data:
   showroom-agent-state:

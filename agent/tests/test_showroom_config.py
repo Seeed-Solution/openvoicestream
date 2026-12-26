@@ -224,12 +224,18 @@ def test_B20_yaml_validation_all_failure_paths() -> None:
         lambda r: r["replies"].__setitem__("ARM_BUSY", ""), match="non-empty"
     )
 
-    # 10. Reachy invalid transport / invalid bool / bad url
+    # 10. Reachy invalid transport / invalid bool / bad url / bad dialogue_enabled
     _mutate_and_expect_error(
         lambda r: r["reachy"].__setitem__("transport", "bluetooth"), match="wired.*wireless"
     )
     _mutate_and_expect_error(
         lambda r: r["reachy"].__setitem__("enabled", "maybe"), match="boolean"
+    )
+    _mutate_and_expect_error(
+        lambda r: r.__setitem__("dialogue_enabled", "maybe"), match="boolean"
+    )
+    _mutate_and_expect_error(
+        lambda r: r["replies"].__setitem__("action_only_hint", "   "), match="non-empty"
     )
     _mutate_and_expect_error(
         lambda r: r["reachy"].update({"enabled": True, "base_url": "not-a-url"}),
@@ -285,8 +291,15 @@ def test_B22_all_scenario_configs_construct_app(
     monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
     monkeypatch.setenv("WAKEWORD_BACKEND", "disabled")
 
+    from ovs_agent.llm.noop import NoopLLM
+    from ovs_agent.plugins.llm_availability import LLMAvailabilityPlugin
+
     cfg = load_config(config_path)
     app = ShowroomDirectorApp(cfg)
+    assert app.showroom_config.dialogue_enabled is False
+    assert isinstance(app.llm, NoopLLM)
+    assert app.config.llm_availability_enabled is False
+    assert not any(isinstance(p, LLMAvailabilityPlugin) for p in app.plugins)
     assert app.showroom_config.reachy.enabled is expect_reachy
     assert app.showroom_config.reachy.transport == expect_transport
     assert (app.reachy_plugin is not None) is expect_reachy
@@ -368,10 +381,10 @@ async def test_B21_mode_a_zero_reachy_requests(monkeypatch: pytest.MonkeyPatch) 
         await arm_runner.cleanup()
 
 
-# ── B40: 两档 compose config 校验通过；RK3576 为 rk3576-default、无 edge-llm、无外部 LLM 可启动 ──
+# ── B40: 两档 compose config 校验通过；J4012+B2 无 edge-llm；RK3576 为 rk3576-default、无 edge-llm ──
 
 def test_B40_compose_files_valid_j4012_and_rk3576(monkeypatch: pytest.MonkeyPatch) -> None:
-    """B40 (v1.2): J4012 与 RK3576 两档 compose 均通过 config 校验；RK3576 用 rk3576-default、无 edge-llm、无外部 LLM 也可启动。"""
+    """B40 (v1.3): J4012 与 RK3576 两档 compose 均通过 config 校验；均无 edge-llm，默认 B2 + 仅动作模式。"""
     from ovs_agent.llm.noop import NoopLLM
 
     j4012_path = DEPLOY_DIR / "docker-compose.j4012.yml"
@@ -383,31 +396,34 @@ def test_B40_compose_files_valid_j4012_and_rk3576(monkeypatch: pytest.MonkeyPatc
     assert j4012_path.is_file()
     assert rk_base_path.is_file()
     assert rk3576_override_path.is_file()
-    assert not r2100_removed_path.exists(), "R2100 compose must be removed per contract v1.2"
+    assert not r2100_removed_path.exists(), "R2100 compose must be removed per contract v1.2+"
     assert env_example.is_file()
 
     j4012_raw = yaml.safe_load(j4012_path.read_text(encoding="utf-8"))
     rk3576_raw = yaml.safe_load(rk3576_override_path.read_text(encoding="utf-8"))
 
-    # RK3576 override: NO local edge-llm / minicpm5 service; B2 default; empty external LLM default
+    # J4012 (v1.3 first-field default): NO edge-llm service, B2 + action-only default
+    j4012_services = j4012_raw["services"]
+    assert set(j4012_services.keys()) == {"profile-init", "speech", "director"}
+    assert "llm" not in j4012_services
+    assert all("edge-llm-chat-service" not in str(v) for v in j4012_services.values())
+    assert j4012_services["director"]["environment"]["OVS_AGENT_SERVER_LOOP"] == "0"
+    assert j4012_services["director"]["environment"]["DIALOGUE_ENABLED"] == "${DIALOGUE_ENABLED:-false}"
+    assert j4012_services["director"]["environment"]["LLM_BACKEND"] == "${LLM_BACKEND:-noop}"
+    assert any("mode-b2.yaml" in str(x) for x in j4012_services["director"]["command"])
+
+    # RK3576 override: NO local edge-llm / minicpm5 service; B2 + action-only default
     rk_services = rk3576_raw["services"]
     assert "llm" not in rk_services
     assert all("edge-llm" not in str(v) and "minicpm5" not in str(v) for v in rk_services.values())
     assert rk_services["director"]["environment"]["OVS_AGENT_SERVER_LOOP"] == "0"
+    assert rk_services["director"]["environment"]["DIALOGUE_ENABLED"] == "${DIALOGUE_ENABLED:-false}"
+    assert rk_services["director"]["environment"]["LLM_BACKEND"] == "${LLM_BACKEND:-noop}"
     assert rk_services["director"]["environment"]["LLM_BASE_URL"] == "${LLM_BASE_URL:-}"
     assert any("mode-b2.yaml" in str(x) for x in rk_services["director"]["command"])
 
-    # J4012: optional local-llm strictly on port 1828 (NOT 8000, owned by Reachy), B2 default
-    j4012_services = j4012_raw["services"]
-    assert j4012_services["llm"]["profiles"] == ["local-llm"]
-    assert str(j4012_services["llm"]["environment"]["PORT"]) == "1828"
-    assert j4012_services["director"]["environment"]["OVS_AGENT_SERVER_LOOP"] == "0"
-    assert any("mode-b2.yaml" in str(x) for x in j4012_services["director"]["command"])
-    assert "1828" in j4012_services["director"]["environment"]["LLM_BASE_URL"]
-    assert ":8000" not in j4012_services["director"]["environment"]["LLM_BASE_URL"]
-
-    # Verify unconfigured external LLM (empty LLM_BASE_URL, RK3576 default) constructs cleanly!
-    monkeypatch.setenv("REBOT_TRIGGER_TOKEN", "rk3576-tok")
+    # Verify action-only default (no LLM configured) constructs cleanly!
+    monkeypatch.setenv("REBOT_TRIGGER_TOKEN", "showroom-tok")
     monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
     monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
     monkeypatch.setenv("WAKEWORD_BACKEND", "disabled")
@@ -415,18 +431,18 @@ def test_B40_compose_files_valid_j4012_and_rk3576(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("LLM_API_KEY", "")
     cfg_no_llm = load_config(DEPLOY_DIR / "mode-b2.yaml")
     app_no_llm = ShowroomDirectorApp(cfg_no_llm)
+    assert app_no_llm.showroom_config.dialogue_enabled is False
     assert isinstance(app_no_llm.llm, NoopLLM)
     assert app_no_llm.config.llm_availability_enabled is False
 
-    # Verify docker compose config passes and inspect merged RK3576 output when docker CLI is available.
+    # Verify docker compose config passes and inspect merged outputs when docker CLI is available.
     docker_bin = shutil.which("docker")
     if docker_bin is not None:
-        for cmd in (
-            [docker_bin, "compose", "-f", str(j4012_path), "--env-file", str(env_example), "config", "-q"],
-            [docker_bin, "compose", "-f", str(j4012_path), "--profile", "local-llm", "--env-file", str(env_example), "config", "-q"],
-        ):
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            assert proc.returncode == 0, f"{cmd} failed: {proc.stderr}"
+        j_cmd = [docker_bin, "compose", "-f", str(j4012_path), "--env-file", str(env_example), "config"]
+        j_proc = subprocess.run(j_cmd, capture_output=True, text=True, check=False)
+        assert j_proc.returncode == 0, f"{j_cmd} failed: {j_proc.stderr}"
+        j_merged = yaml.safe_load(j_proc.stdout)
+        assert set(j_merged["services"].keys()) == {"profile-init", "speech", "director"}
 
         rk_cmd = [
             docker_bin,
@@ -450,6 +466,8 @@ def test_B40_compose_files_valid_j4012_and_rk3576(monkeypatch: pytest.MonkeyPatc
         assert speech["environment"]["OVS_PROFILE_DEFAULT"] == "rk3576-default"
         assert int(speech["mem_limit"]) == 5000 * 1024 * 1024
         director = merged_services["director"]
+        assert director["environment"]["DIALOGUE_ENABLED"] == "false"
+        assert director["environment"]["LLM_BACKEND"] == "noop"
         assert director["environment"]["LLM_BASE_URL"] == ""
         config_mount = next(v for v in director["volumes"] if v["target"] == "/opt/voice/config")
         assert Path(config_mount["source"]).resolve() == DEPLOY_DIR.resolve()

@@ -26,11 +26,12 @@ playback_drain_timeout_s: 15.0
 server_loop: false
 tools_enabled: false
 
-llm_backend: "${LLM_BACKEND:-openai_compat}"
-llm_base_url: "${LLM_BASE_URL:-http://127.0.0.1:1828/v1}"
+llm_backend: "${LLM_BACKEND:-noop}"
+llm_base_url: "${LLM_BASE_URL:-}"
 llm_api_key: "${LLM_API_KEY:-EMPTY}"
 llm_model: "${LLM_MODEL:-Qwen/Qwen3.5-4B}"
 llm_enable_thinking: false
+llm_availability_enabled: false
 
 system_prompt: "${SYSTEM_PROMPT:-你是展厅语音助手。回答简短自然，一两句话即可，不要使用列表或Markdown。不要宣称你已经触发了机械臂动作。}"
 
@@ -77,6 +78,7 @@ metadata:
       timeout_s: 10
     cooldown_s: "${WAKEWORD_COOLDOWN_S:-2.0}"
   showroom:
+    dialogue_enabled: "${DIALOGUE_ENABLED:-false}"
     arm:
       # Override REBOT_BASE_URL with main box LAN IP (e.g. http://<box-ip>:5000).
       base_url: "${REBOT_BASE_URL:-http://127.0.0.1:5000}"
@@ -97,6 +99,7 @@ metadata:
       ARM_IN_TELEOP: "机械臂正在遥操作模式中，请先切回待机。"
       ARM_OFFLINE: "机械臂目前离线，暂时无法演示。"
       ARM_ESTOP: "机械臂处于急停状态，请现场确认安全后再解除。"
+      action_only_hint: "我可以跳舞，也可以举起来，直接跟我说就行。"
       unknown: "机械臂暂时没有开始动作，请稍后再试。"
     reachy:
       enabled: true
