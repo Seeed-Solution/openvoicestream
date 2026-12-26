@@ -18,14 +18,14 @@
 #   - External LLM is optional: leaving LLM_BASE_URL empty starts cleanly in
 #     noop-LLM fallback mode while deterministic arm actions continue working.
 #   - Memory cap rationale: base `deploy/docker-compose.rk.yml` sets `mem_limit: 7500m`
-#     on an 8 GB board, which leaves <500 MB for host OS + arm (:5000) +
+#     on an 8 GB board, which leaves <500 MB for host OS + arm container (:5000) +
 #     reachy-mini-daemon (:8000) + director (:18000). Live measurement on
 #     `cat-remote` (RK3576 8 GB, 0 swap, docs/perf/minicpm5-2b-edge-llm-evaluation-20261224.md
 #     §5B/§5C Baseline A) showed OS + active `openvoicestream` (`rk3576-default`)
 #     keeps 3,877–3,929 MB MemAvailable (~4.0 GB total used). Capping `speech` at
 #     5000m (overridable via RK3576_SPEECH_MEM_LIMIT) gives ~1.5–2.0 GB headroom
-#     above observed speech usage while reserving ~3 GB for host services +
-#     director; full 4-service co-residency still requires real-board D2 soak.
+#     above observed speech usage while reserving ~3 GB for OS + arm container +
+#     reachy-mini-daemon + director; full 4-service co-residency still requires real-board D2 soak.
 
 services:
   speech:

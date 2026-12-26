@@ -12,7 +12,7 @@
 
 | 端口 | 服务 | 运行方式 | 说明 |
 |---|---|---|---|
-| `5000` | `arm` (`rebot-teleop-interact`) | 宿主机（`nice -10`） | 机械臂控制服务，开启鉴权（`REBOT_REQUIRE_AUTH=1`） |
+| `5000` | `arm` (`rebot-teleop-interact`) | Docker（`host` 网络，`nice -10`） | 由 arm 仓 `docker-compose.yml` + `docker-compose.showroom.yml` 启动，内置鉴权与 `MASTER_PORT=none` |
 | `8000` | `reachy-mini-daemon` | 宿主机（有线 USB，开启媒体管道） | Reachy Mini 守护进程（**:8000 专供 Reachy，严禁被任何其它服务占用**） |
 | `8621` | `speech`（OVS 语音服务） | Docker (`host` 网络) | GPU TensorRT ASR + Matcha TTS（不含 `edge-llm`） |
 | `18000` | `director`（`showroom_director`） | Docker (`host` 网络) | 确定性语音路由 + 按钮入口；默认 `dialogue_enabled: false` + `NoopLLM`，零 LLM 请求 |
@@ -20,40 +20,48 @@
 > 仅动作模式与路由/防自触发规则：
 > - **零 LLM 请求**：`dialogue_enabled: false` 时强制使用 `NoopLLM` 并关闭 `LLMAvailabilityPlugin`，启动时和运行期均对 `:1828` 零连接、零 warmup、零可用性探测。
 > - **动作路由（白名单整句匹配）**：规整并剥唤醒词后，整句须完整匹配 `[礼貌/祈使前缀]* + [可选对象] + 配置短语 + [语气/礼貌后缀]*`（无任何剩余字）才触发；抬举类可选对象通过 YAML 中 `actions.<key>.objects` 配置（如 `lift.objects: [把机械臂, 把手臂, 把它, 把盒子, 把箱子, 把东西]`）。
-> - **停止路由（宽松安全匹配 + 快速通道）**：剔除已知非停止复合词（如「停车/停电/停留/停顿/停不下/不停/别停/不要停/暂停营业」）后，中文剩余文本只要含「停」即判停；同时覆盖「别转了/关掉/不许动/放下来/别跳/不要跳/不要举/别动…」、否定+动作短语（「不要跳舞」「别举起来」）以及英文整词边界 `stop`/`halt`（`please stop` 判停，`nonstop`/`stopwatch` 不误停）；`on_user_utterance` 广播阶段即对停止词异步下发去重后的机械臂停止，即使 `slv.abort` 挂起也在 0.5 s 内直达机械臂。
-> - **休眠超时与语音停止注意（`sleep_timeout_s`）**：在 `wake_word` 模式下，`ovs_agent` 代码默认 `sleep_timeout_s: 30.0` 秒（见 `agent/ovs_agent/config.py` 与 `agent/ovs_agent/app_base.py` `_reset_sleep_timer`）。会话超时进入休眠（`SLEEPING`）后，麦克风仅监听唤醒词，访客直接说「停」「停下」不会进入 ASR，**必须先说唤醒词再说停**（如「你好小智，停下」）；而 HTTP 停止按钮（`POST /api/showroom/stop`）在休眠态也直接生效、不先等唤醒。**展厅建议**：将 `sleep_timeout_s` 设为**长于最长机械臂动作总时长**（含起始回零 + 过渡 + 动作 + 结束回零）并留安全余量，建议 **`90`–`120` 秒**（本展厅场景 YAML 默认 `sleep_timeout_s: "${SLEEP_TIMEOUT_S:-90}"`，可在 `.env` 通过 `SLEEP_TIMEOUT_S` 按实测最长动作时长调大）。
+> - **停止路由（宽松安全匹配 + 快速通道）**：剔除已知非停止复合词（如「停车/停电/停留/停顿/停不下/不停/别停/不要停/暂停营业」）后，中文剩余文本只要含「停」即判停；同时覆盖「别转了/关掉/不许动/放下来/别跳/不要跳/不要举/别动…」、否定+动作短语（「不要跳舞」「别举起来」）以及英文整词边界 `stop`/`halt`（`please stop` 判停，`nonstop`/`stopwatch` 不误停）；`on_user_utterance` 广播阶段即对停止词异步下发机械臂停止（仅在途合并、失败补发、绝不吞掉后续停止），即使 `slv.abort` 挂起也在 0.5 s 内直达机械臂。
 > - **防自触发校验**：所有固定话术（开始语、提示语及全部 `replies`）启动时均校验不得包含任何动作短语（如 `lift.start` 为「好，看我的。」、`action_only_hint` 为「想看表演，请照着提示牌上的话跟我说。」），防止扬声器播报被麦克风收回后自触发。
 > - **仅动作提示节流**：疑问/叙述或未命中话语不进对话，改播 `replies.action_only_hint`，**每次唤醒最多提示一次**，同一唤醒周期内后续未命中保持安静。
 
 ---
 
-## 2. 首场从零启动步骤（J4012 + B2 + 仅动作模式，按现场顺序执行）
+## 2. 首场从零启动步骤（J4012 + B2 + 仅动作模式，严格按顺序执行）
 
-### 第 1 步：硬件接线、清场与独立声卡确认（上电前）
+### 第 1 步：硬件接线、清场与宿主机声卡初查（上电前）
 
 1. **物理急停就位**：独立硬件急停开关接在机械臂 24 V 供电回路且触手可及；清空机械臂下方与运动包络内的所有杂物（断 24 V 时重力关节下坠，回零与过渡段无碰撞检测）。
 2. **连接机械臂从臂**：USB 串口接入 J4012，记录稳定路径 `/dev/serial/by-id/...`（不要用会漂移的 `/dev/ttyUSB*`）。
 3. **连接有线 Reachy Mini**：USB 接入 J4012，确认 USB 权限 udev 规则（`1a86:55d3` 与 `38fb:1001`，见官方 `pollen-robotics/reachy_mini` `docs/source/SDK/installation.md`）。
-4. **连接独立 USB 麦克风与扬声器（如 XVF3800）并列出设备**：
+4. **连接独立 USB 麦克风与扬声器（如 XVF3800）并在宿主机列出 ALSA 设备**：
    ```bash
-   # 宿主机查看 ALSA 录音与播放设备列表
    arecord -l
    aplay -l
    ```
-   待第 2 步镜像建好后，也可直接查看容器内 PortAudio 识别到的完整设备名与编号：
-   ```bash
-   docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env \
-     run --rm --no-deps director \
-     python3 -c "import sounddevice as sd; print(sd.query_devices())"
-   ```
    > **为什么必须在 `.env` 中固定独立声卡，不能依赖 `auto`？**
-   > `reachy-mini-daemon` 开启人脸追踪时必须启用媒体管道（不能加 `--no-media`），会独占 Reachy Mini 自带的摄像头与 USB 声卡。若 `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE` 留在 `auto`，PortAudio 可能选中 Reachy 的声卡，导致 `Device or resource busy`、打开录音/播报失败，或与 daemon 争抢音频设备导致语音中断或人脸追踪异常。请在 `.env` 中明确写入独立麦阵/喇叭的设备名（如 `AUDIO_INPUT_DEVICE=reSpeaker`、`AUDIO_OUTPUT_DEVICE=<独立扬声器名称>`）。
+   > `reachy-mini-daemon` 开启人脸追踪时必须启用媒体管道（不能加 `--no-media`），会独占 Reachy Mini 自带的摄像头与 USB 声卡。若 `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE` 留在 `auto`，PortAudio 可能选中 Reachy 的声卡，导致 `Device or resource busy`、录音/播报打开失败或与 daemon 冲突。
 
-### 第 2 步：在 J4012 上本地构建含 `showroom_director` 的 Agent 镜像（关键，开测前必做）
+### 第 2 步：创建并填写 `deploy/showroom/.env`（须在第一条 `docker compose` 命令之前完成）
+
+```bash
+cp deploy/showroom/.env.example deploy/showroom/.env
+```
+编辑 `deploy/showroom/.env`（**严禁把真实 token 写进 YAML、compose 或提交到 git**），确认以下关键项：
+- `REBOT_TRIGGER_TOKEN=<与 arm 仓一致的随机强触发 token>`（**必须替换 `replace-with-...` 占位符**，否则 `director` 启动拒绝运行）
+- `OVS_CONTROL_API_KEY=<随机强密钥>`（当 `OVS_DEBUG_DASHBOARD_BIND` 设为 `0.0.0.0` 等非回环地址时，未设置或仍为 `replace-with-...` 占位符都会被启动拒绝）
+- `AGENT_IMAGE=ovs-agent:showroom-director`（本地构建镜像名）
+- `SHOWROOM_CONFIG=mode-b2.yaml`（首场默认 B2）
+- `DIALOGUE_ENABLED=false`、`LLM_BACKEND=noop`、`LLM_BASE_URL=`（默认仅动作模式，零 LLM）
+- `OVS_AUTO_DOWNLOAD_ARTIFACTS=1`（**首次启动必须联网**以填充全新 `showroom-speech-models` 卷；离线预置见第 6 步）
+- `SLEEP_TIMEOUT_S=90`（建议设 `90`–`120` 秒，须长于最长动作总时长；详见 §6 安全须知）
+- `ARM_AZIMUTH_DEG=<Reachy 看向机械臂的方位角，度>`
+- `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE`：先按第 1 步记下设备名填入，待第 3 步构建完成后可在容器内用 `sounddevice` 进一步核实并固定。
+
+### 第 3 步：在 J4012 上本地构建 `director` 镜像并核实 PortAudio 独立声卡名
 
 仓库已发布镜像 `sensecraft-missionpack.seeed.cn/solution/ovs-agent:voiceagent-20260921-bargein.4` **不含** `showroom_director` 与按钮路由扩展点，且不存在预推送的 `ovs-agent:showroom-director` 远端镜像。`docker-compose.j4012.yml` 已为 `director` 配置好本地 `build:`（context 为仓库根目录，Dockerfile 为 `deploy/docker/Dockerfile.rk.agent`，纯 Debian arm64 + Python + PortAudio + torch-free `silero-vad` + `sherpa-onnx` KWS + `alsa-utils`，不含任何 RKNN/CUDA 依赖；注意 `agent/Dockerfile` 未安装 `silero-vad`，无法满足 `client_vad_backend: silero`）。
 
-在仓库根目录执行构建（**不要 push 镜像**）：
+在 `openvoicestream` 仓库根目录执行（**不要 push 镜像**）：
 ```bash
 # 推荐：直接通过 compose 构建并打上本地镜像名 ovs-agent:showroom-director
 docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env build director
@@ -67,21 +75,29 @@ docker save ovs-agent:showroom-director | gzip -1 > ovs-agent-showroom-director.
 # 在目标 J4012 导入：
 gunzip -c ovs-agent-showroom-director.tar.gz | docker load
 ```
+构建完成后，列出容器内 PortAudio 识别到的完整设备名并核实回填至 `deploy/showroom/.env` 的 `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE`（如 `reSpeaker` 等独立声卡，**勿选 Reachy 声卡**）：
+```bash
+docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env \
+  run --rm --no-deps director \
+  python3 -c "import sounddevice as sd; print(sd.query_devices())"
+```
 
-### 第 3 步：启动宿主机机械臂服务（`:5000`）
+### 第 4 步：启动机械臂服务（`:5000`，Docker 覆盖文件）
 
-在 `rebot-teleop-interact` 侧启动机械臂服务：
-- 以 `nice -10` 运行；
-- 固定 `SLAVE_PORT=/dev/serial/by-id/...`，设置 `MASTER_PORT=none`；
-- 关闭开机自动循环播放（否则触发永远返回 `ARM_BUSY`）；
-- 开启鉴权：`REBOT_REQUIRE_AUTH=1`，设置互不相等的 `REBOT_ADMIN_TOKEN` 与 `REBOT_TRIGGER_TOKEN`；
-- 确认动作库已配 `dance`、`lift` 两个 key，并通过 `scripts/check_showcase_actions.py` 校验；
-- 健康检查：
-  ```bash
-  curl -fsS http://127.0.0.1:5000/api/health
-  ```
+在 `rebot-teleop-interact` 仓库中：
+1. 先按该仓库 README「展厅」一节完成前置准备：录制 `dance`、`lift` 动作并设置对应 `key`，通过 `scripts/check_showcase_actions.py` 校验，并在其 `.env` 中配置 `SLAVE_PORT=/dev/serial/by-id/...` 与互不相等的 `REBOT_ADMIN_TOKEN`、`REBOT_TRIGGER_TOKEN`（`REBOT_TRIGGER_TOKEN` 须与第 2 步一致）。
+2. 使用 arm 仓展厅覆盖文件启动（已内置 `nice -10`、鉴权、`MASTER_PORT=none`、关闭开机自动循环播放）：
+   ```bash
+   docker compose --env-file .env \
+     -f deploy/docker-compose.yml \
+     -f deploy/docker-compose.showroom.yml up -d
+   ```
+3. 健康检查：
+   ```bash
+   curl -fsS http://127.0.0.1:5000/api/health
+   ```
 
-### 第 4 步：启动宿主机有线 `reachy-mini-daemon`（`:8000`）并唤醒电机（启动 `director` 前必做）
+### 第 5 步：启动宿主机有线 `reachy-mini-daemon`（`:8000`）并唤醒电机（启动 `director` 前必做）
 
 1. 在宿主机启动 `reachy-mini-daemon`（**保持媒体管道开启，严禁加 `--no-media`**，确认 `:8000` 未被任何其它进程占用）。
 2. 启动后端并唤醒电机（参考 `demo.py` 的 `_ensure_backend` / `_ensure_motors`，避免 daemon 以 `--no-wake-up-on-start` 启动后电机处于卸力状态）：
@@ -101,23 +117,9 @@ gunzip -c ovs-agent-showroom-director.tar.gz | docker load
    curl -fsS http://127.0.0.1:8000/api/motors/status
    ```
 
-### 第 5 步：准备 `.env`（严禁把 token 写进 YAML 或 compose）
-
-```bash
-cp deploy/showroom/.env.example deploy/showroom/.env
-```
-编辑 `deploy/showroom/.env`，确认以下关键项：
-- `AGENT_IMAGE=ovs-agent:showroom-director`（本地构建的镜像名）
-- `SHOWROOM_CONFIG=mode-b2.yaml`（默认 B2）
-- `DIALOGUE_ENABLED=false`、`LLM_BACKEND=noop`、`LLM_BASE_URL=`（默认仅动作模式，零 LLM）
-- `AUDIO_INPUT_DEVICE=<独立 USB 麦克风设备名>`、`AUDIO_OUTPUT_DEVICE=<独立扬声器设备名>`（按第 1 步结果固定，勿选 Reachy 声卡）
-- `OVS_AUTO_DOWNLOAD_ARTIFACTS=1`（**首次启动必须联网**以填充全新的 `showroom-speech-models` 卷；离线交付方法见下文第 6 步）
-- `REBOT_TRIGGER_TOKEN=<触发专用 token>`
-- `ARM_AZIMUTH_DEG=<Reachy 看向机械臂的方位角，度>`
-- 如需局域网侧屏/按钮访问 `:18000`：设置 `OVS_DEBUG_DASHBOARD_BIND=0.0.0.0` **并设置** `OVS_CONTROL_API_KEY=<随机强密钥>`（非回环且缺 key 会拒绝启动）
-
 ### 第 6 步：校验并启动 J4012 Compose（不含 `edge-llm`）
 
+在 `openvoicestream` 仓库根目录执行：
 ```bash
 docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env config -q
 docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env up -d
@@ -138,8 +140,9 @@ docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/sho
 ### 第 7 步：上电冒烟与受监护首次验证
 
 1. 语音服务健康检查：`curl -fsS http://127.0.0.1:8621/readyz`
-2. 验证按钮停止（任何会话状态含休眠下应返回 200 且不触发唤醒）：
+2. 先将 `deploy/showroom/.env` 导入当前 shell，再验证按钮停止（任何会话状态含休眠下应返回 200 且不触发唤醒）：
    ```bash
+   set -a && source deploy/showroom/.env && set +a
    curl -fsS -X POST http://127.0.0.1:18000/api/showroom/stop \
      -H "Authorization: Bearer ${OVS_CONTROL_API_KEY}"
    ```
@@ -159,7 +162,7 @@ docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/sho
 
 ## 4. 备选盒子：RK3576（8 GB）部署说明（基于 `deploy/docker-compose.rk.yml` 覆盖）
 
-RK3576 档不改动原 `deploy/docker-compose.rk.yml`，通过多文件覆盖组合 `deploy/showroom/docker-compose.rk3576.yml`（默认同样为 B2 + 仅动作模式，无本地 LLM）：
+RK3576 档不改动原 `deploy/docker-compose.rk.yml`，通过多文件覆盖组合 `deploy/showroom/docker-compose.rk3576.yml`（默认同样为 B2 + 仅动作模式，无本地 LLM；请先按 §2 第 2 步建好 `deploy/showroom/.env`）：
 
 1. **宿主机前置条件**：
    - 宿主机存在 `/opt/rknn-matmul-parallel`（或通过 `RKNN_MATMUL_PARALLEL_DIR` 指定）与 RKNN NPU 设备（`/dev/rknpu`）；`speech` 为 `privileged: true` 并挂载 `/dev`。
@@ -170,7 +173,7 @@ RK3576 档不改动原 `deploy/docker-compose.rk.yml`，通过多文件覆盖组
        --env-file deploy/showroom/.env build director
      ```
 2. **内存上限与风险**：
-   - 原 `deploy/docker-compose.rk.yml` 设 `mem_limit: 7500m`。根据 `docs/perf/minicpm5-2b-edge-llm-evaluation-20261224.md`（§5B/§5C `cat-remote` RK3576 8 GB 无 swap 实测 Baseline A），系统 + 活跃 `openvoicestream` 剩余 `MemAvailable` `3,877–3,929 MB`（合计约 `4.0 GB`）。覆盖文件将 `speech` 设为 `RK3576_SPEECH_MEM_LIMIT=5000m`、`director` 设为 `768m`，为宿主机 OS + `arm` + `reachy-mini-daemon` 预留约 `3 GB`；四服务同时长跑仍须通过 **D2** 30 min 压测确认无 OOM。
+   - 原 `deploy/docker-compose.rk.yml` 设 `mem_limit: 7500m`。根据 `docs/perf/minicpm5-2b-edge-llm-evaluation-20261224.md`（§5B/§5C `cat-remote` RK3576 8 GB 无 swap 实测 Baseline A），系统 + 活跃 `openvoicestream` 剩余 `MemAvailable` `3,877–3,929 MB`（合计约 `4.0 GB`）。覆盖文件将 `speech` 设为 `RK3576_SPEECH_MEM_LIMIT=5000m`、`director` 设为 `768m`，为宿主机 OS + arm 容器 + `reachy-mini-daemon` 预留约 `3 GB`；四服务同时长跑仍须通过 **D2** 30 min 压测确认无 OOM。
 3. **离线预置模型（D3）**：
    - 首次联网默认 `RK_ARTIFACT_AUTO_DOWNLOAD=1` 拉取 `rk3576-multilang-2026-05-17` 到 `rk-asr-models` / `rk-tts-models`；离线交付时预置两卷数据并对照 `deploy/artifacts/rk_manifest.json` 核验后，设 `RK_ARTIFACT_AUTO_DOWNLOAD=0`。
 4. **`reachy-mini-daemon` 在 RK3576 上未验证（D5）**：
@@ -202,8 +205,12 @@ RK3576 档不改动原 `deploy/docker-compose.rk.yml`，通过多文件覆盖组
 
 ## 6. 现场安全须知与未验证提示（契约 v1.5 §9）
 
-- 语音停止与网页/实体 HTTP 按钮**都不是急停**，现场必须有独立物理急停。
-- `wake_word` 模式下会话超过 `sleep_timeout_s`（代码默认 `30.0` 秒，展厅建议设为 `90`–`120` 秒以长于最长动作总时长）进入休眠后，访客需先说唤醒词再说停（如「你好小智，停下」），或按 HTTP 停止按钮 / 物理急停。
+- **语音停止与 HTTP 按钮都不是急停**：现场必须配备独立物理急停开关并触手可及。
+- **休眠超时（`sleep_timeout_s`）与兜底停止**：
+  - `ovs_agent` 代码默认空闲自动休眠时长为 **`sleep_timeout_s: 30.0` 秒**（见 `agent/ovs_agent/config.py` 与 `agent/ovs_agent/app_base.py` `_reset_sleep_timer`，在 `wake_word` 模式下生效）。
+  - 一旦进入休眠（`SLEEPING`），麦克风仅监听唤醒词，访客**只喊「停」「停下」不会被 ASR 识别**，必须先说唤醒词再说停（例如「你好小智，停下」）。
+  - **兜底手段**：现场人员应随时可用 **HTTP 按钮停止**（`POST /api/showroom/stop`，休眠态也直接生效、不先等唤醒），遇到危险立即按**物理急停**。
+  - **展厅配置调大理由**：本展厅所有场景 YAML 将 `sleep_timeout_s` 调大为 `${SLEEP_TIMEOUT_S:-90}`（建议按现场录制的最长动作总时长设 **`90`–`120` 秒**），确保空闲休眠倒计时**长于最长机械臂动作总时长**（起始回零 + 过渡 + 动作 + 结束回零），防止机械臂仍在运动时语音助手提前进入休眠、导致访客无法直接语音叫停。
 - 切断 24 V 时重力关节会下坠；回零和过渡路径是关节空间直接插值、无碰撞检测，触发前必须人工清场。
 - 停止后机械臂**带力矩就地保持当前姿态，不会自动回零**（下次触发自动先回零）。
 - **真机未验证**：门禁 **D1–D5**（D5 仅 RK3576）尚未在真机执行，正式布展前必须逐项验证。
