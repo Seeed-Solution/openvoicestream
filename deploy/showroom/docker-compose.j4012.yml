@@ -116,7 +116,12 @@ services:
       start_period: 300s
 
   director:
-    image: ${AGENT_IMAGE:-sensecraft-missionpack.seeed.cn/solution/ovs-agent:showroom-director}
+    # Build from repo root (pure Debian arm64 + Python/PortAudio/ONNX, works on
+    # both J4012 and RK3576):
+    #   docker build -f deploy/docker/Dockerfile.rk.agent -t ovs-agent:showroom-director .
+    # Existing published `ovs-agent:voiceagent-20260921-bargein.4` does NOT
+    # contain showroom_director; see deploy/showroom/README.md.
+    image: ${AGENT_IMAGE:-ovs-agent:showroom-director}
     container_name: showroom-director
     init: true
     network_mode: host

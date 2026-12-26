@@ -1,0 +1,99 @@
+# Universal Showroom Director — Rockchip RK3576 (8 GB) Compose Override (contract v1.2).
+#
+# Overlay on top of the untouched base `deploy/docker-compose.rk.yml`:
+#   docker compose \
+#     -f deploy/docker-compose.rk.yml \
+#     -f deploy/showroom/docker-compose.rk3576.yml \
+#     --env-file deploy/showroom/.env up -d
+#
+# Key invariants (contract v1.2 §1 & acceptance B40):
+#   - Inherits `speech` from `deploy/docker-compose.rk.yml`:
+#       * Image: `${SPEECH_IMAGE:-sensecraft-missionpack.seeed.cn/solution/seeed-local-voice:rk-20261209-asrfix}`
+#         (do NOT roll back to rk-20260803b — see deploy/IMAGE-TAGS.md).
+#       * Profile: `OVS_PROFILE_DEFAULT=rk3576-default` (Qwen3-ASR + Matcha,
+#         zh V2V p50 1020 ms per docs/DEVICE-LANGUAGE-MATRIX.md).
+#       * Host mount `/opt/rknn-matmul-parallel` and privileged `/dev` access.
+#   - NO local edge-llm / MiniCPM5 service (disqualified on RK3576 per
+#     deploy/docker-compose.minicpm5-rk.yml & docs/deploy/minicpm5-local-llm.md).
+#   - External LLM is optional: leaving LLM_BASE_URL empty starts cleanly in
+#     noop-LLM fallback mode while deterministic arm actions continue working.
+#   - Memory cap rationale: base `deploy/docker-compose.rk.yml` sets `mem_limit: 7500m`
+#     on an 8 GB board, which leaves <500 MB for host OS + arm (:5000) +
+#     reachy-mini-daemon (:8000) + director (:18000). Live measurement on
+#     `cat-remote` (RK3576 8 GB, 0 swap, docs/perf/minicpm5-2b-edge-llm-evaluation-20261224.md
+#     §5B/§5C Baseline A) showed OS + active `openvoicestream` (`rk3576-default`)
+#     keeps 3,877–3,929 MB MemAvailable (~4.0 GB total used). Capping `speech` at
+#     5000m (overridable via RK3576_SPEECH_MEM_LIMIT) gives ~1.5–2.0 GB headroom
+#     above observed speech usage while reserving ~3 GB for host services +
+#     director; full 4-service co-residency still requires real-board D2 soak.
+
+services:
+  speech:
+    mem_limit: ${RK3576_SPEECH_MEM_LIMIT:-5000m}
+    memswap_limit: ${RK3576_SPEECH_MEM_LIMIT:-5000m}
+    command:
+      - python3
+      - -m
+      - uvicorn
+      - server.main:app
+      - --host
+      - ${OVS_SPEECH_BIND:-127.0.0.1}
+      - --port
+      - "8621"
+
+  director:
+    # Build from repo root with:
+    #   docker build -f deploy/docker/Dockerfile.rk.agent -t ovs-agent:showroom-director .
+    # Existing published `ovs-agent:voiceagent-20260921-bargein.4` does NOT
+    # contain showroom_director; see deploy/showroom/README.md.
+    image: ${AGENT_IMAGE:-ovs-agent:showroom-director}
+    container_name: showroom-director
+    init: true
+    network_mode: host
+    mem_limit: ${RK3576_DIRECTOR_MEM_LIMIT:-768m}
+    memswap_limit: ${RK3576_DIRECTOR_MEM_LIMIT:-768m}
+    command:
+      - ovs-agent
+      - run
+      - showroom_director
+      - --config
+      - /opt/voice/config/${SHOWROOM_CONFIG:-mode-b2.yaml}
+    depends_on:
+      speech:
+        condition: service_healthy
+    device_cgroup_rules:
+      - "c 116:* rwm"
+    group_add: ["29"]
+    volumes:
+      - /dev/snd:/dev/snd
+      # Resolved relative to base file `deploy/docker-compose.rk.yml` -> `deploy/showroom`.
+      - ./showroom:/opt/voice/config:ro
+      - showroom-agent-state:/var/lib/ovs-agent
+    environment:
+      ASR_LANGUAGE: ${LANGUAGE:-zh}
+      TTS_LANGUAGE: ${LANGUAGE:-zh}
+      OVS_SLV_URL: ${OVS_SLV_URL:-ws://127.0.0.1:8621/v2v/stream}
+      OVS_AGENT_SERVER_LOOP: "0"
+      OVS_DEBUG_DASHBOARD_BIND: ${OVS_DEBUG_DASHBOARD_BIND:-127.0.0.1}
+      OVS_CONTROL_API_KEY: ${OVS_CONTROL_API_KEY:-}
+      REBOT_BASE_URL: ${REBOT_BASE_URL:-http://127.0.0.1:5000}
+      REBOT_TRIGGER_TOKEN: ${REBOT_TRIGGER_TOKEN:?REBOT_TRIGGER_TOKEN must be set}
+      REACHY_BASE_URL: ${REACHY_BASE_URL:-http://127.0.0.1:8000}
+      ARM_AZIMUTH_DEG: ${ARM_AZIMUTH_DEG:-30}
+      AUDIO_INPUT_DEVICE: ${AUDIO_INPUT_DEVICE:-auto}
+      AUDIO_OUTPUT_DEVICE: ${AUDIO_OUTPUT_DEVICE:-auto}
+      PIPELINE_MODE: ${PIPELINE_MODE:-wake_word}
+      WAKEWORD_BACKEND: ${WAKEWORD_BACKEND:-sherpa_onnx}
+      WAKEWORD_PHRASE: ${WAKEWORD_PHRASE:-你好小智}
+      WAKEWORD_THRESHOLD: ${WAKEWORD_THRESHOLD:-0.25}
+      WAKEWORD_MIC_SKIP_MS: ${WAKEWORD_MIC_SKIP_MS:-120}
+      # External LLM only (NO local edge-llm on RK3576). Leave LLM_BASE_URL empty
+      # to start cleanly with fixed chat fallback while arm actions stay active.
+      LLM_BACKEND: ${LLM_BACKEND:-openai_compat}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-EMPTY}
+      LLM_MODEL: ${LLM_MODEL:-qwen3.5-flash}
+    restart: unless-stopped
+
+volumes:
+  showroom-agent-state:

@@ -368,30 +368,34 @@ async def test_B21_mode_a_zero_reachy_requests(monkeypatch: pytest.MonkeyPatch) 
         await arm_runner.cleanup()
 
 
-# ── B40: 两档 compose config 校验通过；R2100 为 2+2 线程、无 edge-llm ────────
+# ── B40: 两档 compose config 校验通过；RK3576 为 rk3576-default、无 edge-llm、无外部 LLM 可启动 ──
 
-def test_B40_compose_files_valid_and_r2100_constraints() -> None:
-    """B40: J4012 与 R2100 两档 compose 均通过 config 校验；R2100 为 2+2 线程且无 edge-llm。"""
+def test_B40_compose_files_valid_j4012_and_rk3576(monkeypatch: pytest.MonkeyPatch) -> None:
+    """B40 (v1.2): J4012 与 RK3576 两档 compose 均通过 config 校验；RK3576 用 rk3576-default、无 edge-llm、无外部 LLM 也可启动。"""
+    from ovs_agent.llm.noop import NoopLLM
+
     j4012_path = DEPLOY_DIR / "docker-compose.j4012.yml"
-    r2100_path = DEPLOY_DIR / "docker-compose.r2100.yml"
+    rk_base_path = REPO_ROOT / "deploy" / "docker-compose.rk.yml"
+    rk3576_override_path = DEPLOY_DIR / "docker-compose.rk3576.yml"
+    r2100_removed_path = DEPLOY_DIR / "docker-compose.r2100.yml"
     env_example = DEPLOY_DIR / ".env.example"
 
     assert j4012_path.is_file()
-    assert r2100_path.is_file()
+    assert rk_base_path.is_file()
+    assert rk3576_override_path.is_file()
+    assert not r2100_removed_path.exists(), "R2100 compose must be removed per contract v1.2"
     assert env_example.is_file()
 
     j4012_raw = yaml.safe_load(j4012_path.read_text(encoding="utf-8"))
-    r2100_raw = yaml.safe_load(r2100_path.read_text(encoding="utf-8"))
+    rk3576_raw = yaml.safe_load(rk3576_override_path.read_text(encoding="utf-8"))
 
-    # R2100: NO edge-llm service, 2+2 CPU threads, B2 first-field default
-    r2100_services = r2100_raw["services"]
-    assert "llm" not in r2100_services
-    assert all("edge-llm" not in str(v) for v in r2100_services.values())
-    speech_env = r2100_services["speech"]["environment"]
-    assert speech_env["STREAMING_ASR_NUM_THREADS"] == "${STREAMING_ASR_NUM_THREADS:-2}"
-    assert speech_env["TTS_NUM_THREADS"] == "${TTS_NUM_THREADS:-2}"
-    assert r2100_services["director"]["environment"]["OVS_AGENT_SERVER_LOOP"] == "0"
-    assert any("mode-b2.yaml" in str(x) for x in r2100_services["director"]["command"])
+    # RK3576 override: NO local edge-llm / minicpm5 service; B2 default; empty external LLM default
+    rk_services = rk3576_raw["services"]
+    assert "llm" not in rk_services
+    assert all("edge-llm" not in str(v) and "minicpm5" not in str(v) for v in rk_services.values())
+    assert rk_services["director"]["environment"]["OVS_AGENT_SERVER_LOOP"] == "0"
+    assert rk_services["director"]["environment"]["LLM_BASE_URL"] == "${LLM_BASE_URL:-}"
+    assert any("mode-b2.yaml" in str(x) for x in rk_services["director"]["command"])
 
     # J4012: optional local-llm strictly on port 1828 (NOT 8000, owned by Reachy), B2 default
     j4012_services = j4012_raw["services"]
@@ -402,13 +406,50 @@ def test_B40_compose_files_valid_and_r2100_constraints() -> None:
     assert "1828" in j4012_services["director"]["environment"]["LLM_BASE_URL"]
     assert ":8000" not in j4012_services["director"]["environment"]["LLM_BASE_URL"]
 
-    # Verify docker compose config passes when docker CLI is available
+    # Verify unconfigured external LLM (empty LLM_BASE_URL, RK3576 default) constructs cleanly!
+    monkeypatch.setenv("REBOT_TRIGGER_TOKEN", "rk3576-tok")
+    monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+    monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
+    monkeypatch.setenv("WAKEWORD_BACKEND", "disabled")
+    monkeypatch.setenv("LLM_BASE_URL", "")
+    monkeypatch.setenv("LLM_API_KEY", "")
+    cfg_no_llm = load_config(DEPLOY_DIR / "mode-b2.yaml")
+    app_no_llm = ShowroomDirectorApp(cfg_no_llm)
+    assert isinstance(app_no_llm.llm, NoopLLM)
+    assert app_no_llm.config.llm_availability_enabled is False
+
+    # Verify docker compose config passes and inspect merged RK3576 output when docker CLI is available.
     docker_bin = shutil.which("docker")
     if docker_bin is not None:
         for cmd in (
             [docker_bin, "compose", "-f", str(j4012_path), "--env-file", str(env_example), "config", "-q"],
             [docker_bin, "compose", "-f", str(j4012_path), "--profile", "local-llm", "--env-file", str(env_example), "config", "-q"],
-            [docker_bin, "compose", "-f", str(r2100_path), "--env-file", str(env_example), "config", "-q"],
         ):
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             assert proc.returncode == 0, f"{cmd} failed: {proc.stderr}"
+
+        rk_cmd = [
+            docker_bin,
+            "compose",
+            "-f",
+            str(rk_base_path),
+            "-f",
+            str(rk3576_override_path),
+            "--env-file",
+            str(env_example),
+            "config",
+        ]
+        rk_proc = subprocess.run(rk_cmd, capture_output=True, text=True, check=False)
+        assert rk_proc.returncode == 0, f"{rk_cmd} failed: {rk_proc.stderr}"
+        merged = yaml.safe_load(rk_proc.stdout)
+        merged_services = merged["services"]
+        assert set(merged_services.keys()) == {"speech", "director"}
+        speech = merged_services["speech"]
+        assert "rk-20261209-asrfix" in speech["image"]
+        assert "rk-20260803b" not in speech["image"]
+        assert speech["environment"]["OVS_PROFILE_DEFAULT"] == "rk3576-default"
+        assert int(speech["mem_limit"]) == 5000 * 1024 * 1024
+        director = merged_services["director"]
+        assert director["environment"]["LLM_BASE_URL"] == ""
+        config_mount = next(v for v in director["volumes"] if v["target"] == "/opt/voice/config")
+        assert Path(config_mount["source"]).resolve() == DEPLOY_DIR.resolve()
