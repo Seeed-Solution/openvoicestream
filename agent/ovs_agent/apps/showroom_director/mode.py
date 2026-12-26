@@ -73,6 +73,7 @@ class ShowroomMode(AppMode):
             cfg is not None and not str(getattr(cfg, "llm_base_url", "") or "").strip()
         ):
             logger.info("LLM not configured; speaking fixed showroom fallback")
+            self.service.record_spoken_text(self.config.replies.llm_unavailable)
             await ctx.speak(self.config.replies.llm_unavailable)
             return
 
@@ -82,6 +83,7 @@ class ShowroomMode(AppMode):
             raise
         except (LLMUnavailable, LLMTimeoutError) as exc:
             logger.warning("LLM unavailable during showroom chat (%s); speaking fallback", exc)
+            self.service.record_spoken_text(self.config.replies.llm_unavailable)
             await ctx.speak(self.config.replies.llm_unavailable)
         except Exception as exc:
             # Any network/API/client error from the LLM backend degrades cleanly
@@ -91,6 +93,7 @@ class ShowroomMode(AppMode):
                 type(exc).__name__,
                 exc,
             )
+            self.service.record_spoken_text(self.config.replies.llm_unavailable)
             await ctx.speak(self.config.replies.llm_unavailable)
 
     async def on_user_utterance(self, ctx: ModeContext, text: str) -> None:
@@ -121,7 +124,15 @@ class ShowroomMode(AppMode):
 
         self.service.clear_active_early_stop()
 
+        # P0 #1: Drop assistant's own TTS echo silently so it never triggers
+        # actions, hints, or a self-dialogue loop. (STOP already ran above.)
+        if self.service.is_own_tts_echo(text):
+            logger.info("showroom mode: ignoring own TTS echo %r", text)
+            self._restore_idle_if_silent()
+            return
+
         if decision.kind == RouteKind.AMBIGUOUS:
+            self.service.record_spoken_text(self.config.replies.ambiguous)
             await ctx.speak(self.config.replies.ambiguous)
             return
 
@@ -142,6 +153,7 @@ class ShowroomMode(AppMode):
         if not self.config.dialogue_enabled:
             if not self._hint_spoken_this_wake:
                 self._hint_spoken_this_wake = True
+                self.service.record_spoken_text(self.config.replies.action_only_hint)
                 await ctx.speak(self.config.replies.action_only_hint)
             else:
                 logger.info("action-only mode: hint already spoken this wake; staying silent")

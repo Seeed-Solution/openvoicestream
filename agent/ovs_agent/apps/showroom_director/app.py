@@ -121,6 +121,10 @@ class ShowroomStopBridgePlugin(Plugin):
             cancel_dialogue=False,
         )
 
+    async def on_assistant_sentence_start(self, data: str) -> None:
+        if isinstance(data, str) and data.strip():
+            self._service.record_spoken_text(data)
+
     async def on_wake(self, data: dict) -> None:  # noqa: ARG002
         if self._mode is not None:
             self._mode.reset_wake_hint()
@@ -135,12 +139,25 @@ class ShowroomDirectorApp(MultiModeApp):
 
     AUDIO_IO_CLASS = TappedAudioIO
     dashboard_control_auth_prefixes: tuple[str, ...] = ("/api/showroom/",)
+    dashboard_auth_all_routes: bool = True
+    dashboard_require_control_auth: bool = True
+    dashboard_auth_exempt_paths: tuple[str, ...] = ("/health", "/healthz")
 
     def __init__(self, config: Any) -> None:
         # 1. Fail fast BEFORE initializing pipeline / plugins.
         validate_runtime_guards(config)
         meta = dict(getattr(config, "metadata", None) or {})
         self.showroom_config: ShowroomConfig = parse_showroom_config(meta.get("showroom"))
+
+        # P0 #1: Do NOT send slv.abort(keep_asr=True) on VAD/partial onset — the
+        # J4012 speech image predates keep_asr and drops in-flight ASR on abort.
+        # Stop words during playback are handled immediately in _on_raw_asr_partial
+        # and _is_stop_intent without cancelling ASR before recognition.
+        config.barge_in_enabled = False
+
+        # P0 #2: Never allow default exit_words ("结束"/"退出"/"退下"/"再见") to
+        # put the showroom assistant to sleep (which would disable voice stops).
+        config.exit_words = []
 
         # 2. Wake-word phrase setup (mirrors ConversationApp).
         wake = dict(meta.get("wakeword", {}) or {})
@@ -242,12 +259,63 @@ class ShowroomDirectorApp(MultiModeApp):
                 )
             )
 
+    def _is_stop_intent(self, text: str) -> bool:
+        """Delegate stop-intent detection to ShowroomRouter so punctuated variants
+        ("停…", "停、", "停~", "结束", "别跳了") bypass BaseApp's low-signal filter (P0 #1/#2).
+        """
+        router = getattr(self, "showroom_router", None)
+        if router is not None:
+            return router.route(text).kind == RouteKind.STOP
+        return super()._is_stop_intent(text)
+
+    async def _on_raw_asr_partial(
+        self, text: str, detected_language: str | None = None
+    ) -> bool:
+        """P0 #1: Catch explicit stop cues on ANY partial (including 1-char "停" and
+        first 500 ms of playback) before BaseApp's barge-in length/delay gate, stop the
+        arm immediately, and interrupt local playback without relying on server keep_asr.
+        """
+        router = getattr(self, "showroom_router", None)
+        service = getattr(self, "showroom_service", None)
+        if router is None or service is None:
+            return False
+        if router.route(text).kind != RouteKind.STOP:
+            return False
+        logger.info("showroom_director partial stop fast-path: %r", text)
+        task = service.dispatch_early_stop(text, source="partial_stop")
+        bridge = next(
+            (p for p in self.plugins if isinstance(p, ShowroomStopBridgePlugin)),
+            None,
+        )
+        if bridge is not None:
+            bridge._tasks.add(task)
+            task.add_done_callback(bridge._tasks.discard)
+        if getattr(self.audio, "is_playing", False) or (
+            self._llm_turn_task is not None and not self._llm_turn_task.done()
+        ):
+            service.cancel_dialogue_best_effort()
+        return True
+
+    async def _should_defer_auto_sleep(self) -> bool:
+        """P0 #2: Do not auto-sleep while an arm run is still active (bounded cap)."""
+        service = getattr(self, "showroom_service", None)
+        if service is None:
+            return False
+        return await service.is_arm_run_active()
+
     def register_dashboard_routes(self, web_app: Any, dashboard: Any) -> None:  # noqa: ARG002
-        """Mount showroom button endpoints onto DebugDashboardPlugin's :18000 web_app."""
+        """Mount showroom button and health endpoints onto DebugDashboardPlugin's :18000 web_app."""
         # Re-verify bind security right before binding the socket.
         validate_dashboard_bind_security()
+        web_app.router.add_get("/health", self._api_showroom_health)
+        web_app.router.add_get("/healthz", self._api_showroom_health)
         web_app.router.add_post("/api/showroom/action", self._api_showroom_action)
         web_app.router.add_post("/api/showroom/stop", self._api_showroom_stop)
+
+    async def _api_showroom_health(self, request: Any) -> Any:  # noqa: ARG002
+        from aiohttp import web
+
+        return web.json_response({"ok": True, "app": "showroom_director"})
 
     async def _api_showroom_action(self, request: Any) -> Any:
         from aiohttp import web

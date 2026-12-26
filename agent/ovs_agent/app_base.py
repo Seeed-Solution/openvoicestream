@@ -1186,6 +1186,10 @@ class BaseApp:
             logger.exception("wake command no-final feedback failed")
             return False
 
+    async def _should_defer_auto_sleep(self) -> bool:
+        """Optional subclass hook: return True to postpone auto-sleep."""
+        return False
+
     async def _sleep_after(self, timeout: float) -> None:
         try:
             await asyncio.sleep(timeout)
@@ -1193,6 +1197,9 @@ class BaseApp:
             return
         # Only sleep if still IDLE — an in-flight turn delays.
         if getattr(self, "_state", ConvState.IDLE) == ConvState.IDLE:
+            if await self._should_defer_auto_sleep():
+                self._reset_sleep_timer()
+                return
             await self.sleep()
 
     # ── public API ──────────────────────────────────────────────────
@@ -1228,6 +1235,15 @@ class BaseApp:
         stale value.
         """
         raise NotImplementedError("Subclass BaseApp and implement on_user_utterance")
+
+    async def _on_raw_asr_partial(
+        self, text: str, detected_language: str | None = None
+    ) -> bool:
+        """Optional subclass hook invoked for non-empty ASRPartial BEFORE
+        barge-in length/delay gating. Return True if handled to skip default
+        barge-in/partial dispatch. Default: no-op returning False.
+        """
+        return False
 
     async def on_user_partial(
         self, text: str, detected_language: str | None = None
@@ -3269,6 +3285,8 @@ class BaseApp:
             # bogus barge-ins or noise the dashboard.
             partial_text = (evt.text or "").strip()
             if not partial_text:
+                return
+            if await self._on_raw_asr_partial(evt.text, getattr(evt, "language", None)):
                 return
             # silero-primary stall fallback: a real partial means silero is
             # actively transcribing — (re)arm the no-partial timer. Scoped to

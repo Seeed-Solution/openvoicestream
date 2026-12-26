@@ -15,7 +15,10 @@ Implements contract §8.2 & §8.3:
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import logging
+import math
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -24,6 +27,9 @@ from .arm_client import ArmClient, ArmStopResponse, ArmTriggerResponse
 from .config import ShowroomConfig, normalize_phrase
 
 logger = logging.getLogger(__name__)
+
+_MAX_PENDING_EARLY_STOP_ECHOES = 64
+_TERMINAL_RUN_STATUSES = frozenset({"completed", "stopped", "failed"})
 
 
 @dataclass(frozen=True)
@@ -64,7 +70,12 @@ class ShowroomService:
         reachy: Any = None,
         uuid_factory: Callable[[], str] | None = None,
         cleanup_timeout_s: float = 0.5,
+        reachy_stop_timeout_s: float = 4.0,
         speak_timeout_s: float = 2.0,
+        unconsumed_alert_delay_s: float = 0.6,
+        echo_window_s: float = 15.0,
+        active_run_unknown_failure_limit: int = 3,
+        active_run_unknown_max_s: float = 120.0,
     ) -> None:
         self.config = config
         self.arm_client = arm_client
@@ -72,7 +83,13 @@ class ShowroomService:
         self.reachy = reachy
         self._uuid_factory = uuid_factory or (lambda: str(uuid.uuid4()))
         self._cleanup_timeout_s = cleanup_timeout_s
+        self._reachy_stop_timeout_s = max(0.5, float(reachy_stop_timeout_s))
         self._speak_timeout_s = speak_timeout_s
+        self._unconsumed_alert_delay_s = max(0.05, float(unconsumed_alert_delay_s))
+        self._echo_window_s = max(0.0, float(echo_window_s))
+        self._active_run_unknown_failure_limit = max(1, int(active_run_unknown_failure_limit))
+        self._active_run_unknown_max_s = max(1.0, float(active_run_unknown_max_s))
+
         self._stop_generation: int = 0
         self._trigger_epoch: int = 0
         # In-flight early-stop coalescing (only while task is NOT done).
@@ -81,19 +98,159 @@ class ShowroomService:
         # Most recent early-stop task for same-utterance downstream consume/retry.
         self._last_early_stop_task: asyncio.Task[StopResult] | None = None
         self._last_early_stop_epoch: int | None = None
-        # Stale downstream echo suppression across trigger epochs: (norm_text, epoch).
+        # Stale downstream echo suppression across trigger epochs: (norm_text, epoch), bounded.
         self._pending_early_stop_echoes: list[tuple[str, int]] = []
-        # Deduplicate spoken stop_failed alert within a single utterance.
-        self._utterance_stop_failed_spoken: bool = False
+        # Fallback alert timer when early stop fails and downstream never consumes (e.g. hung abort).
+        self._fallback_alert_task: asyncio.Task[Any] | None = None
+        self._fallback_alert_token: int = 0
+        # Active arm run tracking for auto-sleep deferral (P0 #2).
+        self._active_run_id: str | None = None
+        self._active_run_started_at: float = 0.0
+        self._active_run_expected_duration_s: float | None = None
+        self._active_run_poll_failures: int = 0
+        # Recently spoken assistant TTS texts for own-echo suppression (P0 #1).
+        self._recent_spoken_norm: deque[tuple[str, float]] = deque(maxlen=16)
+
         self._inflight_triggers: set[asyncio.Task[Any]] = set()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def record_spoken_text(self, text: str) -> None:
+        """Record assistant TTS text so speaker-to-mic echo cannot trigger replies/loops."""
+        norm = normalize_phrase(text)
+        if norm:
+            self._recent_spoken_norm.append((norm, time.monotonic()))
+
+    def is_own_tts_echo(self, text: str) -> bool:
+        """Return True iff *text* matches a recently spoken assistant TTS line within echo window."""
+        norm = normalize_phrase(text)
+        if len(norm) < 2:
+            return False
+        now = time.monotonic()
+        for spoken_norm, ts in reversed(self._recent_spoken_norm):
+            if (now - ts) > self._echo_window_s:
+                continue
+            if norm == spoken_norm or norm in spoken_norm:
+                return True
+        return False
+
+    async def is_arm_run_active(self) -> bool:
+        """Return True while the last triggered arm run is still active (for auto-sleep deferral).
+
+        Returns False once the run reaches a terminal status, after stop() succeeds,
+        or once unreachable-run queries hit the bounded failure/duration cap.
+        """
+        run_id = self._active_run_id
+        if not run_id:
+            return False
+
+        now = time.monotonic()
+        elapsed = now - self._active_run_started_at
+        expected = self._active_run_expected_duration_s
+        has_expected = expected is not None and math.isfinite(expected) and expected > 0
+        unknown_cap_s = (
+            min(self._active_run_unknown_max_s, max(float(expected) * 2.0 + 15.0, 30.0))
+            if has_expected
+            else self._active_run_unknown_max_s
+        )
+        absolute_hard_cap_s = max(self._active_run_unknown_max_s * 5.0, 600.0)
+        if elapsed >= absolute_hard_cap_s:
+            self._clear_active_run()
+            return False
+
+        try:
+            info = await self.arm_client.get_run(
+                run_id,
+                timeout_s=min(self.config.arm.connect_timeout_s, 1.0),
+            )
+        except Exception:
+            info = None
+
+        if isinstance(info, dict):
+            status = info.get("status")
+            if status in _TERMINAL_RUN_STATUSES:
+                self._clear_active_run()
+                return False
+            if status == "running":
+                self._active_run_poll_failures = 0
+                return True
+
+        # Unreachable or malformed run status -> enforce bounded cap so auto-sleep isn't wedged forever.
+        self._active_run_poll_failures += 1
+        if (
+            self._active_run_poll_failures >= self._active_run_unknown_failure_limit
+            or elapsed >= unknown_cap_s
+        ):
+            logger.warning(
+                "clearing active arm run %s after %d unreachable polls (elapsed=%.1fs)",
+                run_id,
+                self._active_run_poll_failures,
+                elapsed,
+            )
+            self._clear_active_run()
+            return False
+        return True
+
+    def _clear_active_run(self) -> None:
+        self._active_run_id = None
+        self._active_run_started_at = 0.0
+        self._active_run_expected_duration_s = None
+        self._active_run_poll_failures = 0
+
+    def _prune_pending_echoes(self) -> None:
+        """Drop stale echo entries from old epochs and enforce max size (P2 #12)."""
+        min_keep_epoch = max(0, self._trigger_epoch - 2)
+        self._pending_early_stop_echoes = [
+            (n, e) for (n, e) in self._pending_early_stop_echoes if e >= min_keep_epoch
+        ]
+        if len(self._pending_early_stop_echoes) > _MAX_PENDING_EARLY_STOP_ECHOES:
+            self._pending_early_stop_echoes = self._pending_early_stop_echoes[
+                -_MAX_PENDING_EARLY_STOP_ECHOES:
+            ]
+
+    def _cancel_fallback_alert(self) -> None:
+        self._fallback_alert_token += 1
+        task = self._fallback_alert_task
+        self._fallback_alert_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _schedule_unconsumed_stop_failed_alert(self) -> None:
+        """Schedule a bounded fallback alert if downstream never consumes a failed early stop."""
+        self._cancel_fallback_alert()
+        token = self._fallback_alert_token
+
+        async def _fallback() -> None:
+            try:
+                await asyncio.sleep(self._unconsumed_alert_delay_s)
+                if token != self._fallback_alert_token:
+                    return
+                await self._speak_text(
+                    self.config.replies.stop_failed,
+                    rearm_audio=True,
+                    best_effort=True,
+                )
+            except asyncio.CancelledError:
+                pass
+            finally:
+                if self._fallback_alert_task is asyncio.current_task():
+                    self._fallback_alert_task = None
+
+        self._fallback_alert_task = self._track_bg(
+            _fallback(), name="showroom-stop-failed-fallback"
+        )
 
     async def _run_early_stop(
         self,
         *,
         source: str,
     ) -> StopResult:
-        """Execute an early stop; if it fails after coalescing newer stop utterances, retry immediately."""
+        """Execute an early stop WITHOUT speaking immediately (P0 #3).
+
+        Speaking is deferred to `finalize_utterance_stop` (after slv.abort and
+        stop_playback finish) so our own abort/stop_playback never mutes the
+        emergency alert. If downstream never consumes (e.g. hung slv.abort),
+        a bounded fallback timer re-arms audio and speaks the alert once.
+        """
         try:
             res = await self.stop(
                 source=source,
@@ -115,21 +272,12 @@ class ShowroomService:
                 )
 
             if res.ok:
-                self._utterance_stop_failed_spoken = False
+                self._cancel_fallback_alert()
                 return res
 
-            spoken = ""
-            if not self._utterance_stop_failed_spoken:
-                self._utterance_stop_failed_spoken = True
-                spoken = self.config.replies.stop_failed
-                await self._speak_text(spoken, rearm_audio=True, best_effort=True)
-            return StopResult(
-                ok=False,
-                source=res.source,
-                http_status=res.http_status,
-                spoken_text=spoken,
-                error_kind=res.error_kind,
-            )
+            # Arm bounded fallback alert in case downstream never consumes (e.g. hung abort).
+            self._schedule_unconsumed_stop_failed_alert()
+            return res
         finally:
             if self._inflight_early_stop_task is asyncio.current_task():
                 self._inflight_early_stop_task = None
@@ -141,20 +289,7 @@ class ShowroomService:
         *,
         source: str = "utterance_stop",
     ) -> asyncio.Task[StopResult]:
-        """Fire an immediate background arm+Reachy stop from on_user_utterance.
-
-        Safety invariants (v1.5 §8 & v1-8):
-        - Never wait for BaseApp's slv.abort() (which can hang indefinitely).
-        - Coalesce ONLY while a previous early-stop task is still IN FLIGHT
-          (`not task.done()`). A completed task (whether ok or failed) NEVER
-          blocks a new stop dispatch (even when downstream never consumed it or
-          an action was started externally from the arm web UI).
-        - If a coalesced in-flight stop fails, `_run_early_stop` immediately
-          issues a follow-up stop so no stop utterance is ever lost.
-        - Increment `_stop_generation` synchronously so any in-flight trigger
-          sees the stop immediately, while any LATER trigger captures the newer
-          generation and is never mis-stopped.
-        """
+        """Fire an immediate background arm+Reachy stop from on_user_utterance / partial."""
         norm = normalize_phrase(utterance_text)
         epoch = self._trigger_epoch
         self._stop_generation += 1
@@ -166,13 +301,13 @@ class ShowroomService:
             self._last_early_stop_epoch = epoch
             if norm and (norm, epoch) not in self._pending_early_stop_echoes:
                 self._pending_early_stop_echoes.append((norm, epoch))
+                self._prune_pending_echoes()
             return inflight
 
         self._inflight_early_stop_coalesced = False
         if norm:
-            # Record one echo slot per distinct dispatched early-stop task so multiple
-            # hung utterances followed by a newer trigger all suppress their stale echoes.
             self._pending_early_stop_echoes.append((norm, epoch))
+            self._prune_pending_echoes()
         task: asyncio.Task[StopResult] = self._track_bg(
             self._run_early_stop(source=source),
             name=f"showroom-early-stop-{source}",
@@ -192,19 +327,16 @@ class ShowroomService:
     ) -> StopResult | None:
         """Downstream handler for `on_user_stop_intent` / `ShowroomMode` STOP.
 
-        - If an early stop already ran for this utterance in the current trigger
-          epoch: await it. If it succeeded (`ok=True`), dedup (0 extra HTTP
-          calls). If it failed (`ok=False` or cancelled), RETRY `POST /api/actions/stop`
-          while keeping the spoken `stop_failed` alert at most once for this utterance!
-        - If a stale downstream echo arrives AFTER a newer trigger started
-          (`echo_epoch < _trigger_epoch`), consume and ignore it so the old
-          utterance NEVER mis-stops the newly triggered action.
-        - If no early stop ran (e.g. direct call without `on_user_utterance`),
-          issue a normal `stop()`.
+        - Shields awaiting the early-stop task so outer cancellation never aborts
+          an in-flight arm stop and never swallows outer CancelledError (P1 #9).
+        - Runs bounded dialogue/playback abort BEFORE speaking any failure alert
+          and cancels the unconsumed fallback timer so the alert is spoken once
+          AFTER stop_playback + audio re-arm (P0 #3).
+        - Retries POST /api/actions/stop if early stop failed or was cancelled.
         """
         norm = normalize_phrase(utterance_text)
 
-        # 1) Same-epoch early stop exists -> await and retry if it failed.
+        # 1) Same-epoch early stop exists -> await (shielded) and retry if failed.
         if (
             self._last_early_stop_task is not None
             and self._last_early_stop_epoch == self._trigger_epoch
@@ -213,29 +345,39 @@ class ShowroomService:
             self._last_early_stop_task = None
             self._last_early_stop_epoch = None
             self._drop_echo(norm, epoch=self._trigger_epoch)
+            # Claim responsibility for any failure alert so fallback does not double-speak.
+            self._cancel_fallback_alert()
+
+            dialogue_cleanup: list[asyncio.Task[Any]] = []
             if cancel_dialogue:
-                self.cancel_dialogue_best_effort()
+                dialogue_cleanup = self.cancel_dialogue_best_effort()
+
             try:
-                res: StopResult | None = await task
-            except (asyncio.CancelledError, Exception):
+                res: StopResult | None = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.cancelled():
+                    res = None
+                else:
+                    raise
+            except Exception:
                 res = None
 
+            # Ensure fallback armed by _run_early_stop right before it returned is cancelled.
+            self._cancel_fallback_alert()
+
             if res is not None and res.ok:
-                self._utterance_stop_failed_spoken = False
                 return res
 
-            # Early stop failed or was cancelled -> retry arm stop (never swallow!),
-            # without repeating stop_failed speech if already spoken for this utterance.
-            already_spoken = self._utterance_stop_failed_spoken or bool(
-                res is not None and res.spoken_text
-            )
+            # Wait boundedly for local abort/stop_playback before retrying & speaking alert.
+            if dialogue_cleanup:
+                await asyncio.gather(*dialogue_cleanup, return_exceptions=True)
+
             retry_res = await self.stop(
                 source=f"{source}_retry",
                 ctx=ctx,
                 cancel_dialogue=False,
-                speak_on_failure=not already_spoken,
+                speak_on_failure=True,
             )
-            self._utterance_stop_failed_spoken = False
             return retry_res
 
         # 2) Stale echo from an earlier trigger epoch -> ignore so new action is NOT mis-stopped!
@@ -243,10 +385,8 @@ class ShowroomService:
             return None
 
         # 3) No prior early stop -> execute fresh stop normally.
-        self._utterance_stop_failed_spoken = False
-        res = await self.stop(source=source, ctx=ctx, cancel_dialogue=cancel_dialogue)
-        self._utterance_stop_failed_spoken = False
-        return res
+        self._cancel_fallback_alert()
+        return await self.stop(source=source, ctx=ctx, cancel_dialogue=cancel_dialogue)
 
     def _drop_echo(self, norm: str, *, epoch: int) -> None:
         if norm:
@@ -271,15 +411,16 @@ class ShowroomService:
         """Reset per-utterance early-stop state on non-stop finalization."""
         self._last_early_stop_task = None
         self._last_early_stop_epoch = None
-        self._utterance_stop_failed_spoken = False
         self._pending_early_stop_echoes = [
             (n, e) for (n, e) in self._pending_early_stop_echoes if e < self._trigger_epoch
         ]
+        self._prune_pending_echoes()
 
-    def cancel_dialogue_best_effort(self) -> None:
+    def cancel_dialogue_best_effort(self) -> list[asyncio.Task[Any]]:
         """Abort TTS / audio / LLM turn in bounded background tasks without re-stopping arm."""
+        tasks: list[asyncio.Task[Any]] = []
         if self.app is None:
-            return
+            return tasks
         current = asyncio.current_task()
         llm_task = getattr(self.app, "_llm_turn_task", None)
         if llm_task is not None and llm_task is not current and not llm_task.done():
@@ -291,25 +432,30 @@ class ShowroomService:
                 except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
                     pass
 
-            self._track_bg(_await_cancelled_llm(llm_task), name="showroom-stop-llm")
+            tasks.append(self._track_bg(_await_cancelled_llm(llm_task), name="showroom-stop-llm"))
 
         slv = getattr(self.app, "slv", None)
         abort_fn = getattr(slv, "abort", None)
         if callable(abort_fn):
-            self._track_bg(
-                self._safe_call(abort_fn(), "slv.abort", timeout_s=self._cleanup_timeout_s),
-                name="showroom-stop-slv",
+            tasks.append(
+                self._track_bg(
+                    self._safe_call(abort_fn(), "slv.abort", timeout_s=self._cleanup_timeout_s),
+                    name="showroom-stop-slv",
+                )
             )
 
         audio = getattr(self.app, "audio", None)
         stop_pb = getattr(audio, "stop_playback", None)
         if callable(stop_pb):
-            self._track_bg(
-                self._safe_call(
-                    stop_pb(), "audio.stop_playback", timeout_s=self._cleanup_timeout_s
-                ),
-                name="showroom-stop-audio",
+            tasks.append(
+                self._track_bg(
+                    self._safe_call(
+                        stop_pb(), "audio.stop_playback", timeout_s=self._cleanup_timeout_s
+                    ),
+                    name="showroom-stop-audio",
+                )
             )
+        return tasks
 
     def _track_bg(self, coro: Any, *, name: str) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro, name=name)
@@ -327,6 +473,7 @@ class ShowroomService:
     ) -> None:
         if not text or not text.strip():
             return
+        self.record_spoken_text(text)
         try:
             if ctx is not None:
                 if rearm_audio:
@@ -500,6 +647,10 @@ class ShowroomService:
                 resp.error_kind,
                 state.get("state") if isinstance(state, dict) else None,
             )
+            # P1 #10: stop may have arrived while get_state() probe was in flight!
+            if self._stop_generation != stop_gen_at_start and any_attempt_uncertain:
+                compensated = await self._issue_compensating_stop(action_key, request_id, resp)
+                return resp, attempts, True, compensated, any_attempt_uncertain
 
         return resp, attempts, False, False, any_attempt_uncertain
 
@@ -534,7 +685,7 @@ class ShowroomService:
         self._trigger_epoch += 1
         self._last_early_stop_task = None
         self._last_early_stop_epoch = None
-        self._utterance_stop_failed_spoken = False
+        self._prune_pending_echoes()
 
         stop_gen = self._stop_generation
         http_task = asyncio.create_task(
@@ -547,6 +698,10 @@ class ShowroomService:
         resp, attempts, cancelled_by_stop, compensated_stop, any_attempt_uncertain = await asyncio.shield(http_task)
 
         if cancelled_by_stop or self._stop_generation != stop_gen:
+            # P1 #10: cover the boundary where stop() arrived right after http_task
+            # returned without compensating yet; never double-compensate.
+            if not compensated_stop and any_attempt_uncertain:
+                compensated_stop = await self._issue_compensating_stop(action_key, request_id, resp)
             return TriggerResult(
                 ok=False,
                 started=False,
@@ -567,6 +722,10 @@ class ShowroomService:
 
         # ONLY 202 + status == "running" may announce started.
         if resp.is_running_accepted:
+            self._active_run_id = resp.run_id
+            self._active_run_started_at = time.monotonic()
+            self._active_run_expected_duration_s = resp.expected_duration_s
+            self._active_run_poll_failures = 0
             self._notify_reachy_arm_started(
                 resp.expected_duration_s,
                 run_id=resp.run_id,
@@ -657,8 +816,9 @@ class ShowroomService:
         if _increment_generation:
             self._stop_generation += 1
 
-        # 1. Dispatch arm stop FIRST, before touching TTS, LLM, or Reachy.
-        arm_stop_task: asyncio.Task[ArmStopResponse] = asyncio.create_task(
+        # 1. Dispatch arm stop FIRST, tracked & shielded so outer cancellation
+        #    cannot abort an in-flight POST /api/actions/stop (P1 #9).
+        arm_stop_task: asyncio.Task[ArmStopResponse] = self._track_bg(
             self.arm_client.stop(timeout_s=self.config.arm.stop_timeout_s),
             name=f"showroom-arm-stop-{source}",
         )
@@ -667,61 +827,37 @@ class ShowroomService:
 
         # 2. Fire concurrent, bounded cleanup tasks (NEVER block arm stop or stop() return).
         cleanup_tasks: list[asyncio.Task[Any]] = []
+        dialogue_cleanup: list[asyncio.Task[Any]] = []
 
         if cancel_dialogue and self.app is not None:
-            current = asyncio.current_task()
-            llm_task = getattr(self.app, "_llm_turn_task", None)
-            if llm_task is not None and llm_task is not current and not llm_task.done():
-                llm_task.cancel()
-
-                async def _await_cancelled_llm(t: asyncio.Task[Any]) -> None:
-                    try:
-                        await asyncio.wait_for(asyncio.shield(t), timeout=self._cleanup_timeout_s)
-                    except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
-                        pass
-
-                cleanup_tasks.append(
-                    self._track_bg(_await_cancelled_llm(llm_task), name="showroom-stop-llm")
-                )
-
-            slv = getattr(self.app, "slv", None)
-            abort_fn = getattr(slv, "abort", None)
-            if callable(abort_fn):
-                cleanup_tasks.append(
-                    self._track_bg(
-                        self._safe_call(abort_fn(), "slv.abort", timeout_s=self._cleanup_timeout_s),
-                        name="showroom-stop-slv",
-                    )
-                )
-
-            audio = getattr(self.app, "audio", None)
-            stop_pb = getattr(audio, "stop_playback", None)
-            if callable(stop_pb):
-                cleanup_tasks.append(
-                    self._track_bg(
-                        self._safe_call(
-                            stop_pb(), "audio.stop_playback", timeout_s=self._cleanup_timeout_s
-                        ),
-                        name="showroom-stop-audio",
-                    )
-                )
+            dialogue_cleanup = self.cancel_dialogue_best_effort()
+            cleanup_tasks.extend(dialogue_cleanup)
 
         if self.reachy is not None:
             reachy_stop = getattr(self.reachy, "stop_motion", None)
             if callable(reachy_stop):
+                # P0 #5: give Reachy neutralization 3-5s (default 4.0s) in the
+                # background without ever delaying arm stop!
                 cleanup_tasks.append(
                     self._track_bg(
                         self._safe_call(
-                            reachy_stop(), "reachy.stop_motion", timeout_s=self._cleanup_timeout_s
+                            reachy_stop(),
+                            "reachy.stop_motion",
+                            timeout_s=self._reachy_stop_timeout_s,
                         ),
                         name="showroom-stop-reachy",
                     )
                 )
 
-        # 3. Await ONLY the arm stop request (bounded <= 2.0s).
-        arm_res = await arm_stop_task
+        # 3. Await ONLY the shielded arm stop request (bounded <= 2.0s).
+        #    If outer caller is cancelled, arm_stop_task keeps running to completion
+        #    and outer CancelledError propagates cleanly (never swallowed).
+        arm_res = await asyncio.shield(arm_stop_task)
 
-        # Let fast local cleanup tasks finish a tick without blocking on any hung dependency.
+        if arm_res.ok:
+            self._clear_active_run()
+
+        # Let fast local cleanup tasks advance a tick without blocking on any hung dependency.
         if cleanup_tasks:
             await asyncio.sleep(0)
 
@@ -734,6 +870,9 @@ class ShowroomService:
                 arm_res.error_kind,
             )
             if speak_on_failure:
+                # Wait boundedly for local abort/stop_playback before re-arming & speaking alert.
+                if dialogue_cleanup:
+                    await asyncio.gather(*dialogue_cleanup, return_exceptions=True)
                 spoken = self.config.replies.stop_failed
                 await self._speak_text(spoken, ctx=ctx, rearm_audio=True, best_effort=True)
 
