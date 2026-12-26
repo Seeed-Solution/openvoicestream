@@ -747,6 +747,9 @@ class ReachyPlugin(Plugin):
             if self._arm_timer_task is asyncio.current_task():
                 self._arm_timer_task = None
 
+    def _is_watch_active(self, watch_gen: int) -> bool:
+        return self._arm_watching and self._arm_watch_gen == watch_gen
+
     async def on_arm_started(
         self,
         expected_duration_s: float | None = None,
@@ -759,6 +762,10 @@ class ReachyPlugin(Plugin):
         Stays oriented toward the arm until `GET /api/runs/{run_id}` reaches a
         terminal status (`completed`/`stopped`/`failed`), `stop_motion()` is
         called, or polling fails and falls back to `expected_duration_s`.
+
+        Re-checks stop/generation state after acquiring the lock, after every
+        HTTP call, and right before creating the watch timer so a concurrent
+        `stop_motion()` can never be overridden by a late head turn or timer.
         """
         if not self.config.enabled:
             return False
@@ -771,9 +778,23 @@ class ReachyPlugin(Plugin):
         self._arm_watching = True
         self._last_arm_run_phase = None
         turned = False
+
         async with self._lock:
+            # 1) Re-check immediately after acquiring lock (stop may have arrived while waiting).
+            if not self._is_watch_active(watch_gen):
+                return False
+
             await self._stop_running_moves_best_effort()
-            if await self._confirm_tracking_disabled():
+            # 2) Re-check after stopping running moves HTTP call(s).
+            if not self._is_watch_active(watch_gen):
+                return False
+
+            tracking_disabled = await self._confirm_tracking_disabled()
+            # 3) Re-check after tracking/disable HTTP call.
+            if not self._is_watch_active(watch_gen):
+                return False
+
+            if tracking_disabled:
                 rad = math.radians(self.arm_azimuth_deg)
                 head_yaw = _clamp(rad, -_MAX_HEAD_YAW_RAD, _MAX_HEAD_YAW_RAD)
                 body_yaw = rad - head_yaw
@@ -790,21 +811,42 @@ class ReachyPlugin(Plugin):
                 except Exception as exc:
                     await self._record_failure("arm_started_goto", exc)
 
-        has_valid_expected = (
-            expected_duration_s is not None
-            and math.isfinite(expected_duration_s)
-            and expected_duration_s > 0
-        )
-        if (run_id and callable(get_run)) or has_valid_expected:
-            self._arm_timer_task = asyncio.create_task(
-                self._watch_arm_run(
-                    watch_gen,
-                    run_id=run_id,
-                    expected_duration_s=expected_duration_s,
-                    get_run=get_run,
-                ),
-                name="showroom-reachy-arm-watch",
+            # 4) Re-check after goto(azimuth) and BEFORE creating the watch timer.
+            if not self._is_watch_active(watch_gen):
+                if turned:
+                    # Stop arrived while goto(azimuth) was in flight (and stop_motion
+                    # may have timed out waiting on _lock). Return to neutral cleanly
+                    # and NEVER create the watch timer.
+                    if await self._confirm_tracking_disabled():
+                        try:
+                            await self.client.goto(
+                                yaw=0.0,
+                                pitch=0.0,
+                                roll=0.0,
+                                antennas=(0.0, 0.0),
+                                body_yaw=0.0,
+                                duration=0.8,
+                            )
+                            self._record_success()
+                        except Exception as exc:
+                            await self._record_failure("arm_started_stop_recover", exc)
+                return False
+
+            has_valid_expected = (
+                expected_duration_s is not None
+                and math.isfinite(expected_duration_s)
+                and expected_duration_s > 0
             )
+            if (run_id and callable(get_run)) or has_valid_expected:
+                self._arm_timer_task = asyncio.create_task(
+                    self._watch_arm_run(
+                        watch_gen,
+                        run_id=run_id,
+                        expected_duration_s=expected_duration_s,
+                        get_run=get_run,
+                    ),
+                    name="showroom-reachy-arm-watch",
+                )
         return turned
 
     async def on_arm_ended(self, *, watch_gen: int | None = None) -> None:
@@ -822,6 +864,8 @@ class ReachyPlugin(Plugin):
         self._arm_watching = False
         self._last_arm_run_phase = None
         async with self._lock:
+            if watch_gen is not None and watch_gen != self._arm_watch_gen:
+                return
             if await self._confirm_tracking_disabled():
                 try:
                     await self.client.goto(

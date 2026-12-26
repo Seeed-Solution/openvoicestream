@@ -33,7 +33,7 @@ from .config import (
 )
 from .mode import ShowroomMode
 from .reachy_plugin import ReachyPlugin
-from .router import ShowroomRouter
+from .router import RouteKind, ShowroomRouter
 from .service import ShowroomService
 
 logger = logging.getLogger(__name__)
@@ -57,21 +57,48 @@ def _load_persisted_phrases(wake: dict, fallback: list[str]) -> list[str]:
 
 
 class ShowroomStopBridgePlugin(Plugin):
-    """Bridges BaseApp's exact-match `on_user_stop_intent` and wake/sleep lifecycle.
+    """Bridges BaseApp's `on_user_utterance` (stop-only fast path), `on_user_stop_intent`,
+    and wake/sleep lifecycle.
 
-    IMPORTANT: Does NOT override `on_user_utterance` (which fires for every ASR
-    segment and final). Physical actions are NEVER triggered from plugin hooks.
+    IMPORTANT (contract v1.5 §8):
+    - Physical actions are NEVER triggered from plugin `on_user_utterance` hooks.
+    - Stop is the sole safe exception: because `BaseApp._dispatch_one` awaits
+      `slv.abort()` BEFORE broadcasting `on_user_stop_intent`, a hung SLV/TTS
+      connection would block native stop words ("停"/"停下"). Dispatching the
+      idempotent arm stop as a deduplicated background task on `on_user_utterance`
+      ensures the arm receives stop immediately without waiting for `slv.abort()`.
     """
 
     name = "showroom_stop_bridge"
 
-    def __init__(self, app: Any, service: ShowroomService, *, mode: ShowroomMode | None = None) -> None:
+    def __init__(
+        self,
+        app: Any,
+        service: ShowroomService,
+        *,
+        router: ShowroomRouter,
+        mode: ShowroomMode | None = None,
+    ) -> None:
         super().__init__(app)
         self._service = service
+        self._router = router
         self._mode = mode
+
+    async def on_user_utterance(self, data: str) -> None:
+        if not isinstance(data, str) or not data.strip():
+            return
+        # STOP-ONLY fast path: never trigger arm actions here!
+        if self._router.route(data).kind == RouteKind.STOP:
+            logger.info("showroom_stop_bridge fast-path stop on utterance: %r", data)
+            self._service.dispatch_early_stop(data, source="utterance_stop")
 
     async def on_user_stop_intent(self, data: str) -> None:
         logger.info("showroom_stop_bridge caught BaseApp stop intent: %r", data)
+        already_handled, early_task = self._service.consume_early_stop(data)
+        if already_handled:
+            if early_task is not None:
+                await early_task
+            return
         # BaseApp already cancelled _llm_turn_task and aborted TTS before broadcasting
         # on_user_stop_intent; arm stop still fires immediately and idempotently.
         await self._service.stop(source="base_stop_intent", cancel_dialogue=False)
@@ -157,7 +184,14 @@ class ShowroomDirectorApp(MultiModeApp):
             self.showroom_config,
             on_silent_turn=self._restore_idle_after_silent_turn,
         )
-        self.register(ShowroomStopBridgePlugin(self, self.showroom_service, mode=self.showroom_mode))
+        self.register(
+            ShowroomStopBridgePlugin(
+                self,
+                self.showroom_service,
+                router=self.showroom_router,
+                mode=self.showroom_mode,
+            )
+        )
 
         self.modes = ModeManager(self._make_mode_ctx)
         self.modes.register(self.showroom_mode)

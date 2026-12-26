@@ -161,7 +161,7 @@ def _make_showroom_config(
         ),
         actions={
             "dance": ActionConfig(key="dance", phrases=("跳个舞", "跳舞"), start="好，看我跳。"),
-            "lift": ActionConfig(key="lift", phrases=("举起来", "抬起来"), start="好，我举起来。"),
+            "lift": ActionConfig(key="lift", phrases=("举起来", "抬起来"), start="好，看我的。"),
         },
         stop_phrases=("别跳了", "不要动了"),
         replies=RepliesConfig(
@@ -208,7 +208,7 @@ def _make_app_config(
                     "lift": {
                         "phrases": ["举起来", "抬起来"],
                         "objects": ["把机械臂", "把手臂", "把它", "把盒子", "把箱子", "把东西"],
-                        "start": "好，我举起来。",
+                        "start": "好，看我的。",
                     },
                 },
                 "stop_phrases": ["别跳了", "不要动了"],
@@ -217,7 +217,7 @@ def _make_app_config(
                     "ARM_IN_TELEOP": "机械臂正在遥操作中。",
                     "ARM_OFFLINE": "机械臂目前离线。",
                     "ARM_ESTOP": "机械臂处于急停状态。",
-                    "action_only_hint": "我可以跳舞，也可以举起来，直接跟我说就行。",
+                    "action_only_hint": "想看表演，请照着提示牌上的话跟我说。",
                     "unknown": "机械臂暂时没有开始动作。",
                 },
                 "reachy": {
@@ -359,7 +359,7 @@ async def test_B07_llm_unavailable_action_works_chat_gets_fixed_reply(
             await app2.on_user_utterance("举起来")
             assert len(arm.triggers) == 2
             assert arm.triggers[-1]["action"] == "lift"
-            assert app2.slv.spoken[-1] == "好，我举起来。"
+            assert app2.slv.spoken[-1] == "好，看我的。"
         finally:
             await app2.showroom_service.close()
 
@@ -395,14 +395,16 @@ async def test_B09_action_only_mode_zero_llm_requests_hint_once_per_wake_and_opt
             monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
             monkeypatch.delenv("OVS_DEBUG_DASHBOARD_BIND", raising=False)
 
-            # Even if llm_base_url points to a live server, dialogue_enabled=False MUST force
-            # NoopLLM and disable LLMAvailabilityPlugin so warmup/probes/turns make 0 requests!
+            # Even if llm_base_url points to a live server AND llm_availability_enabled=True
+            # in raw config, dialogue_enabled=False MUST force NoopLLM and disable
+            # LLMAvailabilityPlugin so warmup/probes/turns make 0 requests (B09 & Review B.4)!
             cfg_action_only = _make_app_config(
                 arm.base_url,
                 dialogue_enabled=False,
                 llm_backend="openai_compat",
                 llm_base_url=f"http://127.0.0.1:{llm_port}/v1",
             )
+            cfg_action_only.llm_availability_enabled = True
             app = ShowroomDirectorApp(cfg_action_only)
             app.slv = FakeSLV()
             app.audio = FakeAudio()
@@ -1239,10 +1241,10 @@ async def test_B14_B15_B16_button_endpoints_auth_shared_service_and_all_states(
 
 
 @pytest.mark.asyncio
-async def test_B02_B03_B05_end_to_end_mode_routing_and_dual_stop_paths(
+async def test_B02_B03_B05_B08a_end_to_end_mode_routing_and_dual_stop_paths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """B02/B03/B05 端到端 HTTP 桩验证：全量反例/审查句/停止句/歧义句均断言真实 HTTP trigger/stop 次数。"""
+    """B02/B03/B05/B08a 端到端 HTTP 桩验证：全量反例/白名单整句审查句/停止句/歧义句均断言真实 HTTP trigger/stop 次数。"""
     from tests.test_showroom_router import (
         B02_ALL_NON_TRIGGER_CASES,
         B03_ALL_STOP_UTTERANCES,
@@ -1314,3 +1316,93 @@ async def test_B02_B03_B05_end_to_end_mode_routing_and_dual_stop_paths(
             assert len(arm.triggers) == 0
         finally:
             await app.showroom_service.close()
+
+
+@pytest.mark.asyncio
+async def test_B13_v15_native_stop_word_reaches_arm_when_slv_abort_hangs_and_dedups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B13 (v1.5 §8): 框架原生停止词（「停」「停下」）在 slv.abort 永久挂起时，0.5 s 内机械臂仍收到停止；
+    同句重复广播去重，且延迟释放的旧停止回声绝不误停随后新触发的动作。"""
+    import time
+
+    async with FakeArmServer() as arm:
+        stop_received = asyncio.Event()
+
+        async def _on_stop(req: web.Request) -> web.Response:
+            stop_received.set()
+            return web.json_response({"ok": True}, status=200)
+
+        arm.stop_handler = _on_stop
+
+        monkeypatch.setenv("REBOT_TRIGGER_TOKEN", TEST_TOKEN)
+        monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+        monkeypatch.delenv("OVS_DEBUG_DASHBOARD_BIND", raising=False)
+
+        # 1) Native stop words ("停", "停下") with permanently hung slv.abort():
+        #    arm MUST receive POST /api/actions/stop within 0.5 s!
+        for native_word in ("停", "停下"):
+            stop_received.clear()
+            stops_before = len(arm.stops)
+            abort_entered = asyncio.Event()
+            abort_hang = asyncio.Event()  # Never set while checking 0.5 s SLA!
+
+            async def _hung_abort() -> None:
+                abort_entered.set()
+                await abort_hang.wait()
+
+            app = ShowroomDirectorApp(_make_app_config(arm.base_url))
+            app.slv = FakeSLV(abort_hook=_hung_abort)
+            app.audio = FakeAudio()
+            await app.modes.start("showroom")
+
+            try:
+                app._state = ConvState.SPEAKING
+                app._eos_sent_this_turn = True
+                t0 = time.monotonic()
+                dispatch_task = asyncio.create_task(app._dispatch_one(ASRFinal(text=native_word)))
+                await asyncio.wait_for(abort_entered.wait(), timeout=0.5)
+                await asyncio.wait_for(stop_received.wait(), timeout=0.5)
+                elapsed = time.monotonic() - t0
+                assert elapsed < 0.5, f"{native_word!r} took {elapsed:.3f}s (>0.5s)"
+                assert len(arm.stops) == stops_before + 1
+                assert not dispatch_task.done()  # slv.abort() is genuinely still hung!
+
+                # While slv.abort() was hung, operator triggers a NEW action via button!
+                trig = await app.showroom_service.trigger("dance", source="button", speak=False)
+                assert trig.started is True
+                assert len(arm.triggers) >= 1
+
+                # Now slv.abort() finally unblocks and BaseApp broadcasts delayed on_user_stop_intent!
+                # The stale echo MUST NOT fire a second stop that would kill the newly started action!
+                abort_hang.set()
+                await asyncio.wait_for(dispatch_task, timeout=1.0)
+                assert len(arm.stops) == stops_before + 1
+
+                # A genuinely NEW stop after the new trigger MUST still fire immediately!
+                stop_received.clear()
+                app._state = ConvState.IDLE
+                app._eos_sent_this_turn = True
+                app.slv = FakeSLV()
+                await app._dispatch_one(ASRFinal(text="停下"))
+                assert len(arm.stops) == stops_before + 2
+            finally:
+                abort_hang.set()
+                await app.showroom_service.close()
+
+        # 2) Same-utterance deduplication: mid-utterance segment "停下" + final "停下"
+        #    + on_user_stop_intent("停下") -> EXACTLY 1 POST /api/actions/stop!
+        stops_before = len(arm.stops)
+        app2 = ShowroomDirectorApp(_make_app_config(arm.base_url))
+        app2.slv = FakeSLV()
+        app2.audio = FakeAudio()
+        await app2.modes.start("showroom")
+        try:
+            app2._state = ConvState.LISTENING
+            app2._eos_sent_this_turn = False
+            await app2._dispatch_one(ASRFinal(text="停下"))
+            app2._eos_sent_this_turn = True
+            await app2._dispatch_one(ASRFinal(text=""))
+            assert len(arm.stops) == stops_before + 1
+        finally:
+            await app2.showroom_service.close()

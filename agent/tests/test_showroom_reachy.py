@@ -40,6 +40,7 @@ class FakeReachyServer:
         self.running_moves: list[dict[str, str]] = []
         self.fail_all_status: int | None = None
         self.hang_event: asyncio.Event | None = None
+        self.interceptor: Any = None
         self.daemon_restarts: int = 0
         self._runner: web.AppRunner | None = None
         self.port: int = 0
@@ -76,6 +77,9 @@ class FakeReachyServer:
                     body = raw
         path = request.path
         self.calls.append((request.method, path, body))
+
+        if self.interceptor is not None:
+            await self.interceptor(request, body)
 
         if path == "/api/daemon/restart":
             self.daemon_restarts += 1
@@ -560,14 +564,31 @@ async def test_B33_reachy_failures_never_block_voice_or_arm() -> None:
             arm_client = ArmClient(s_cfg.arm)
             service = ShowroomService(s_cfg, arm_client, reachy=reachy_plugin, cleanup_timeout_s=0.15)
 
-            # Trigger succeeds fast despite Reachy 500!
-            res = await asyncio.wait_for(service.trigger("dance", speak=False), timeout=1.0)
-            assert res.started is True
-
-            # 2) Reachy hangs completely -> stop still completes promptly!
+            # Trigger succeeds fast AND speaks promptly despite Reachy hanging (C.2)!
             reachy_srv.fail_all_status = None
             reachy_srv.hang_event = asyncio.Event()
-            stop_res = await asyncio.wait_for(service.stop(cancel_dialogue=False), timeout=1.0)
+            order: list[str] = []
+            orig_notify = service._notify_reachy_arm_started
+
+            def _spy_notify(expected_duration_s: float | None, *, run_id: str | None = None) -> None:
+                order.append("notify_reachy")
+                orig_notify(expected_duration_s, run_id=run_id)
+
+            service._notify_reachy_arm_started = _spy_notify
+
+            class _SpyCtx:
+                async def speak(self, text: str) -> None:
+                    order.append(f"speak:{text}")
+
+            res = await asyncio.wait_for(
+                service.trigger("dance", ctx=_SpyCtx(), speak=True),
+                timeout=0.5,
+            )
+            assert res.started is True
+            assert order == ["notify_reachy", "speak:好，看我跳。"]
+
+            # 2) Reachy still hangs completely -> stop still completes promptly!
+            stop_res = await asyncio.wait_for(service.stop(cancel_dialogue=False), timeout=0.5)
             assert stop_res.ok is True
             reachy_srv.hang_event.set()
 
@@ -642,3 +663,126 @@ async def test_B34_wireless_never_restarts_daemon_even_if_allowed() -> None:
             assert wired_plugin.daemon_restart_count == 1
         finally:
             await wired_plugin.stop()
+
+
+# ── Review C.1: stop_motion 与 on_arm_started 竞争（锁等待 / HTTP 途中） ────
+
+@pytest.mark.asyncio
+async def test_B32_C1_stop_racing_on_arm_started_never_turns_or_creates_timer() -> None:
+    """B32/C1: 停止在 on_arm_started 等锁、关追踪 HTTP、转头 HTTP 途中到来时，绝不继续转头或建定时器。"""
+    # Subcase 1: stop_motion() arrives while on_arm_started() is waiting to acquire self._lock.
+    async with FakeReachyServer() as reachy_srv:
+        cfg = ReachyConfig(enabled=True, base_url=reachy_srv.base_url, transport="wired")
+        plugin = ReachyPlugin(app=None, config=cfg, arm_azimuth_deg=35.0)
+        try:
+            lock_acquired = asyncio.Event()
+            release_lock = asyncio.Event()
+
+            async def _hold_lock() -> None:
+                async with plugin._lock:
+                    lock_acquired.set()
+                    await release_lock.wait()
+
+            holder = asyncio.create_task(_hold_lock())
+            await lock_acquired.wait()
+
+            start_task = asyncio.create_task(plugin.on_arm_started(expected_duration_s=30.0))
+            await asyncio.sleep(0)  # Let start_task bump watch_gen and block on self._lock.
+            assert plugin._arm_watching is True
+
+            stop_task = asyncio.create_task(plugin.stop_motion())
+            await asyncio.sleep(0)  # stop_motion bumps watch_gen & clears _arm_watching before _lock.
+            assert plugin._arm_watching is False
+
+            release_lock.set()
+            await holder
+            turned = await start_task
+            await stop_task
+
+            assert turned is False
+            assert plugin._arm_watching is False
+            assert plugin._arm_timer_task is None
+            # No goto toward azimuth 35 deg was ever issued!
+            gotos = [b for _, p, b in reachy_srv.calls if p == "/api/move/goto"]
+            assert all(abs(b["head_pose"]["yaw"]) < 1e-6 for b in gotos)
+        finally:
+            await plugin.stop()
+
+    # Subcase 2: stop_motion() arrives while on_arm_started() is awaiting tracking/disable HTTP.
+    async with FakeReachyServer() as reachy_srv:
+        disable_entered = asyncio.Event()
+        allow_disable_finish = asyncio.Event()
+
+        async def _intercept_disable(request: web.Request, _body: Any) -> None:
+            if request.path == "/api/media/tracking/disable":
+                disable_entered.set()
+                await allow_disable_finish.wait()
+
+        reachy_srv.interceptor = _intercept_disable
+        cfg = ReachyConfig(enabled=True, base_url=reachy_srv.base_url, transport="wired")
+        plugin = ReachyPlugin(app=None, config=cfg, arm_azimuth_deg=40.0)
+        try:
+            start_task = asyncio.create_task(plugin.on_arm_started(expected_duration_s=30.0))
+            await asyncio.wait_for(disable_entered.wait(), timeout=2.0)
+
+            stop_task = asyncio.create_task(plugin.stop_motion())
+            await asyncio.sleep(0)
+            allow_disable_finish.set()
+
+            turned = await asyncio.wait_for(start_task, timeout=2.0)
+            await asyncio.wait_for(stop_task, timeout=2.0)
+
+            assert turned is False
+            assert plugin._arm_watching is False
+            assert plugin._arm_timer_task is None
+            gotos = [b for _, p, b in reachy_srv.calls if p == "/api/move/goto"]
+            # Must NEVER have sent an azimuth goto!
+            assert all(abs(b["head_pose"]["yaw"]) < 1e-6 for b in gotos)
+        finally:
+            allow_disable_finish.set()
+            await plugin.stop()
+
+    # Subcase 3: stop_motion() arrives while on_arm_started() is awaiting goto(azimuth) HTTP,
+    # AND stop_motion() is cancelled by a short timeout (as in ShowroomService.stop)!
+    # on_arm_started must NOT create a timer AND must recover head back to neutral.
+    async with FakeReachyServer() as reachy_srv:
+        goto_entered = asyncio.Event()
+        allow_goto_finish = asyncio.Event()
+        first_goto = True
+
+        async def _intercept_goto(request: web.Request, _body: Any) -> None:
+            nonlocal first_goto
+            if request.path == "/api/move/goto" and first_goto:
+                first_goto = False
+                goto_entered.set()
+                await allow_goto_finish.wait()
+
+        reachy_srv.interceptor = _intercept_goto
+        cfg = ReachyConfig(enabled=True, base_url=reachy_srv.base_url, transport="wired")
+        plugin = ReachyPlugin(app=None, config=cfg, arm_azimuth_deg=45.0)
+        try:
+            start_task = asyncio.create_task(plugin.on_arm_started(expected_duration_s=30.0))
+            await asyncio.wait_for(goto_entered.wait(), timeout=2.0)
+
+            # Simulate stop_motion arriving and timing out while waiting for _lock.
+            stop_task = asyncio.create_task(plugin.stop_motion())
+            await asyncio.sleep(0)
+            stop_task.cancel()
+            try:
+                await stop_task
+            except asyncio.CancelledError:
+                pass
+
+            allow_goto_finish.set()
+            turned = await asyncio.wait_for(start_task, timeout=2.0)
+
+            assert turned is False
+            assert plugin._arm_watching is False
+            assert plugin._arm_timer_task is None
+            gotos = [b for _, p, b in reachy_srv.calls if p == "/api/move/goto"]
+            assert len(gotos) >= 2
+            assert gotos[-1]["head_pose"]["yaw"] == pytest.approx(0.0)
+            assert gotos[-1]["body_yaw"] == pytest.approx(0.0)
+        finally:
+            allow_goto_finish.set()
+            await plugin.stop()

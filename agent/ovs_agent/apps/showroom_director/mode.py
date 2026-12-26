@@ -104,14 +104,22 @@ class ShowroomMode(AppMode):
         )
 
         if decision.kind == RouteKind.EMPTY:
+            self.service.clear_active_early_stop()
             self._restore_idle_if_silent()
             return
 
         if decision.kind == RouteKind.STOP:
-            res = await self.service.stop(source="voice_mode", ctx=ctx, cancel_dialogue=True)
-            if not res.spoken_text:
+            already_handled, early_task = self.service.consume_early_stop(text)
+            if already_handled:
+                self.service.cancel_dialogue_best_effort()
+                res = await early_task if early_task is not None else None
+            else:
+                res = await self.service.stop(source="voice_mode", ctx=ctx, cancel_dialogue=True)
+            if res is None or not res.spoken_text:
                 self._restore_idle_if_silent()
             return
+
+        self.service.clear_active_early_stop()
 
         if decision.kind == RouteKind.AMBIGUOUS:
             await ctx.speak(self.config.replies.ambiguous)

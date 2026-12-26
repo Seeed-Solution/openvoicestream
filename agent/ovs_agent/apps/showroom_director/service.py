@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .arm_client import ArmClient, ArmStopResponse, ArmTriggerResponse
-from .config import ShowroomConfig
+from .config import ShowroomConfig, normalize_phrase
 
 logger = logging.getLogger(__name__)
 
@@ -74,8 +74,126 @@ class ShowroomService:
         self._cleanup_timeout_s = cleanup_timeout_s
         self._speak_timeout_s = speak_timeout_s
         self._stop_generation: int = 0
+        self._trigger_epoch: int = 0
+        self._active_early_stop_task: asyncio.Task[StopResult] | None = None
+        self._active_early_stop_epoch: int | None = None
+        self._pending_early_stop_echoes: list[str] = []
         self._inflight_triggers: set[asyncio.Task[Any]] = set()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def dispatch_early_stop(
+        self,
+        utterance_text: str,
+        *,
+        source: str = "utterance_stop",
+    ) -> asyncio.Task[StopResult]:
+        """Fire an immediate background arm+Reachy stop from on_user_utterance.
+
+        Contract v1.5 §8 & B13:
+        - Never wait for BaseApp's slv.abort() (which can hang indefinitely).
+        - Deduplicate repeated broadcasts for the same utterance (mid-utterance
+          ASR segments + final + downstream on_user_stop_intent / ShowroomMode).
+        - Increment _stop_generation synchronously so any in-flight trigger
+          sees the stop immediately, while any LATER trigger starts with the
+          newer generation and is never mis-stopped by this stop.
+        """
+        norm = normalize_phrase(utterance_text)
+        if (
+            self._active_early_stop_task is not None
+            and self._active_early_stop_epoch == self._trigger_epoch
+        ):
+            if norm and norm not in self._pending_early_stop_echoes:
+                self._pending_early_stop_echoes.append(norm)
+            return self._active_early_stop_task
+
+        self._stop_generation += 1
+        self._active_early_stop_epoch = self._trigger_epoch
+        if norm:
+            self._pending_early_stop_echoes.append(norm)
+        task: asyncio.Task[StopResult] = self._track_bg(
+            self.stop(
+                source=source,
+                cancel_dialogue=False,
+                _increment_generation=False,
+            ),
+            name=f"showroom-early-stop-{source}",
+        )
+        self._active_early_stop_task = task
+        return task
+
+    def consume_early_stop(
+        self,
+        utterance_text: str = "",
+    ) -> tuple[bool, asyncio.Task[StopResult] | None]:
+        """Check whether an early stop already handled *utterance_text*.
+
+        Returns (already_handled, task_to_await_or_None):
+        - If an active early stop belongs to the current trigger epoch, clears
+          and returns (True, task).
+        - If a delayed downstream echo arrives AFTER a newer trigger started,
+          matches and pops from `_pending_early_stop_echoes` and returns
+          (True, None) so the stale echo NEVER mis-stops the new action.
+        - Otherwise returns (False, None) so the caller issues a fresh stop().
+        """
+        norm = normalize_phrase(utterance_text)
+        if (
+            self._active_early_stop_task is not None
+            and self._active_early_stop_epoch == self._trigger_epoch
+        ):
+            task = self._active_early_stop_task
+            self._active_early_stop_task = None
+            self._active_early_stop_epoch = None
+            if norm and norm in self._pending_early_stop_echoes:
+                self._pending_early_stop_echoes.remove(norm)
+            elif self._pending_early_stop_echoes:
+                self._pending_early_stop_echoes.clear()
+            return True, task
+
+        if norm and norm in self._pending_early_stop_echoes:
+            self._pending_early_stop_echoes.remove(norm)
+            return True, None
+        return False, None
+
+    def clear_active_early_stop(self) -> None:
+        """Reset active utterance early-stop slot on non-stop finalization."""
+        self._active_early_stop_task = None
+        self._active_early_stop_epoch = None
+        self._pending_early_stop_echoes.clear()
+
+    def cancel_dialogue_best_effort(self) -> None:
+        """Abort TTS / audio / LLM turn in bounded background tasks without re-stopping arm."""
+        if self.app is None:
+            return
+        current = asyncio.current_task()
+        llm_task = getattr(self.app, "_llm_turn_task", None)
+        if llm_task is not None and llm_task is not current and not llm_task.done():
+            llm_task.cancel()
+
+            async def _await_cancelled_llm(t: asyncio.Task[Any]) -> None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(t), timeout=self._cleanup_timeout_s)
+                except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                    pass
+
+            self._track_bg(_await_cancelled_llm(llm_task), name="showroom-stop-llm")
+
+        slv = getattr(self.app, "slv", None)
+        abort_fn = getattr(slv, "abort", None)
+        if callable(abort_fn):
+            self._track_bg(
+                self._safe_call(abort_fn(), "slv.abort", timeout_s=self._cleanup_timeout_s),
+                name="showroom-stop-slv",
+            )
+
+        audio = getattr(self.app, "audio", None)
+        stop_pb = getattr(audio, "stop_playback", None)
+        if callable(stop_pb):
+            self._track_bg(
+                self._safe_call(
+                    stop_pb(), "audio.stop_playback", timeout_s=self._cleanup_timeout_s
+                ),
+                name="showroom-stop-audio",
+            )
 
     def _track_bg(self, coro: Any, *, name: str) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro, name=name)
@@ -295,6 +413,12 @@ class ShowroomService:
                 attempts=0,
             )
 
+        # New trigger starts a fresh epoch so any subsequent voice stop is never
+        # deduped against an earlier turn's stop (while stale echoes remain tracked).
+        self._trigger_epoch += 1
+        self._active_early_stop_task = None
+        self._active_early_stop_epoch = None
+
         stop_gen = self._stop_generation
         http_task = asyncio.create_task(
             self._execute_trigger_http(action_key, request_id, stop_gen),
@@ -409,9 +533,11 @@ class ShowroomService:
         source: str = "voice",
         ctx: Any = None,
         cancel_dialogue: bool = True,
+        _increment_generation: bool = True,
     ) -> StopResult:
         """Stop cascade: send arm stop FIRST without waiting for TTS/LLM/Reachy."""
-        self._stop_generation += 1
+        if _increment_generation:
+            self._stop_generation += 1
 
         # 1. Dispatch arm stop FIRST, before touching TTS, LLM, or Reachy.
         arm_stop_task: asyncio.Task[ArmStopResponse] = asyncio.create_task(
