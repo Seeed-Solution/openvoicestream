@@ -1,4 +1,4 @@
-# Universal Showroom Director — Rockchip RK3576 (8 GB) Compose Override (contract v1.2).
+# Universal Showroom Director — Rockchip RK3576 (8 GB) Compose Override (contract v1.5).
 #
 # Overlay on top of the untouched base `deploy/docker-compose.rk.yml`:
 #   docker compose \
@@ -42,10 +42,12 @@ services:
       - "8621"
 
   director:
-    # Build from repo root with:
-    #   docker build -f deploy/docker/Dockerfile.rk.agent -t ovs-agent:showroom-director .
-    # Existing published `ovs-agent:voiceagent-20260921-bargein.4` does NOT
-    # contain showroom_director; see deploy/showroom/README.md.
+    # Build locally from repo root (note: relative paths resolve from the first
+    # compose file `deploy/docker-compose.rk.yml`, so `..` is the repo root):
+    #   docker compose -f deploy/docker-compose.rk.yml -f deploy/showroom/docker-compose.rk3576.yml --env-file deploy/showroom/.env build director
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.rk.agent
     image: ${AGENT_IMAGE:-ovs-agent:showroom-director}
     container_name: showroom-director
     init: true

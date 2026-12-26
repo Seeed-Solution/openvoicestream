@@ -1,4 +1,4 @@
-# Universal Showroom Director — Jetson Orin NX / reComputer J4012 (contract v1.3).
+# Universal Showroom Director — Jetson Orin NX / reComputer J4012 (contract v1.5).
 #
 # First-field default: J4012 + Wired Reachy Mini (Mode B2) + Arm, Action-Only
 # (`dialogue_enabled: false`, NO local edge-llm service in this compose).
@@ -55,7 +55,10 @@ services:
       HF_ENDPOINT: ${HF_ENDPOINT:-https://hf-mirror.com}
       OVS_V2V_VAD_ENDPOINT_SILENCE_MS: ${OVS_V2V_VAD_ENDPOINT_SILENCE_MS:-0}
       HF_MODEL_CACHE_ROOT: /opt/models
-      OVS_AUTO_DOWNLOAD_ARTIFACTS: ${OVS_AUTO_DOWNLOAD_ARTIFACTS:-0}
+      # Default 1 so first boot populates the new `showroom-speech-models` volume
+      # (matches deploy/docker-compose.conversation-orin-nx.yml). For offline
+      # delivery, pre-populate the volume and set OVS_AUTO_DOWNLOAD_ARTIFACTS=0.
+      OVS_AUTO_DOWNLOAD_ARTIFACTS: ${OVS_AUTO_DOWNLOAD_ARTIFACTS:-1}
       TTS_PROVIDER: cuda
       STREAMING_ASR_PROVIDER: cuda
       CUDA_MODULE_LOADING: LAZY
@@ -79,11 +82,14 @@ services:
       start_period: 120s
 
   director:
-    # Build from repo root (pure Debian arm64 + Python/PortAudio/ONNX, works on
-    # both J4012 and RK3576):
-    #   docker build -f deploy/docker/Dockerfile.rk.agent -t ovs-agent:showroom-director .
-    # Existing published `ovs-agent:voiceagent-20260921-bargein.4` does NOT
-    # contain showroom_director; see deploy/showroom/README.md.
+    # Build locally on J4012 from repo root (pure Debian arm64 + Python +
+    # PortAudio + torch-free silero-vad + sherpa-onnx KWS + alsa-utils; zero
+    # RKNN/CUDA deps; note `agent/Dockerfile` omits silero-vad and would fail
+    # `client_vad_backend: silero`):
+    #   docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env build director
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.rk.agent
     image: ${AGENT_IMAGE:-ovs-agent:showroom-director}
     container_name: showroom-director
     init: true

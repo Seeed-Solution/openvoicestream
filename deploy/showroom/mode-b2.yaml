@@ -1,7 +1,9 @@
 # Showroom Mode B2 (First-Field Default): Wired Reachy Mini connected via USB
-# to the main control box (J4012 or R2100/CM5) + Arm (:5000).
-# Audio uses Reachy Mini's built-in USB microphone and speaker (override via
-# AUDIO_INPUT_DEVICE / AUDIO_OUTPUT_DEVICE if multiple USB audio cards exist).
+# to the main control box (J4012 or RK3576) + Arm (:5000).
+# IMPORTANT (contract v1.4+ §8.5): reachy-mini-daemon face tracking requires its
+# media pipeline (cannot use --no-media) and occupies Reachy's built-in camera
+# and USB audio card. Director MUST use an independent USB mic/speaker (e.g.
+# XVF3800) pinned via AUDIO_INPUT_DEVICE / AUDIO_OUTPUT_DEVICE in .env.
 slv_url: "${OVS_SLV_URL:-ws://127.0.0.1:8621/v2v/stream}"
 
 slv_config:
@@ -37,9 +39,10 @@ llm_availability_enabled: false
 
 system_prompt: "${SYSTEM_PROMPT:-你是展厅语音助手。回答简短自然，一两句话即可，不要使用列表或Markdown。不要宣称你已经触发了机械臂动作。}"
 
-# Wired Reachy Mini exposes its built-in USB mic + speaker over ALSA.
-# Keep `auto` when Reachy is the sole USB duplex audio device, or pin the exact
-# ALSA/PortAudio name via AUDIO_INPUT_DEVICE / AUDIO_OUTPUT_DEVICE in .env.
+# Mode B2 audio separation: reachy-mini-daemon occupies Reachy's built-in USB
+# audio card when media/face-tracking is active. Pin director to an independent
+# USB mic/speaker (e.g. XVF3800) via AUDIO_INPUT_DEVICE / AUDIO_OUTPUT_DEVICE
+# in .env; leaving `auto` risks selecting Reachy's occupied audio device.
 audio_input_device: "${AUDIO_INPUT_DEVICE:-auto}"
 audio_output_device: "${AUDIO_OUTPUT_DEVICE:-auto}"
 mic_channels: auto
@@ -97,14 +100,14 @@ metadata:
       lift:
         phrases: [举起来, 抬起来]
         objects: [把机械臂, 把手臂, 把它, 把盒子, 把箱子, 把东西]
-        start: "好，我举起来。"
+        start: "好，看我的。"
     stop_phrases: [别跳了, 不要动了]
     replies:
       ARM_BUSY: "机械臂正在忙，请等当前动作结束再试。"
       ARM_IN_TELEOP: "机械臂正在遥操作模式中，请先切回待机。"
       ARM_OFFLINE: "机械臂目前离线，暂时无法演示。"
       ARM_ESTOP: "机械臂处于急停状态，请现场确认安全后再解除。"
-      action_only_hint: "我可以跳舞，也可以举起来，直接跟我说就行。"
+      action_only_hint: "想看表演，请照着提示牌上的话跟我说。"
       unknown: "机械臂暂时没有开始动作，请稍后再试。"
     reachy:
       enabled: true
