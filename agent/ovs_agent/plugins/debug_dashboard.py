@@ -203,10 +203,29 @@ class DebugDashboardPlugin(Plugin):
 
         @web.middleware
         async def control_auth_middleware(request, handler):
-            extra_prefixes = getattr(self.app, "dashboard_control_auth_prefixes", ()) or ()
-            if request.path.startswith("/api/control/") or any(
-                request.path.startswith(prefix) for prefix in extra_prefixes
-            ):
+            # Use strict `is True` / container-type checks so MagicMock test doubles
+            # in existing dashboard tests do not inadvertently enable showroom auth.
+            auth_all = getattr(self.app, "dashboard_auth_all_routes", False) is True
+            raw_exempt = getattr(self.app, "dashboard_auth_exempt_paths", ())
+            exempt_paths = (
+                set(raw_exempt)
+                if isinstance(raw_exempt, (tuple, list, set, frozenset))
+                else set()
+            )
+            require_auth = getattr(self.app, "dashboard_require_control_auth", False) is True
+            raw_prefixes = getattr(self.app, "dashboard_control_auth_prefixes", ())
+            extra_prefixes = (
+                tuple(raw_prefixes)
+                if isinstance(raw_prefixes, (tuple, list, set, frozenset))
+                else ()
+            )
+            if auth_all:
+                protected = request.path not in exempt_paths
+            else:
+                protected = request.path.startswith("/api/control/") or any(
+                    request.path.startswith(prefix) for prefix in extra_prefixes
+                )
+            if protected:
                 keys = self._get_control_api_keys()
                 if keys:
                     if not self._check_control_auth(request, keys):
@@ -214,6 +233,11 @@ class DebugDashboardPlugin(Plugin):
                             {"ok": False, "error": "unauthorized"},
                             status=401,
                         )
+                elif require_auth:
+                    return web.json_response(
+                        {"ok": False, "error": "unauthorized"},
+                        status=401,
+                    )
             return await handler(request)
 
         web_app = web.Application(middlewares=[control_auth_middleware])

@@ -17,6 +17,11 @@ _PLACEHOLDER_SECRET_PREFIX = "replace-with-"
 def _is_placeholder_secret(value: str) -> bool:
     return value.strip().lower().startswith(_PLACEHOLDER_SECRET_PREFIX)
 
+
+def parse_control_api_keys(raw: str) -> list[str]:
+    """Split comma-separated OVS_CONTROL_API_KEY string into stripped non-empty keys."""
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
 _TRAD_TO_SIMP = str.maketrans(
     {
         "別": "别",
@@ -297,20 +302,37 @@ def validate_runtime_guards(config: Any, *, env: Mapping[str, str] | None = None
 
 
 def validate_dashboard_bind_security(*, env: Mapping[str, str] | None = None) -> None:
-    """Refuse startup when binding :18000 on a non-loopback host without a real OVS_CONTROL_API_KEY."""
+    """Validate OVS_CONTROL_API_KEY and dashboard bind security (P1 #8).
+
+    - Whenever OVS_CONTROL_API_KEY is non-empty (including loopback binds):
+      * Reject comma-only / blank-item values that parse to zero keys (e.g. ",").
+      * Reject ANY key item starting with `replace-with-` (case-insensitive),
+        without echoing the secret value in the error message.
+    - Whenever binding :18000 on a non-loopback host:
+      * Require at least one valid non-placeholder OVS_CONTROL_API_KEY.
+    """
     environ = os.environ if env is None else env
     bind_host = (environ.get("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1") or "").strip() or "127.0.0.1"
-    if not is_loopback_host(bind_host):
-        api_key = (environ.get("OVS_CONTROL_API_KEY") or "").strip()
-        if not api_key:
+    raw_key = environ.get("OVS_CONTROL_API_KEY")
+    parsed_keys: list[str] = []
+
+    if raw_key is not None and raw_key.strip():
+        parsed_keys = parse_control_api_keys(raw_key)
+        if not parsed_keys:
             raise ValueError(
-                f"OVS_CONTROL_API_KEY is required when OVS_DEBUG_DASHBOARD_BIND={bind_host!r} is non-loopback"
+                "OVS_CONTROL_API_KEY is set but contains no usable key after splitting on ','"
             )
-        if _is_placeholder_secret(api_key):
-            raise ValueError(
-                f"OVS_CONTROL_API_KEY must not use a placeholder value starting with "
-                f"{_PLACEHOLDER_SECRET_PREFIX!r} when OVS_DEBUG_DASHBOARD_BIND={bind_host!r} is non-loopback"
-            )
+        for key in parsed_keys:
+            if _is_placeholder_secret(key):
+                raise ValueError(
+                    f"OVS_CONTROL_API_KEY must not contain a placeholder value starting with "
+                    f"{_PLACEHOLDER_SECRET_PREFIX!r}; set a real secret"
+                )
+
+    if not is_loopback_host(bind_host) and not parsed_keys:
+        raise ValueError(
+            f"OVS_CONTROL_API_KEY is required when OVS_DEBUG_DASHBOARD_BIND={bind_host!r} is non-loopback"
+        )
 
 
 def parse_showroom_config(
@@ -590,6 +612,7 @@ __all__ = [
     "ShowroomConfig",
     "is_loopback_host",
     "normalize_phrase",
+    "parse_control_api_keys",
     "parse_showroom_config",
     "validate_dashboard_bind_security",
     "validate_runtime_guards",
