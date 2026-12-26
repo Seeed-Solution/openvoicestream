@@ -1,0 +1,518 @@
+"""Strict configuration schema and runtime security validation for showroom_director."""
+from __future__ import annotations
+
+import ipaddress
+import math
+import os
+import re
+from dataclasses import dataclass, field
+from typing import Any, Mapping
+from urllib.parse import urlsplit
+
+ACTION_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+_TRAD_TO_SIMP = str.maketrans(
+    {
+        "別": "别",
+        "說": "说",
+        "見": "见",
+        "聽": "听",
+        "閉": "闭",
+        "靜": "静",
+        "結": "结",
+        "束": "束",
+        "後": "后",
+        "幹": "干",
+        "動": "动",
+        "舉": "举",
+        "擡": "抬",
+        "個": "个",
+        "嗎": "吗",
+        "麼": "么",
+        "為": "为",
+        "這": "这",
+        "裡": "里",
+        "會": "会",
+        "給": "给",
+        "讓": "让",
+        "請": "请",
+        "來": "来",
+        "關": "关",
+        "問": "问",
+        "寫": "写",
+        "誰": "谁",
+        "點": "点",
+        "過": "过",
+        "還": "还",
+        "該": "该",
+        "實": "实",
+        "試": "试",
+        "們": "们",
+        "機": "机",
+        "暫": "暂",
+        "對": "对",
+    }
+)
+_PUNCT_AND_SPACE_RE = re.compile(
+    r"[\s\u3000.,!?;:'\"`~@#$%^&*()_+\-=\[\]{}|\\/<>，。！？；：、‘’“”（）【】《》—…·]+"
+)
+
+_SHOWROOM_KEYS = frozenset({"arm", "actions", "stop_phrases", "replies", "reachy"})
+_ARM_KEYS = frozenset(
+    {
+        "base_url",
+        "token_env",
+        "connect_timeout_s",
+        "request_timeout_s",
+        "stop_timeout_s",
+        "azimuth_deg",
+    }
+)
+_ACTION_ITEM_KEYS = frozenset({"phrases", "start"})
+_REACHY_KEYS = frozenset(
+    {
+        "enabled",
+        "base_url",
+        "transport",
+        "allow_daemon_restart",
+        "doa_enabled",
+    }
+)
+_REQUIRED_REPLY_KEYS = frozenset(
+    {"ARM_BUSY", "ARM_IN_TELEOP", "ARM_OFFLINE", "ARM_ESTOP", "unknown"}
+)
+_ALL_REPLY_KEYS = _REQUIRED_REPLY_KEYS | frozenset(
+    {
+        "ARM_FAULT",
+        "UNKNOWN_ACTION",
+        "REQUEST_ID_CONFLICT",
+        "auth_error",
+        "timeout",
+        "stopped",
+        "ambiguous",
+        "llm_unavailable",
+        "stop_failed",
+    }
+)
+
+DEFAULT_REPLIES: dict[str, str] = {
+    "ARM_FAULT": "机械臂出现故障，请现场工作人员检查。",
+    "UNKNOWN_ACTION": "我现在还不会这个动作。",
+    "REQUEST_ID_CONFLICT": "请求出现冲突，请再说一次。",
+    "auth_error": "机械臂暂时用不了。",
+    "timeout": "机械臂没有及时回应，我现在不能确认是否开始，请稍后再试。",
+    "stopped": "这个动作已经被取消了。",
+    "ambiguous": "你一次提到了好几个动作，请告诉我先做哪一个。",
+    "llm_unavailable": "我现在聊不了天，不过你可以让我控制机械臂演示。",
+    "stop_failed": "没能停下来，请按现场急停。",
+}
+
+
+def normalize_phrase(text: str) -> str:
+    """Normalize Chinese/ASCII text by mapping common traditional chars and stripping punctuation/space."""
+    if not text:
+        return ""
+    s = text.strip().lower().translate(_TRAD_TO_SIMP)
+    return _PUNCT_AND_SPACE_RE.sub("", s)
+
+
+def is_loopback_host(host: str | None) -> bool:
+    """Return True iff *host* resolves syntactically to a loopback interface."""
+    if host is None:
+        return True
+    cleaned = host.strip()
+    if not cleaned:
+        return True
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].strip()
+    if cleaned.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def _reject_unknown_keys(mapping: Mapping[str, Any], allowed: frozenset[str], path: str) -> None:
+    unknown = sorted(set(mapping.keys()) - allowed)
+    if unknown:
+        raise ValueError(f"{path}: unknown field(s): {', '.join(unknown)}")
+
+
+def _parse_bool(value: Any, path: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("1", "true", "yes", "on"):
+            return True
+        if v in ("0", "false", "no", "off"):
+            return False
+    raise ValueError(f"{path} must be a boolean; got {value!r}")
+
+
+def _parse_finite_float(value: Any, path: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{path} must be a number; got bool {value!r}")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{path} must be a number; got {value!r}") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{path} must be finite; got {value!r}")
+    return num
+
+
+def _validate_http_url(value: Any, path: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{path} must be a non-empty HTTP(S) URL")
+    url = value.strip().rstrip("/")
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"{path} must be a valid http(s) URL; got {value!r}")
+    if parsed.username or parsed.password:
+        raise ValueError(f"{path} must not embed credentials in URL")
+    return url
+
+
+@dataclass(frozen=True)
+class ArmConfig:
+    base_url: str
+    token_env: str
+    token: str = field(repr=False)
+    connect_timeout_s: float = 1.0
+    request_timeout_s: float = 3.0
+    stop_timeout_s: float = 2.0
+    azimuth_deg: float = 0.0
+
+
+@dataclass(frozen=True)
+class ActionConfig:
+    key: str
+    phrases: tuple[str, ...]
+    start: str
+
+
+@dataclass(frozen=True)
+class ReachyConfig:
+    enabled: bool = False
+    base_url: str = "http://127.0.0.1:8000"
+    transport: str = "wired"
+    allow_daemon_restart: bool = False
+    doa_enabled: bool = True
+
+
+@dataclass(frozen=True)
+class RepliesConfig:
+    ARM_BUSY: str
+    ARM_IN_TELEOP: str
+    ARM_OFFLINE: str
+    ARM_ESTOP: str
+    unknown: str
+    ARM_FAULT: str = DEFAULT_REPLIES["ARM_FAULT"]
+    UNKNOWN_ACTION: str = DEFAULT_REPLIES["UNKNOWN_ACTION"]
+    REQUEST_ID_CONFLICT: str = DEFAULT_REPLIES["REQUEST_ID_CONFLICT"]
+    auth_error: str = DEFAULT_REPLIES["auth_error"]
+    timeout: str = DEFAULT_REPLIES["timeout"]
+    stopped: str = DEFAULT_REPLIES["stopped"]
+    ambiguous: str = DEFAULT_REPLIES["ambiguous"]
+    llm_unavailable: str = DEFAULT_REPLIES["llm_unavailable"]
+    stop_failed: str = DEFAULT_REPLIES["stop_failed"]
+
+    def for_error_code(self, code: str | None) -> str:
+        if not code:
+            return self.unknown
+        mapping = {
+            "ARM_BUSY": self.ARM_BUSY,
+            "ARM_IN_TELEOP": self.ARM_IN_TELEOP,
+            "ARM_OFFLINE": self.ARM_OFFLINE,
+            "ARM_ESTOP": self.ARM_ESTOP,
+            "ARM_FAULT": self.ARM_FAULT,
+            "UNKNOWN_ACTION": self.UNKNOWN_ACTION,
+            "REQUEST_ID_CONFLICT": self.REQUEST_ID_CONFLICT,
+        }
+        return mapping.get(code, self.unknown)
+
+
+@dataclass(frozen=True)
+class ShowroomConfig:
+    arm: ArmConfig
+    actions: dict[str, ActionConfig]
+    stop_phrases: tuple[str, ...]
+    replies: RepliesConfig
+    reachy: ReachyConfig
+
+
+def validate_runtime_guards(config: Any, *, env: Mapping[str, str] | None = None) -> None:
+    """Enforce hard security and architecture invariants before app startup."""
+    environ = os.environ if env is None else env
+
+    # 1. Server-loop must NEVER be active (checked via env override + YAML).
+    raw_sl = environ.get("OVS_AGENT_SERVER_LOOP")
+    if raw_sl is not None and raw_sl.strip():
+        v = raw_sl.strip().lower()
+        if v in ("1", "true", "yes", "on"):
+            raise ValueError(
+                "showroom_director forbids server-loop mode (OVS_AGENT_SERVER_LOOP is enabled)"
+            )
+        if v not in ("0", "false", "no", "off"):
+            if bool(getattr(config, "server_loop", False)):
+                raise ValueError("showroom_director requires server_loop: false")
+    else:
+        server_loop_fn = getattr(config, "server_loop_enabled", None)
+        if callable(server_loop_fn) and env is None:
+            if server_loop_fn():
+                raise ValueError("showroom_director forbids server-loop mode")
+        elif bool(getattr(config, "server_loop", False)):
+            raise ValueError("showroom_director requires server_loop: false")
+
+    # 2. LLM tools must NEVER be enabled (arm must never be an LLM tool).
+    if bool(getattr(config, "tools_enabled", False)):
+        raise ValueError(
+            "showroom_director requires tools_enabled: false; arm actions must not be exposed as LLM tools"
+        )
+
+    # 3. Never embed control_api_key directly in YAML metadata.
+    meta = getattr(config, "metadata", None) or {}
+    if isinstance(meta, Mapping) and meta.get("control_api_key"):
+        raise ValueError(
+            "metadata.control_api_key must not be set in YAML; use OVS_CONTROL_API_KEY env var"
+        )
+
+    # 4. Non-loopback dashboard bind requires OVS_CONTROL_API_KEY.
+    validate_dashboard_bind_security(env=environ)
+
+
+def validate_dashboard_bind_security(*, env: Mapping[str, str] | None = None) -> None:
+    """Refuse startup when binding :18000 on a non-loopback host without OVS_CONTROL_API_KEY."""
+    environ = os.environ if env is None else env
+    bind_host = (environ.get("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1") or "").strip() or "127.0.0.1"
+    if not is_loopback_host(bind_host):
+        api_key = (environ.get("OVS_CONTROL_API_KEY") or "").strip()
+        if not api_key:
+            raise ValueError(
+                f"OVS_CONTROL_API_KEY is required when OVS_DEBUG_DASHBOARD_BIND={bind_host!r} is non-loopback"
+            )
+
+
+def parse_showroom_config(
+    raw_showroom: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> ShowroomConfig:
+    """Strictly validate and parse `metadata.showroom` into typed dataclasses."""
+    environ = os.environ if env is None else env
+
+    if not isinstance(raw_showroom, Mapping):
+        raise ValueError("metadata.showroom must be a mapping")
+    _reject_unknown_keys(raw_showroom, _SHOWROOM_KEYS, "metadata.showroom")
+
+    # ── arm ──
+    raw_arm = raw_showroom.get("arm")
+    if not isinstance(raw_arm, Mapping):
+        raise ValueError("metadata.showroom.arm must be a mapping")
+    _reject_unknown_keys(raw_arm, _ARM_KEYS, "metadata.showroom.arm")
+
+    base_url = _validate_http_url(raw_arm.get("base_url"), "metadata.showroom.arm.base_url")
+    token_env = raw_arm.get("token_env")
+    if not isinstance(token_env, str) or not ENV_VAR_NAME_RE.match(token_env.strip()):
+        raise ValueError(
+            "metadata.showroom.arm.token_env must be a valid environment variable name"
+        )
+    token_env = token_env.strip()
+    token = (environ.get(token_env) or "").strip()
+    if not token:
+        raise ValueError(
+            f"missing arm trigger token: environment variable {token_env!r} is unset or blank"
+        )
+
+    connect_timeout_s = _parse_finite_float(
+        raw_arm.get("connect_timeout_s", 1.0), "metadata.showroom.arm.connect_timeout_s"
+    )
+    if connect_timeout_s <= 0:
+        raise ValueError("metadata.showroom.arm.connect_timeout_s must be > 0")
+
+    request_timeout_s = _parse_finite_float(
+        raw_arm.get("request_timeout_s", 3.0), "metadata.showroom.arm.request_timeout_s"
+    )
+    if request_timeout_s <= 0:
+        raise ValueError("metadata.showroom.arm.request_timeout_s must be > 0")
+
+    stop_timeout_s = _parse_finite_float(
+        raw_arm.get("stop_timeout_s", 2.0), "metadata.showroom.arm.stop_timeout_s"
+    )
+    if stop_timeout_s <= 0 or stop_timeout_s > 2.0:
+        raise ValueError("metadata.showroom.arm.stop_timeout_s must be in (0, 2.0]")
+
+    azimuth_deg = _parse_finite_float(
+        raw_arm.get("azimuth_deg", 0.0), "metadata.showroom.arm.azimuth_deg"
+    )
+    if azimuth_deg < -180.0 or azimuth_deg > 180.0:
+        raise ValueError("metadata.showroom.arm.azimuth_deg must be within [-180, 180]")
+
+    arm_cfg = ArmConfig(
+        base_url=base_url,
+        token_env=token_env,
+        token=token,
+        connect_timeout_s=connect_timeout_s,
+        request_timeout_s=request_timeout_s,
+        stop_timeout_s=stop_timeout_s,
+        azimuth_deg=azimuth_deg,
+    )
+
+    # ── actions ──
+    raw_actions = raw_showroom.get("actions")
+    if not isinstance(raw_actions, Mapping) or not raw_actions:
+        raise ValueError("metadata.showroom.actions must be a non-empty mapping")
+
+    actions: dict[str, ActionConfig] = {}
+    seen_phrases: dict[str, str] = {}  # normalized_phrase -> action_key
+
+    for raw_key, raw_item in raw_actions.items():
+        if not isinstance(raw_key, str) or not ACTION_KEY_RE.match(raw_key):
+            raise ValueError(
+                f"invalid action key {raw_key!r}: must match {ACTION_KEY_RE.pattern}"
+            )
+        if not isinstance(raw_item, Mapping):
+            raise ValueError(f"metadata.showroom.actions.{raw_key} must be a mapping")
+        _reject_unknown_keys(
+            raw_item, _ACTION_ITEM_KEYS, f"metadata.showroom.actions.{raw_key}"
+        )
+
+        raw_phrases = raw_item.get("phrases")
+        if not isinstance(raw_phrases, list) or not raw_phrases:
+            raise ValueError(
+                f"metadata.showroom.actions.{raw_key}.phrases must be a non-empty list"
+            )
+        clean_phrases: list[str] = []
+        for idx, p in enumerate(raw_phrases):
+            if not isinstance(p, str):
+                raise ValueError(
+                    f"metadata.showroom.actions.{raw_key}.phrases[{idx}] must be a string"
+                )
+            norm = normalize_phrase(p)
+            if not norm:
+                raise ValueError(
+                    f"metadata.showroom.actions.{raw_key}.phrases[{idx}] is empty after normalization: {p!r}"
+                )
+            if norm in seen_phrases:
+                prev_key = seen_phrases[norm]
+                raise ValueError(
+                    f"duplicate action phrase {p!r} (normalized {norm!r}) in actions {prev_key!r} and {raw_key!r}"
+                )
+            seen_phrases[norm] = raw_key
+            clean_phrases.append(p.strip())
+
+        start_text = raw_item.get("start")
+        if not isinstance(start_text, str) or not start_text.strip():
+            raise ValueError(
+                f"metadata.showroom.actions.{raw_key}.start must be a non-empty string"
+            )
+        actions[raw_key] = ActionConfig(
+            key=raw_key,
+            phrases=tuple(clean_phrases),
+            start=start_text.strip(),
+        )
+
+    # ── stop_phrases ──
+    raw_stop_phrases = raw_showroom.get("stop_phrases")
+    if not isinstance(raw_stop_phrases, list):
+        raise ValueError("metadata.showroom.stop_phrases must be a list")
+    stop_phrases: list[str] = []
+    seen_stop: set[str] = set()
+    for idx, sp in enumerate(raw_stop_phrases):
+        if not isinstance(sp, str):
+            raise ValueError(f"metadata.showroom.stop_phrases[{idx}] must be a string")
+        norm = normalize_phrase(sp)
+        if not norm:
+            raise ValueError(
+                f"metadata.showroom.stop_phrases[{idx}] is empty after normalization: {sp!r}"
+            )
+        if norm in seen_phrases:
+            raise ValueError(
+                f"stop_phrase {sp!r} duplicates action phrase in action {seen_phrases[norm]!r}"
+            )
+        if norm in seen_stop:
+            raise ValueError(f"duplicate stop_phrase {sp!r}")
+        seen_stop.add(norm)
+        stop_phrases.append(sp.strip())
+
+    # ── replies ──
+    raw_replies = raw_showroom.get("replies")
+    if not isinstance(raw_replies, Mapping):
+        raise ValueError("metadata.showroom.replies must be a mapping")
+    _reject_unknown_keys(raw_replies, _ALL_REPLY_KEYS, "metadata.showroom.replies")
+    missing_replies = sorted(_REQUIRED_REPLY_KEYS - set(raw_replies.keys()))
+    if missing_replies:
+        raise ValueError(
+            f"metadata.showroom.replies missing required key(s): {', '.join(missing_replies)}"
+        )
+    reply_kwargs: dict[str, str] = {}
+    for k, v in raw_replies.items():
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError(f"metadata.showroom.replies.{k} must be a non-empty string")
+        reply_kwargs[k] = v.strip()
+    replies_cfg = RepliesConfig(**reply_kwargs)
+
+    # ── reachy ──
+    raw_reachy = raw_showroom.get("reachy")
+    if raw_reachy is None:
+        reachy_cfg = ReachyConfig()
+    else:
+        if not isinstance(raw_reachy, Mapping):
+            raise ValueError("metadata.showroom.reachy must be a mapping")
+        _reject_unknown_keys(raw_reachy, _REACHY_KEYS, "metadata.showroom.reachy")
+        enabled = _parse_bool(raw_reachy.get("enabled", False), "metadata.showroom.reachy.enabled")
+        transport = raw_reachy.get("transport", "wired")
+        if not isinstance(transport, str) or transport.strip().lower() not in ("wired", "wireless"):
+            raise ValueError(
+                f"metadata.showroom.reachy.transport must be 'wired' or 'wireless'; got {transport!r}"
+            )
+        transport = transport.strip().lower()
+        allow_restart = _parse_bool(
+            raw_reachy.get("allow_daemon_restart", False),
+            "metadata.showroom.reachy.allow_daemon_restart",
+        )
+        doa_enabled = _parse_bool(
+            raw_reachy.get("doa_enabled", True),
+            "metadata.showroom.reachy.doa_enabled",
+        )
+        raw_reachy_url = raw_reachy.get("base_url", "http://127.0.0.1:8000")
+        if enabled or raw_reachy_url:
+            reachy_url = _validate_http_url(
+                raw_reachy_url, "metadata.showroom.reachy.base_url"
+            )
+        else:
+            reachy_url = "http://127.0.0.1:8000"
+        reachy_cfg = ReachyConfig(
+            enabled=enabled,
+            base_url=reachy_url,
+            transport=transport,
+            allow_daemon_restart=allow_restart,
+            doa_enabled=doa_enabled,
+        )
+
+    return ShowroomConfig(
+        arm=arm_cfg,
+        actions=actions,
+        stop_phrases=tuple(stop_phrases),
+        replies=replies_cfg,
+        reachy=reachy_cfg,
+    )
+
+
+__all__ = [
+    "ACTION_KEY_RE",
+    "ActionConfig",
+    "ArmConfig",
+    "DEFAULT_REPLIES",
+    "ReachyConfig",
+    "RepliesConfig",
+    "ShowroomConfig",
+    "is_loopback_host",
+    "normalize_phrase",
+    "parse_showroom_config",
+    "validate_dashboard_bind_security",
+    "validate_runtime_guards",
+]

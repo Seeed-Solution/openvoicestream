@@ -1,0 +1,257 @@
+"""ShowroomDirectorApp: deterministic showroom voice + button director.
+
+Follows ConversationApp template (MultiModeApp + TappedAudioIO + optional
+RuntimeKwsSource) with strict showroom invariants:
+  - Client-loop ONLY (refuses startup if server_loop or OVS_AGENT_SERVER_LOOP=1)
+  - tools_enabled MUST be False; dedicated empty ToolRegistry (arm is NEVER an LLM tool)
+  - Strict metadata.showroom YAML & env token validation at startup
+  - Non-loopback dashboard bind without OVS_CONTROL_API_KEY refused at startup
+  - Shared ShowroomService for voice Mode, BaseApp stop-intent bridge, and
+    :18000 button endpoints (POST /api/showroom/action, POST /api/showroom/stop)
+  - Optional ReachyPlugin registered ONLY when reachy.enabled is True
+"""
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+from ovs_agent.app_mode import ModeManager
+from ovs_agent.apps.multi_mode.app import MultiModeApp
+from ovs_agent.audio.tapped_audio_io import TappedAudioIO
+from ovs_agent.plugin import Plugin
+from ovs_agent.tools import ToolRegistry
+from ovs_agent.wake_sources.runtime_kws import RuntimeKwsSource
+
+from .arm_client import ArmClient
+from .config import (
+    ShowroomConfig,
+    parse_showroom_config,
+    validate_dashboard_bind_security,
+    validate_runtime_guards,
+)
+from .mode import ShowroomMode
+from .reachy_plugin import ReachyPlugin
+from .router import ShowroomRouter
+from .service import ShowroomService
+
+logger = logging.getLogger(__name__)
+
+
+def _load_persisted_phrases(wake: dict, fallback: list[str]) -> list[str]:
+    """Load optional runtime wake-word override without mutating shipped YAML."""
+    path = Path(str(wake.get("state_path") or "/var/lib/ovs-agent/wakeword.json"))
+    try:
+        if not path.is_file() or path.stat().st_size > 64 * 1024:
+            return fallback
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        phrases = raw.get("phrases") if isinstance(raw, dict) else None
+        if isinstance(phrases, list):
+            clean = [str(value).strip() for value in phrases if str(value).strip()]
+            if clean:
+                return clean
+    except Exception:
+        logger.warning("ignoring invalid persisted wake-word state: %s", path, exc_info=True)
+    return fallback
+
+
+class ShowroomStopBridgePlugin(Plugin):
+    """Bridges BaseApp's exact-match `on_user_stop_intent` broadcast into ShowroomService.
+
+    IMPORTANT: Does NOT override `on_user_utterance` (which fires for every ASR
+    segment and final). Physical actions are NEVER triggered from plugin hooks.
+    """
+
+    name = "showroom_stop_bridge"
+
+    def __init__(self, app: Any, service: ShowroomService) -> None:
+        super().__init__(app)
+        self._service = service
+
+    async def on_user_stop_intent(self, data: str) -> None:
+        logger.info("showroom_stop_bridge caught BaseApp stop intent: %r", data)
+        # BaseApp already cancelled _llm_turn_task and aborted TTS before broadcasting
+        # on_user_stop_intent; arm stop still fires immediately and idempotently.
+        await self._service.stop(source="base_stop_intent", cancel_dialogue=False)
+
+
+class ShowroomDirectorApp(MultiModeApp):
+    """Universal showroom voice & button director."""
+
+    AUDIO_IO_CLASS = TappedAudioIO
+    dashboard_control_auth_prefixes: tuple[str, ...] = ("/api/showroom/",)
+
+    def __init__(self, config: Any) -> None:
+        # 1. Fail fast BEFORE initializing pipeline / plugins.
+        validate_runtime_guards(config)
+        meta = dict(getattr(config, "metadata", None) or {})
+        self.showroom_config: ShowroomConfig = parse_showroom_config(meta.get("showroom"))
+
+        # 2. Wake-word phrase setup (mirrors ConversationApp).
+        wake = dict(meta.get("wakeword", {}) or {})
+        kws_enabled = (
+            getattr(config, "pipeline_mode", "always_on") == "wake_word"
+            and wake.get("backend") == "sherpa_onnx"
+        )
+        phrases = wake.get("phrases") or []
+        if isinstance(phrases, str):
+            phrases = [phrases]
+        phrases = _load_persisted_phrases(wake, list(phrases)) if kws_enabled else list(phrases)
+        if kws_enabled:
+            existing = list(getattr(config, "wake_phrases", []) or [])
+            config.wake_phrases = list(dict.fromkeys([*phrases, *existing]))
+
+        # Pin default_mode to showroom so ModeManager starts directly on ShowroomMode.
+        config.default_mode = "showroom"
+
+        super().__init__(config)
+
+        # 3. Guarantee an isolated, empty ToolRegistry (arm is NEVER an LLM tool).
+        self.tool_registry = ToolRegistry()
+
+        # 4. Build arm client, optional Reachy plugin, unified service, router, and mode.
+        self.arm_client = ArmClient(self.showroom_config.arm)
+        self.reachy_plugin: ReachyPlugin | None = None
+        if self.showroom_config.reachy.enabled:
+            self.reachy_plugin = ReachyPlugin(
+                self,
+                self.showroom_config.reachy,
+                arm_azimuth_deg=self.showroom_config.arm.azimuth_deg,
+            )
+            self.register(self.reachy_plugin)
+
+        self.showroom_service = ShowroomService(
+            self.showroom_config,
+            self.arm_client,
+            app=self,
+            reachy=self.reachy_plugin,
+        )
+        self.showroom_router = ShowroomRouter(
+            self.showroom_config.actions,
+            stop_phrases=self.showroom_config.stop_phrases,
+            wake_phrases=list(getattr(config, "wake_phrases", []) or []),
+        )
+        self.register(ShowroomStopBridgePlugin(self, self.showroom_service))
+
+        self.modes = ModeManager(self._make_mode_ctx)
+        self.modes.register(
+            ShowroomMode(
+                self.showroom_router,
+                self.showroom_service,
+                self.showroom_config,
+                on_silent_turn=self._restore_idle_after_silent_turn,
+            )
+        )
+
+        if kws_enabled:
+            model = dict(wake.get("model", {}) or {})
+            compiler = dict(wake.get("compiler", {}) or {})
+            self.register(
+                RuntimeKwsSource(
+                    self,
+                    phrases=phrases,
+                    model_config=model,
+                    compiler_config=compiler,
+                    cooldown_s=float(wake.get("cooldown_s", 2.0)),
+                )
+            )
+
+    def register_dashboard_routes(self, web_app: Any, dashboard: Any) -> None:  # noqa: ARG002
+        """Mount showroom button endpoints onto DebugDashboardPlugin's :18000 web_app."""
+        # Re-verify bind security right before binding the socket.
+        validate_dashboard_bind_security()
+        web_app.router.add_post("/api/showroom/action", self._api_showroom_action)
+        web_app.router.add_post("/api/showroom/stop", self._api_showroom_stop)
+
+    async def _api_showroom_action(self, request: Any) -> Any:
+        from aiohttp import web
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "code": "INVALID_JSON", "message": "invalid JSON body"},
+                status=400,
+            )
+        if not isinstance(body, dict):
+            return web.json_response(
+                {"ok": False, "code": "INVALID_BODY", "message": "request body must be an object"},
+                status=422,
+            )
+        extra = set(body.keys()) - {"action"}
+        if extra:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "code": "UNKNOWN_FIELDS",
+                    "message": f"unexpected field(s): {', '.join(sorted(extra))}",
+                },
+                status=422,
+            )
+        action = body.get("action")
+        if not isinstance(action, str) or not action.strip():
+            return web.json_response(
+                {"ok": False, "code": "MISSING_ACTION", "message": "missing action"},
+                status=422,
+            )
+        action = action.strip()
+        if action not in self.showroom_config.actions:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "code": "UNKNOWN_ACTION",
+                    "message": f"unknown action: {action}",
+                },
+                status=404,
+            )
+
+        res = await self.showroom_service.trigger(action, source="button", speak=True)
+        http_status = 202 if res.started else (res.http_status or 503)
+        if http_status in (401, 403):
+            # Do not leak upstream auth internals to button callers either; return 502.
+            http_status = 502
+        return web.json_response(
+            {
+                "ok": res.started,
+                "started": res.started,
+                "action": res.action,
+                "request_id": res.request_id,
+                "run_id": res.run_id,
+                "status": res.status,
+                "code": res.code,
+                "spoken_text": res.spoken_text,
+            },
+            status=http_status,
+        )
+
+    async def _api_showroom_stop(self, request: Any) -> Any:  # noqa: ARG002
+        """Button stop endpoint: works in ANY ConvState (including SLEEPING, LLM turn, SPEAKING)."""
+        from aiohttp import web
+
+        res = await self.showroom_service.stop(source="button", cancel_dialogue=True)
+        return web.json_response(
+            {
+                "ok": res.ok,
+                "source": res.source,
+                "http_status": res.http_status,
+                "spoken_text": res.spoken_text,
+                "error_kind": res.error_kind,
+            },
+            status=200 if res.ok else 503,
+        )
+
+    async def run(self) -> None:
+        validate_runtime_guards(self.config)
+        await super().run()
+
+    async def shutdown(self) -> None:
+        try:
+            await super().shutdown()
+        finally:
+            await self.showroom_service.close()
+
+
+App = ShowroomDirectorApp
+
+__all__ = ["App", "ShowroomDirectorApp", "ShowroomStopBridgePlugin"]

@@ -1,0 +1,405 @@
+"""Configuration, runtime guards, mode A/B construction, and compose tests (B08, B20, B21, B22, B40)."""
+from __future__ import annotations
+
+import copy
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from ovs_agent.apps.showroom_director.app import ShowroomDirectorApp
+from ovs_agent.apps.showroom_director.config import (
+    parse_showroom_config,
+    validate_dashboard_bind_security,
+    validate_runtime_guards,
+)
+from ovs_agent.config import Config, load_config
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEPLOY_DIR = REPO_ROOT / "deploy" / "showroom"
+DEFAULT_APP_CONFIG = (
+    REPO_ROOT / "agent" / "ovs_agent" / "apps" / "showroom_director" / "config.yaml"
+)
+
+
+def _valid_raw_showroom() -> dict[str, Any]:
+    return {
+        "arm": {
+            "base_url": "http://127.0.0.1:5000",
+            "token_env": "REBOT_TRIGGER_TOKEN",
+            "connect_timeout_s": 1.0,
+            "request_timeout_s": 3.0,
+            "azimuth_deg": 0,
+        },
+        "actions": {
+            "dance": {"phrases": ["跳个舞", "跳舞"], "start": "好，看我跳。"},
+            "lift": {"phrases": ["举起来", "抬起来"], "start": "好，我举起来。"},
+        },
+        "stop_phrases": ["别跳了", "不要动了"],
+        "replies": {
+            "ARM_BUSY": "机械臂正忙。",
+            "ARM_IN_TELEOP": "机械臂正在遥操作。",
+            "ARM_OFFLINE": "机械臂离线。",
+            "ARM_ESTOP": "机械臂急停了。",
+            "unknown": "机械臂暂时没有开始。",
+        },
+        "reachy": {
+            "enabled": False,
+            "base_url": "http://127.0.0.1:8000",
+            "transport": "wired",
+            "allow_daemon_restart": False,
+        },
+    }
+
+
+def _valid_config(reachy_enabled: bool = False) -> Config:
+    raw = _valid_raw_showroom()
+    raw["reachy"]["enabled"] = reachy_enabled
+    return Config(
+        server_loop=False,
+        tools_enabled=False,
+        pipeline_mode="always_on",
+        default_mode="showroom",
+        metadata={"dashboard_port": 18000, "showroom": raw},
+    )
+
+
+# ── B08: OVS_AGENT_SERVER_LOOP=1 拒绝启动；LLM 工具列表中没有机械臂 ─────────
+
+def test_B08_server_loop_env_refuses_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """B08: OVS_AGENT_SERVER_LOOP=1 或 server_loop=True 时拒绝启动。"""
+    monkeypatch.setenv("REBOT_TRIGGER_TOKEN", "test-trigger-tok")
+    monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "1")
+    monkeypatch.delenv("OVS_DEBUG_DASHBOARD_BIND", raising=False)
+    cfg = _valid_config()
+    with pytest.raises(ValueError, match="server-loop"):
+        ShowroomDirectorApp(cfg)
+
+
+def test_B08_yaml_server_loop_and_tools_enabled_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """B08: YAML server_loop=true 或 tools_enabled=true 均拒绝启动。"""
+    monkeypatch.setenv("REBOT_TRIGGER_TOKEN", "test-trigger-tok")
+    monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+    cfg_sl = _valid_config()
+    cfg_sl.server_loop = True
+    with pytest.raises(ValueError, match="server_loop"):
+        validate_runtime_guards(cfg_sl, env={"OVS_AGENT_SERVER_LOOP": ""})
+
+    cfg_tools = _valid_config()
+    cfg_tools.tools_enabled = True
+    with pytest.raises(ValueError, match="tools_enabled"):
+        ShowroomDirectorApp(cfg_tools)
+
+
+def test_B08_no_arm_in_llm_tool_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """B08: ShowroomDirectorApp 的 LLM 工具列表为空，绝不包含机械臂工具。"""
+    monkeypatch.setenv("REBOT_TRIGGER_TOKEN", "test-trigger-tok")
+    monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+    monkeypatch.delenv("OVS_DEBUG_DASHBOARD_BIND", raising=False)
+    app = ShowroomDirectorApp(_valid_config())
+    assert app.config.tools_enabled is False
+    assert app.tool_registry.list_openai_tools() == []
+
+
+# ── B20: YAML 校验每条失败路径 ────────────────────────────────────────────
+
+def _mutate_and_expect_error(
+    mutator,
+    *,
+    env: dict[str, str] | None = None,
+    match: str | None = None,
+) -> None:
+    raw = _valid_raw_showroom()
+    mutator(raw)
+    eff_env = {"REBOT_TRIGGER_TOKEN": "tok-123"} if env is None else env
+    with pytest.raises(ValueError, match=match):
+        parse_showroom_config(raw, env=eff_env)
+
+
+def test_B20_yaml_validation_all_failure_paths() -> None:
+    """B20: 覆盖未知字段、空短语、动作间重复短语、非法 key、缺 token 等所有失败路径。"""
+    # 1. showroom missing / not mapping
+    with pytest.raises(ValueError, match="mapping"):
+        parse_showroom_config(None, env={"REBOT_TRIGGER_TOKEN": "tok"})
+
+    # 2. Unknown fields at every level
+    _mutate_and_expect_error(lambda r: r.__setitem__("extra_top", 1), match="unknown field")
+    _mutate_and_expect_error(lambda r: r["arm"].__setitem__("token", "leaked"), match="unknown field")
+    _mutate_and_expect_error(
+        lambda r: r["actions"]["dance"].__setitem__("extra", True), match="unknown field"
+    )
+    _mutate_and_expect_error(
+        lambda r: r["replies"].__setitem__("EXTRA_CODE", "x"), match="unknown field"
+    )
+    _mutate_and_expect_error(
+        lambda r: r["reachy"].__setitem__("unknown_opt", 1), match="unknown field"
+    )
+
+    # 3. Missing / blank / bad token_env
+    _mutate_and_expect_error(lambda r: None, env={}, match="missing arm trigger token")
+    _mutate_and_expect_error(
+        lambda r: None, env={"REBOT_TRIGGER_TOKEN": "   "}, match="missing arm trigger token"
+    )
+    _mutate_and_expect_error(
+        lambda r: r["arm"].__setitem__("token_env", "bad-var-name!"),
+        match="environment variable name",
+    )
+    _mutate_and_expect_error(
+        lambda r: r["arm"].__setitem__("token_env", "${REBOT_TRIGGER_TOKEN}"),
+        match="environment variable name",
+    )
+
+    # 4. Invalid URL / embedded creds / bad timeouts / bad azimuth
+    _mutate_and_expect_error(
+        lambda r: r["arm"].__setitem__("base_url", "ftp://127.0.0.1:5000"), match="http"
+    )
+    _mutate_and_expect_error(
+        lambda r: r["arm"].__setitem__("base_url", "http://user:pass@127.0.0.1:5000"),
+        match="credentials",
+    )
+    _mutate_and_expect_error(
+        lambda r: r["arm"].__setitem__("connect_timeout_s", 0), match="connect_timeout_s"
+    )
+    _mutate_and_expect_error(
+        lambda r: r["arm"].__setitem__("request_timeout_s", -1), match="request_timeout_s"
+    )
+    _mutate_and_expect_error(
+        lambda r: r["arm"].__setitem__("stop_timeout_s", 2.5), match="stop_timeout_s"
+    )
+    _mutate_and_expect_error(
+        lambda r: r["arm"].__setitem__("azimuth_deg", 200), match="azimuth_deg"
+    )
+
+    # 5. Invalid action keys (contract §3: ^[a-z][a-z0-9_-]{0,31}$)
+    for bad_key in ("Dance", "1dance", "跳个舞", "a" * 33, "bad key", ""):
+        def _set_bad(r: dict[str, Any], k: str = bad_key) -> None:
+            r["actions"][k] = {"phrases": ["新动作"], "start": "好。"}
+
+        _mutate_and_expect_error(_set_bad, match="invalid action key")
+
+    # 6. Empty actions / empty phrases / punctuation-only phrase / empty start
+    _mutate_and_expect_error(lambda r: r.__setitem__("actions", {}), match="non-empty")
+    _mutate_and_expect_error(
+        lambda r: r["actions"]["dance"].__setitem__("phrases", []), match="non-empty"
+    )
+    _mutate_and_expect_error(
+        lambda r: r["actions"]["dance"].__setitem__("phrases", ["  "]), match="empty"
+    )
+    _mutate_and_expect_error(
+        lambda r: r["actions"]["dance"].__setitem__("phrases", ["！？。"]), match="empty"
+    )
+    _mutate_and_expect_error(
+        lambda r: r["actions"]["dance"].__setitem__("start", "  "), match="start"
+    )
+
+    # 7. Duplicate phrases within action and across actions
+    _mutate_and_expect_error(
+        lambda r: r["actions"]["dance"].__setitem__("phrases", ["跳个舞", "跳个舞！"]),
+        match="duplicate action phrase",
+    )
+    _mutate_and_expect_error(
+        lambda r: r["actions"]["lift"]["phrases"].append("跳舞"),
+        match="duplicate action phrase",
+    )
+
+    # 8. Stop phrases empty / duplicate / overlapping action phrase
+    _mutate_and_expect_error(
+        lambda r: r.__setitem__("stop_phrases", [""]), match="empty"
+    )
+    _mutate_and_expect_error(
+        lambda r: r.__setitem__("stop_phrases", ["别跳了", "别跳了！"]), match="duplicate"
+    )
+    _mutate_and_expect_error(
+        lambda r: r.__setitem__("stop_phrases", ["跳舞"]), match="duplicates action phrase"
+    )
+
+    # 9. Replies missing required key / empty string
+    _mutate_and_expect_error(
+        lambda r: r["replies"].pop("ARM_ESTOP"), match="missing required key"
+    )
+    _mutate_and_expect_error(
+        lambda r: r["replies"].__setitem__("ARM_BUSY", ""), match="non-empty"
+    )
+
+    # 10. Reachy invalid transport / invalid bool / bad url
+    _mutate_and_expect_error(
+        lambda r: r["reachy"].__setitem__("transport", "bluetooth"), match="wired.*wireless"
+    )
+    _mutate_and_expect_error(
+        lambda r: r["reachy"].__setitem__("enabled", "maybe"), match="boolean"
+    )
+    _mutate_and_expect_error(
+        lambda r: r["reachy"].update({"enabled": True, "base_url": "not-a-url"}),
+        match="http",
+    )
+
+    # 11. Token never appears in repr(ArmConfig)
+    parsed = parse_showroom_config(_valid_raw_showroom(), env={"REBOT_TRIGGER_TOKEN": "SUPER-SECRET-TOKEN"})
+    assert "SUPER-SECRET-TOKEN" not in repr(parsed)
+    assert "SUPER-SECRET-TOKEN" not in repr(parsed.arm)
+
+    # 12. YAML control_api_key forbidden
+    cfg_bad_meta = _valid_config()
+    cfg_bad_meta.metadata["control_api_key"] = "yaml-secret"
+    with pytest.raises(ValueError, match="control_api_key"):
+        validate_runtime_guards(cfg_bad_meta, env={"OVS_AGENT_SERVER_LOOP": "0"})
+
+
+def test_B16_non_loopback_bind_requires_control_api_key() -> None:
+    """B16 (config guard): 非回环监听且无 OVS_CONTROL_API_KEY 拒绝启动。"""
+    for host in ("0.0.0.0", "::", "192.168.1.50", "example.local"):
+        with pytest.raises(ValueError, match="OVS_CONTROL_API_KEY"):
+            validate_dashboard_bind_security(env={"OVS_DEBUG_DASHBOARD_BIND": host})
+        # With key set -> allowed
+        validate_dashboard_bind_security(
+            env={"OVS_DEBUG_DASHBOARD_BIND": host, "OVS_CONTROL_API_KEY": "k-1"}
+        )
+
+    for loopback in ("127.0.0.1", "::1", "[::1]", "localhost", ""):
+        validate_dashboard_bind_security(env={"OVS_DEBUG_DASHBOARD_BIND": loopback})
+
+
+# ── B21 & B22: A/B 配置完整构造应用 + 形态 A 零次 Reachy 请求 ─────────────
+
+@pytest.mark.parametrize(
+    "config_path,expect_reachy,expect_transport",
+    [
+        (DEFAULT_APP_CONFIG, False, "wired"),
+        (DEPLOY_DIR / "mode-a.yaml", False, "wired"),
+        (DEPLOY_DIR / "mode-b1.yaml", True, "wireless"),
+        (DEPLOY_DIR / "mode-b2.yaml", True, "wired"),
+    ],
+)
+def test_B22_all_scenario_configs_construct_app(
+    monkeypatch: pytest.MonkeyPatch,
+    config_path: Path,
+    expect_reachy: bool,
+    expect_transport: str,
+) -> None:
+    """B22: 默认配置与 A/B1/B2 三份场景配置均能完整加载并构造 ShowroomDirectorApp。"""
+    monkeypatch.setenv("REBOT_TRIGGER_TOKEN", "placeholder-token")
+    monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+    monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
+    monkeypatch.setenv("WAKEWORD_BACKEND", "disabled")
+
+    cfg = load_config(config_path)
+    app = ShowroomDirectorApp(cfg)
+    assert app.showroom_config.reachy.enabled is expect_reachy
+    assert app.showroom_config.reachy.transport == expect_transport
+    assert (app.reachy_plugin is not None) is expect_reachy
+    assert app.modes.get("showroom") is not None
+    assert app.tool_registry.list_openai_tools() == []
+
+
+@pytest.mark.asyncio
+async def test_B21_mode_a_zero_reachy_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """B21: 形态 A（reachy.enabled=false）在唤醒、状态切换、动作与停止期间零次 Reachy 请求。"""
+    from aiohttp import web
+
+    reachy_hits: list[str] = []
+
+    async def _any_reachy(request: web.Request) -> web.Response:
+        reachy_hits.append(f"{request.method} {request.path}")
+        return web.json_response({"ok": True})
+
+    arm_hits: list[str] = []
+
+    async def _arm_trigger(request: web.Request) -> web.Response:
+        arm_hits.append("trigger")
+        return web.json_response(
+            {"run_id": "run-a", "status": "running", "expected_duration_s": 5.0, "deduplicated": False},
+            status=202,
+        )
+
+    async def _arm_stop(request: web.Request) -> web.Response:
+        arm_hits.append("stop")
+        return web.json_response({"ok": True})
+
+    reachy_web = web.Application()
+    reachy_web.router.add_route("*", "/{tail:.*}", _any_reachy)
+    reachy_runner = web.AppRunner(reachy_web)
+    await reachy_runner.setup()
+    reachy_site = web.TCPSite(reachy_runner, "127.0.0.1", 0)
+    await reachy_site.start()
+    reachy_port = reachy_site._server.sockets[0].getsockname()[1]
+
+    arm_web = web.Application()
+    arm_web.router.add_post("/api/trigger", _arm_trigger)
+    arm_web.router.add_post("/api/actions/stop", _arm_stop)
+    arm_runner = web.AppRunner(arm_web)
+    await arm_runner.setup()
+    arm_site = web.TCPSite(arm_runner, "127.0.0.1", 0)
+    await arm_site.start()
+    arm_port = arm_site._server.sockets[0].getsockname()[1]
+
+    try:
+        monkeypatch.setenv("REBOT_TRIGGER_TOKEN", "mode-a-tok")
+        monkeypatch.setenv("REBOT_BASE_URL", f"http://127.0.0.1:{arm_port}")
+        monkeypatch.setenv("REACHY_BASE_URL", f"http://127.0.0.1:{reachy_port}")
+        monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+        monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
+        monkeypatch.setenv("WAKEWORD_BACKEND", "disabled")
+
+        cfg = load_config(DEPLOY_DIR / "mode-a.yaml")
+        app = ShowroomDirectorApp(cfg)
+        assert app.reachy_plugin is None
+
+        await app.broadcast("on_wake", {"source": "test"})
+        for st in ("listening", "thinking", "speaking", "idle"):
+            await app.broadcast("on_state_change", {"state": st, "prev": "idle"})
+        res = await app.showroom_service.trigger("dance", speak=False)
+        assert res.started is True
+        stop_res = await app.showroom_service.stop(cancel_dialogue=False)
+        assert stop_res.ok is True
+        await app.showroom_service.close()
+
+        assert arm_hits == ["trigger", "stop"]
+        assert reachy_hits == []
+    finally:
+        await reachy_runner.cleanup()
+        await arm_runner.cleanup()
+
+
+# ── B40: 两档 compose config 校验通过；R2100 为 2+2 线程、无 edge-llm ────────
+
+def test_B40_compose_files_valid_and_r2100_constraints() -> None:
+    """B40: J4012 与 R2100 两档 compose 均通过 config 校验；R2100 为 2+2 线程且无 edge-llm。"""
+    j4012_path = DEPLOY_DIR / "docker-compose.j4012.yml"
+    r2100_path = DEPLOY_DIR / "docker-compose.r2100.yml"
+    env_example = DEPLOY_DIR / ".env.example"
+
+    assert j4012_path.is_file()
+    assert r2100_path.is_file()
+    assert env_example.is_file()
+
+    j4012_raw = yaml.safe_load(j4012_path.read_text(encoding="utf-8"))
+    r2100_raw = yaml.safe_load(r2100_path.read_text(encoding="utf-8"))
+
+    # R2100: NO edge-llm service, 2+2 CPU threads
+    r2100_services = r2100_raw["services"]
+    assert "llm" not in r2100_services
+    assert all("edge-llm" not in str(v) for v in r2100_services.values())
+    speech_env = r2100_services["speech"]["environment"]
+    assert speech_env["STREAMING_ASR_NUM_THREADS"] == "${STREAMING_ASR_NUM_THREADS:-2}"
+    assert speech_env["TTS_NUM_THREADS"] == "${TTS_NUM_THREADS:-2}"
+    assert r2100_services["director"]["environment"]["OVS_AGENT_SERVER_LOOP"] == "0"
+
+    # J4012: optional local-llm on port 1828, director server-loop off
+    j4012_services = j4012_raw["services"]
+    assert j4012_services["llm"]["profiles"] == ["local-llm"]
+    assert str(j4012_services["llm"]["environment"]["PORT"]) == "1828"
+    assert j4012_services["director"]["environment"]["OVS_AGENT_SERVER_LOOP"] == "0"
+
+    # Verify docker compose config passes when docker CLI is available
+    docker_bin = shutil.which("docker")
+    if docker_bin is not None:
+        for cmd in (
+            [docker_bin, "compose", "-f", str(j4012_path), "--env-file", str(env_example), "config", "-q"],
+            [docker_bin, "compose", "-f", str(j4012_path), "--profile", "local-llm", "--env-file", str(env_example), "config", "-q"],
+            [docker_bin, "compose", "-f", str(r2100_path), "--env-file", str(env_example), "config", "-q"],
+        ):
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            assert proc.returncode == 0, f"{cmd} failed: {proc.stderr}"

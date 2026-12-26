@@ -1,0 +1,119 @@
+"""ShowroomMode: deterministic voice routing mode for showroom_director."""
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any
+
+from ovs_agent.app_mode import AppMode, LLMTimeoutError, ModeContext
+from ovs_agent.plugins.llm_availability import LLMUnavailable
+
+from .config import ShowroomConfig
+from .router import RouteKind, ShowroomRouter
+from .service import ShowroomService
+
+logger = logging.getLogger(__name__)
+
+
+class ShowroomMode(AppMode):
+    """Single deterministic mode for showroom_director.
+
+    Routes normalized final utterances through ShowroomRouter first:
+      1. STOP      -> ShowroomService.stop (arm stop first, cancel dialogue/Reachy)
+      2. BLOCKED   -> fallback to default LLM dialogue (0 arm triggers)
+      3. AMBIGUOUS -> ask visitor to clarify (0 arm triggers, no LLM call)
+      4. ACTION    -> ShowroomService.trigger (0 LLM calls)
+      5. CHAT      -> default LLM dialogue; fixed reply when LLM is unavailable
+    """
+
+    name = "showroom"
+    display_name = "Showroom Director"
+    icon = "🤖"
+    description = "Deterministic showroom arm control with optional chat fallback."
+    produces_tts = True
+
+    def __init__(
+        self,
+        router: ShowroomRouter,
+        service: ShowroomService,
+        config: ShowroomConfig,
+        *,
+        on_silent_turn: Any = None,
+    ) -> None:
+        self.router = router
+        self.service = service
+        self.config = config
+        self._on_silent_turn = on_silent_turn
+
+    def _restore_idle_if_silent(self) -> None:
+        if callable(self._on_silent_turn):
+            try:
+                self._on_silent_turn()
+            except Exception:
+                logger.debug("on_silent_turn callback failed", exc_info=True)
+
+    async def _run_dialogue_with_fallback(self, ctx: ModeContext, text: str) -> None:
+        """Run default dialogue turn; speak fixed fallback line if LLM is unavailable."""
+        cfg = getattr(ctx, "config", None)
+        if cfg is not None:
+            sl_fn = getattr(cfg, "server_loop_enabled", None)
+            if (callable(sl_fn) and sl_fn()) or bool(getattr(cfg, "server_loop", False)):
+                raise RuntimeError("showroom_director forbids server-loop mode")
+
+        try:
+            await ctx.run_default_dialogue_turn(text)
+        except asyncio.CancelledError:
+            raise
+        except (LLMUnavailable, LLMTimeoutError) as exc:
+            logger.warning("LLM unavailable during showroom chat (%s); speaking fallback", exc)
+            await ctx.speak(self.config.replies.llm_unavailable)
+        except Exception as exc:
+            # Any network/API/client error from the LLM backend degrades cleanly
+            # to the fixed fallback line without breaking arm control.
+            logger.warning(
+                "LLM dialogue turn failed (%s: %s); speaking fallback",
+                type(exc).__name__,
+                exc,
+            )
+            await ctx.speak(self.config.replies.llm_unavailable)
+
+    async def on_user_utterance(self, ctx: ModeContext, text: str) -> None:
+        decision = self.router.route(text)
+        logger.info(
+            "showroom route: kind=%s action=%s reason=%s norm=%r",
+            decision.kind.value,
+            decision.action_key,
+            decision.reason,
+            decision.normalized,
+        )
+
+        if decision.kind == RouteKind.EMPTY:
+            self._restore_idle_if_silent()
+            return
+
+        if decision.kind == RouteKind.STOP:
+            res = await self.service.stop(source="voice_mode", ctx=ctx, cancel_dialogue=True)
+            if not res.spoken_text:
+                self._restore_idle_if_silent()
+            return
+
+        if decision.kind == RouteKind.AMBIGUOUS:
+            await ctx.speak(self.config.replies.ambiguous)
+            return
+
+        if decision.kind == RouteKind.ACTION and decision.action_key is not None:
+            res = await self.service.trigger(
+                decision.action_key,
+                source="voice_mode",
+                ctx=ctx,
+                speak=True,
+            )
+            if not res.spoken_text:
+                self._restore_idle_if_silent()
+            return
+
+        # BLOCKED (negation/question/reported speech) or CHAT -> normal dialogue, 0 arm triggers.
+        await self._run_dialogue_with_fallback(ctx, text)
+
+
+__all__ = ["ShowroomMode"]

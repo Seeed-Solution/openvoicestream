@@ -1,0 +1,289 @@
+"""Async HTTP client for the arm trigger/stop/state API (contract §2, §4–§6)."""
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+import aiohttp
+
+from .config import ArmConfig
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ArmTriggerResponse:
+    http_status: int | None
+    data: dict[str, Any] | None = None
+    code: str | None = None
+    message: str | None = None
+    run_id: str | None = None
+    status: str | None = None
+    expected_duration_s: float | None = None
+    deduplicated: bool | None = None
+    error_kind: str | None = None  # None | "timeout" | "connect" | "invalid_json" | "http_error"
+    error_detail: str | None = None
+
+    @property
+    def is_running_accepted(self) -> bool:
+        """True ONLY when HTTP 202 AND status == 'running' (contract §8.2)."""
+        return (
+            self.error_kind is None
+            and self.http_status == 202
+            and self.status == "running"
+            and bool(self.run_id)
+        )
+
+
+@dataclass(frozen=True)
+class ArmStopResponse:
+    ok: bool
+    http_status: int | None = None
+    data: dict[str, Any] | None = None
+    error_kind: str | None = None
+    error_detail: str | None = None
+
+
+class ArmClient:
+    """Thin aiohttp client for `rebot-teleop-interact` trigger endpoints.
+
+    Security invariants:
+    - Never logs, formats, or embeds the Bearer token in URLs or error messages.
+    - Uses explicit connect and total timeouts.
+    """
+
+    def __init__(
+        self,
+        config: ArmConfig,
+        *,
+        session: aiohttp.ClientSession | None = None,
+    ) -> None:
+        self._config = config
+        self._external_session = session is not None
+        self._session: aiohttp.ClientSession | None = session
+
+    @property
+    def base_url(self) -> str:
+        return self._config.base_url
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self._config.token}",
+            "Accept": "application/json",
+        }
+
+    def _ensure_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession()
+            self._external_session = False
+        return self._session
+
+    async def close(self) -> None:
+        if self._session is not None and not self._external_session and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+    async def trigger(self, action: str, request_id: str) -> ArmTriggerResponse:
+        """POST /api/trigger with {action, request_id}."""
+        url = f"{self._config.base_url}/api/trigger"
+        timeout = aiohttp.ClientTimeout(
+            total=self._config.request_timeout_s,
+            sock_connect=self._config.connect_timeout_s,
+        )
+        payload = {"action": action, "request_id": request_id}
+        session = self._ensure_session()
+        try:
+            async with session.post(
+                url,
+                json=payload,
+                headers=self._headers(),
+                timeout=timeout,
+            ) as resp:
+                status = resp.status
+                raw_text = await resp.text()
+        except (asyncio.TimeoutError, aiohttp.ServerTimeoutError) as exc:
+            logger.warning(
+                "arm trigger timeout: action=%s request_id=%s (%s)",
+                action,
+                request_id,
+                type(exc).__name__,
+            )
+            return ArmTriggerResponse(
+                http_status=None,
+                error_kind="timeout",
+                error_detail=type(exc).__name__,
+            )
+        except (aiohttp.ClientError, OSError) as exc:
+            logger.warning(
+                "arm trigger connection error: action=%s request_id=%s (%s)",
+                action,
+                request_id,
+                type(exc).__name__,
+            )
+            return ArmTriggerResponse(
+                http_status=None,
+                error_kind="connect",
+                error_detail=type(exc).__name__,
+            )
+
+        data: dict[str, Any] | None = None
+        if raw_text.strip():
+            try:
+                import json
+
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except Exception:
+                data = None
+
+        if data is None:
+            logger.warning(
+                "arm trigger non-JSON response: status=%s action=%s request_id=%s",
+                status,
+                action,
+                request_id,
+            )
+            if status in (401, 403):
+                return ArmTriggerResponse(
+                    http_status=status,
+                    code="UNAUTHORIZED" if status == 401 else "FORBIDDEN",
+                    error_kind="http_error",
+                    error_detail=f"HTTP {status} non-JSON",
+                )
+            return ArmTriggerResponse(
+                http_status=status,
+                error_kind="invalid_json",
+                error_detail=f"HTTP {status} non-JSON body",
+            )
+
+        if status == 202:
+            run_id = data.get("run_id")
+            run_status = data.get("status")
+            dur_raw = data.get("expected_duration_s")
+            try:
+                expected_duration_s = float(dur_raw) if dur_raw is not None else None
+            except (TypeError, ValueError):
+                expected_duration_s = None
+            dedup = data.get("deduplicated")
+            return ArmTriggerResponse(
+                http_status=202,
+                data=data,
+                run_id=str(run_id) if isinstance(run_id, str) and run_id else None,
+                status=str(run_status) if isinstance(run_status, str) else None,
+                expected_duration_s=expected_duration_s,
+                deduplicated=bool(dedup) if isinstance(dedup, bool) else None,
+                error_kind=None,
+            )
+
+        code = data.get("code")
+        message = data.get("message")
+        return ArmTriggerResponse(
+            http_status=status,
+            data=data,
+            code=str(code) if isinstance(code, str) and code else None,
+            message=str(message) if isinstance(message, str) else None,
+            error_kind="http_error",
+            error_detail=f"HTTP {status} code={code!r}",
+        )
+
+    async def stop(self, *, timeout_s: float | None = None) -> ArmStopResponse:
+        """POST /api/actions/stop (idempotent, timeout strictly <= 2.0s)."""
+        eff_timeout = min(
+            float(timeout_s if timeout_s is not None else self._config.stop_timeout_s),
+            2.0,
+        )
+        eff_connect = min(self._config.connect_timeout_s, eff_timeout)
+        url = f"{self._config.base_url}/api/actions/stop"
+        timeout = aiohttp.ClientTimeout(total=eff_timeout, sock_connect=eff_connect)
+        session = self._ensure_session()
+        try:
+            async with session.post(
+                url,
+                headers=self._headers(),
+                timeout=timeout,
+            ) as resp:
+                status = resp.status
+                raw_text = await resp.text()
+        except (asyncio.TimeoutError, aiohttp.ServerTimeoutError) as exc:
+            logger.error("arm stop timeout after %.2fs (%s)", eff_timeout, type(exc).__name__)
+            return ArmStopResponse(
+                ok=False,
+                http_status=None,
+                error_kind="timeout",
+                error_detail=type(exc).__name__,
+            )
+        except (aiohttp.ClientError, OSError) as exc:
+            logger.error("arm stop connection error (%s)", type(exc).__name__)
+            return ArmStopResponse(
+                ok=False,
+                http_status=None,
+                error_kind="connect",
+                error_detail=type(exc).__name__,
+            )
+
+        data: dict[str, Any] | None = None
+        if raw_text.strip():
+            try:
+                import json
+
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except Exception:
+                data = None
+
+        if 200 <= status < 300:
+            return ArmStopResponse(ok=True, http_status=status, data=data)
+
+        logger.error("arm stop rejected: HTTP %s", status)
+        return ArmStopResponse(
+            ok=False,
+            http_status=status,
+            data=data,
+            error_kind="http_error",
+            error_detail=f"HTTP {status}",
+        )
+
+    async def get_state(self, *, timeout_s: float | None = None) -> dict[str, Any] | None:
+        """GET /api/state."""
+        eff_timeout = float(timeout_s if timeout_s is not None else self._config.request_timeout_s)
+        url = f"{self._config.base_url}/api/state"
+        timeout = aiohttp.ClientTimeout(
+            total=eff_timeout,
+            sock_connect=min(self._config.connect_timeout_s, eff_timeout),
+        )
+        session = self._ensure_session()
+        try:
+            async with session.get(url, headers=self._headers(), timeout=timeout) as resp:
+                if resp.status != 200:
+                    return None
+                parsed = await resp.json(content_type=None)
+                return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            logger.debug("arm get_state failed", exc_info=True)
+            return None
+
+    async def get_run(self, run_id: str, *, timeout_s: float | None = None) -> dict[str, Any] | None:
+        """GET /api/runs/{run_id}."""
+        eff_timeout = float(timeout_s if timeout_s is not None else self._config.request_timeout_s)
+        url = f"{self._config.base_url}/api/runs/{run_id}"
+        timeout = aiohttp.ClientTimeout(
+            total=eff_timeout,
+            sock_connect=min(self._config.connect_timeout_s, eff_timeout),
+        )
+        session = self._ensure_session()
+        try:
+            async with session.get(url, headers=self._headers(), timeout=timeout) as resp:
+                if resp.status != 200:
+                    return None
+                parsed = await resp.json(content_type=None)
+                return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            logger.debug("arm get_run failed for run_id=%s", run_id, exc_info=True)
+            return None
+
+
+__all__ = ["ArmClient", "ArmStopResponse", "ArmTriggerResponse"]
