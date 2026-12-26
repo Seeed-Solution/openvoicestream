@@ -1,4 +1,4 @@
-"""Deterministic routing tests for showroom_director (B01–B05, whitelist actions + permissive stop).
+"""Deterministic routing tests for showroom_director (B01–B05, B08a: whitelist actions + permissive stop).
 
 Covers every review counterexample plus >=15 utterances per category, with both
 router-level classification checks and end-to-end HTTP stub assertions in
@@ -19,7 +19,7 @@ def make_test_router() -> ShowroomRouter:
             key="lift",
             phrases=("举起来", "抬起来"),
             objects=("把机械臂", "把手臂", "把它", "把盒子", "把箱子", "把东西"),
-            start="好，我举起来。",
+            start="好，看我的。",
         ),
     }
     return ShowroomRouter(

@@ -36,7 +36,7 @@ def _valid_raw_showroom() -> dict[str, Any]:
         },
         "actions": {
             "dance": {"phrases": ["跳个舞", "跳舞"], "start": "好，看我跳。"},
-            "lift": {"phrases": ["举起来", "抬起来"], "start": "好，我举起来。"},
+            "lift": {"phrases": ["举起来", "抬起来"], "start": "好，看我的。"},
         },
         "stop_phrases": ["别跳了", "不要动了"],
         "replies": {
@@ -260,6 +260,59 @@ def test_B20_yaml_validation_all_failure_paths() -> None:
         validate_runtime_guards(cfg_bad_meta, env={"OVS_AGENT_SERVER_LOOP": "0"})
 
 
+# ── B08b (Review A): 防自触发 —— 所有固定话术不得包含任何动作短语 ─────────
+
+def test_B08b_anti_self_trigger_rejects_action_phrases_in_spoken_texts() -> None:
+    """B08b: 开始语、提示语及全部 replies（含默认值）不得包含任何动作短语，违反则启动报错。"""
+    # 1. Start text containing own action phrase (previously "好，我举起来。")
+    _mutate_and_expect_error(
+        lambda r: r["actions"]["lift"].__setitem__("start", "好，我举起来。"),
+        match="self-trigger",
+    )
+    # 2. Start text containing traditional/punctuated variant of action phrase
+    _mutate_and_expect_error(
+        lambda r: r["actions"]["lift"].__setitem__("start", "好，我舉起來！"),
+        match="self-trigger",
+    )
+    # 3. Start text containing ANOTHER action's phrase
+    _mutate_and_expect_error(
+        lambda r: r["actions"]["dance"].__setitem__("start", "好，先抬起来看看。"),
+        match="self-trigger",
+    )
+    # 4. action_only_hint containing action phrase (previously "我可以跳舞，也可以举起来...")
+    _mutate_and_expect_error(
+        lambda r: r["replies"].__setitem__(
+            "action_only_hint", "我可以跳舞，也可以举起来，直接跟我说就行。"
+        ),
+        match="self-trigger",
+    )
+    # 5. Any required/optional reply containing an action phrase
+    for reply_key, bad_text in [
+        ("ARM_BUSY", "机械臂正在跳舞，请稍等。"),
+        ("ARM_IN_TELEOP", "遥操作中，不能举起来。"),
+        ("ARM_OFFLINE", "离线了，没法抬起来。"),
+        ("ARM_ESTOP", "急停了，先别跳个舞。"),
+        ("unknown", "暂时不能跳舞。"),
+        ("llm_unavailable", "你可以让我跳舞。"),
+        ("stop_failed", "跳舞没能停下来，请按急停。"),
+    ]:
+        _mutate_and_expect_error(
+            lambda r, k=reply_key, t=bad_text: r["replies"].__setitem__(k, t),
+            match="self-trigger",
+        )
+    # 6. Default reply colliding with a custom action phrase ("急停" in DEFAULT_REPLIES["stop_failed"])
+    _mutate_and_expect_error(
+        lambda r: r["actions"].__setitem__(
+            "wave", {"phrases": ["急停"], "start": "好的。"}
+        ),
+        match="self-trigger",
+    )
+    # 7. Clean defaults pass and have expected safe wording
+    parsed = parse_showroom_config(_valid_raw_showroom(), env={"REBOT_TRIGGER_TOKEN": "tok"})
+    assert parsed.actions["lift"].start == "好，看我的。"
+    assert parsed.replies.action_only_hint == "想看表演，请照着提示牌上的话跟我说。"
+
+
 def test_B16_non_loopback_bind_requires_control_api_key() -> None:
     """B16 (config guard): 非回环监听且无 OVS_CONTROL_API_KEY 拒绝启动。"""
     for host in ("0.0.0.0", "::", "192.168.1.50", "example.local"):
@@ -296,11 +349,15 @@ def test_B22_all_scenario_configs_construct_app(
     monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
     monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
     monkeypatch.setenv("WAKEWORD_BACKEND", "disabled")
+    monkeypatch.setenv("AUDIO_INPUT_DEVICE", "reSpeaker-test-in")
+    monkeypatch.setenv("AUDIO_OUTPUT_DEVICE", "usb-speaker-test-out")
 
     from ovs_agent.llm.noop import NoopLLM
     from ovs_agent.plugins.llm_availability import LLMAvailabilityPlugin
 
     cfg = load_config(config_path)
+    assert cfg.audio_input_device == "reSpeaker-test-in"
+    assert cfg.audio_output_device == "usb-speaker-test-out"
     app = ShowroomDirectorApp(cfg)
     assert app.showroom_config.dialogue_enabled is False
     assert isinstance(app.llm, NoopLLM)
@@ -311,6 +368,8 @@ def test_B22_all_scenario_configs_construct_app(
     assert (app.reachy_plugin is not None) is expect_reachy
     assert app.modes.get("showroom") is not None
     assert app.tool_registry.list_openai_tools() == []
+    assert app.showroom_config.actions["lift"].start == "好，看我的。"
+    assert app.showroom_config.replies.action_only_hint == "想看表演，请照着提示牌上的话跟我说。"
 
     # Contract v1.1: stop holds pose in place (no homing on stop), so no reply may claim "回到原位".
     replies_dump = repr(app.showroom_config.replies)
@@ -405,23 +464,34 @@ def test_B40_compose_files_valid_j4012_and_rk3576(monkeypatch: pytest.MonkeyPatc
     assert not r2100_removed_path.exists(), "R2100 compose must be removed per contract v1.2+"
     assert env_example.is_file()
 
+    # No residual R2100 references anywhere in deploy/showroom/ (Review B.7).
+    for p in DEPLOY_DIR.iterdir():
+        if p.is_file():
+            assert "r2100" not in p.read_text(encoding="utf-8").lower(), (
+                f"residual R2100 mention in {p}"
+            )
+
     j4012_raw = yaml.safe_load(j4012_path.read_text(encoding="utf-8"))
     rk3576_raw = yaml.safe_load(rk3576_override_path.read_text(encoding="utf-8"))
 
-    # J4012 (v1.3 first-field default): NO edge-llm service, B2 + action-only default
+    # J4012 (v1.5 first-field default): NO edge-llm service, B2 + action-only default,
+    # OVS_AUTO_DOWNLOAD_ARTIFACTS defaults to 1, director has local build:.
     j4012_services = j4012_raw["services"]
     assert set(j4012_services.keys()) == {"profile-init", "speech", "director"}
     assert "llm" not in j4012_services
     assert all("edge-llm-chat-service" not in str(v) for v in j4012_services.values())
+    assert j4012_services["speech"]["environment"]["OVS_AUTO_DOWNLOAD_ARTIFACTS"] == "${OVS_AUTO_DOWNLOAD_ARTIFACTS:-1}"
+    assert "build" in j4012_services["director"]
     assert j4012_services["director"]["environment"]["OVS_AGENT_SERVER_LOOP"] == "0"
     assert j4012_services["director"]["environment"]["DIALOGUE_ENABLED"] == "${DIALOGUE_ENABLED:-false}"
     assert j4012_services["director"]["environment"]["LLM_BACKEND"] == "${LLM_BACKEND:-noop}"
     assert any("mode-b2.yaml" in str(x) for x in j4012_services["director"]["command"])
 
-    # RK3576 override: NO local edge-llm / minicpm5 service; B2 + action-only default
+    # RK3576 override: NO local edge-llm / minicpm5 service; B2 + action-only default; build: present.
     rk_services = rk3576_raw["services"]
     assert "llm" not in rk_services
     assert all("edge-llm" not in str(v) and "minicpm5" not in str(v) for v in rk_services.values())
+    assert "build" in rk_services["director"]
     assert rk_services["director"]["environment"]["OVS_AGENT_SERVER_LOOP"] == "0"
     assert rk_services["director"]["environment"]["DIALOGUE_ENABLED"] == "${DIALOGUE_ENABLED:-false}"
     assert rk_services["director"]["environment"]["LLM_BACKEND"] == "${LLM_BACKEND:-noop}"
@@ -441,14 +511,50 @@ def test_B40_compose_files_valid_j4012_and_rk3576(monkeypatch: pytest.MonkeyPatc
     assert isinstance(app_no_llm.llm, NoopLLM)
     assert app_no_llm.config.llm_availability_enabled is False
 
-    # Verify docker compose config passes and inspect merged outputs when docker CLI is available.
+    # Verify docker compose config passes for BOTH templates x ALL 3 modes (6 combos).
     docker_bin = shutil.which("docker")
     if docker_bin is not None:
+        import os
+
+        for mode_file in ("mode-a.yaml", "mode-b1.yaml", "mode-b2.yaml"):
+            env_override = dict(os.environ, SHOWROOM_CONFIG=mode_file)
+            j_q = subprocess.run(
+                [docker_bin, "compose", "-f", str(j4012_path), "--env-file", str(env_example), "config", "-q"],
+                capture_output=True,
+                text=True,
+                env=env_override,
+                check=False,
+            )
+            assert j_q.returncode == 0, f"j4012 {mode_file} config -q failed: {j_q.stderr}"
+
+            rk_q = subprocess.run(
+                [
+                    docker_bin,
+                    "compose",
+                    "-f",
+                    str(rk_base_path),
+                    "-f",
+                    str(rk3576_override_path),
+                    "--env-file",
+                    str(env_example),
+                    "config",
+                    "-q",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_override,
+                check=False,
+            )
+            assert rk_q.returncode == 0, f"rk3576 {mode_file} config -q failed: {rk_q.stderr}"
+
         j_cmd = [docker_bin, "compose", "-f", str(j4012_path), "--env-file", str(env_example), "config"]
         j_proc = subprocess.run(j_cmd, capture_output=True, text=True, check=False)
         assert j_proc.returncode == 0, f"{j_cmd} failed: {j_proc.stderr}"
         j_merged = yaml.safe_load(j_proc.stdout)
         assert set(j_merged["services"].keys()) == {"profile-init", "speech", "director"}
+        assert j_merged["services"]["speech"]["environment"]["OVS_AUTO_DOWNLOAD_ARTIFACTS"] == "1"
+        assert Path(j_merged["services"]["director"]["build"]["context"]).resolve() == REPO_ROOT.resolve()
+        assert j_merged["services"]["director"]["build"]["dockerfile"] == "deploy/docker/Dockerfile.rk.agent"
 
         rk_cmd = [
             docker_bin,
@@ -472,6 +578,8 @@ def test_B40_compose_files_valid_j4012_and_rk3576(monkeypatch: pytest.MonkeyPatc
         assert speech["environment"]["OVS_PROFILE_DEFAULT"] == "rk3576-default"
         assert int(speech["mem_limit"]) == 5000 * 1024 * 1024
         director = merged_services["director"]
+        assert Path(director["build"]["context"]).resolve() == REPO_ROOT.resolve()
+        assert director["build"]["dockerfile"] == "deploy/docker/Dockerfile.rk.agent"
         assert director["environment"]["DIALOGUE_ENABLED"] == "false"
         assert director["environment"]["LLM_BACKEND"] == "noop"
         assert director["environment"]["LLM_BASE_URL"] == ""

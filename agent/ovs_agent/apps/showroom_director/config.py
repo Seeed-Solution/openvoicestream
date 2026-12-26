@@ -5,7 +5,7 @@ import ipaddress
 import math
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as dataclass_fields
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
@@ -108,7 +108,7 @@ DEFAULT_REPLIES: dict[str, str] = {
     "stopped": "这个动作已经被取消了。",
     "ambiguous": "你一次提到了好几个动作，请告诉我先做哪一个。",
     "llm_unavailable": "我现在聊不了天，不过你可以让我控制机械臂演示。",
-    "action_only_hint": "我可以跳舞，也可以举起来，直接跟我说就行。",
+    "action_only_hint": "想看表演，请照着提示牌上的话跟我说。",
     "stop_failed": "没能停下来，请按现场急停。",
 }
 
@@ -485,6 +485,32 @@ def parse_showroom_config(
             raise ValueError(f"metadata.showroom.replies.{k} must be a non-empty string")
         reply_kwargs[k] = v.strip()
     replies_cfg = RepliesConfig(**reply_kwargs)
+
+    # ── anti-self-trigger validation (contract v1.4+ §8.2 / B08b) ──
+    # No spoken fixed text (action start lines, action_only_hint, or any reply
+    # including defaults) may contain any configured action phrase, preventing
+    # speaker audio picked up by the mic from self-triggering the arm.
+    action_phrase_norms: list[tuple[str, str, str]] = [
+        (a_key, raw_p, normalize_phrase(raw_p))
+        for a_key, a_cfg in actions.items()
+        for raw_p in a_cfg.phrases
+    ]
+    spoken_entries: list[tuple[str, str]] = [
+        (f"metadata.showroom.actions.{a_key}.start", a_cfg.start)
+        for a_key, a_cfg in actions.items()
+    ]
+    for reply_field in dataclass_fields(RepliesConfig):
+        spoken_entries.append(
+            (f"metadata.showroom.replies.{reply_field.name}", getattr(replies_cfg, reply_field.name))
+        )
+    for field_path, spoken_text in spoken_entries:
+        norm_spoken = normalize_phrase(spoken_text)
+        for a_key, raw_p, norm_p in action_phrase_norms:
+            if norm_p and norm_p in norm_spoken:
+                raise ValueError(
+                    f"{field_path} ({spoken_text!r}) must not contain action phrase "
+                    f"{raw_p!r} from action {a_key!r} (self-trigger risk)"
+                )
 
     # ── reachy ──
     raw_reachy = raw_showroom.get("reachy")
