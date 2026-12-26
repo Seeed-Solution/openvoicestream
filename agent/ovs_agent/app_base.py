@@ -965,6 +965,8 @@ class BaseApp:
             pass
         self._cancel_wake_command_timeout()
         self._clear_pending_asr_utterance()
+        if self._speaking_echo_tail_window_s() > 0.0:
+            self._clear_echo_tail()
         drain_task = getattr(self, "_playback_drain_task", None)
         if drain_task is not None and not drain_task.done():
             drain_task.cancel()
@@ -1219,6 +1221,29 @@ class BaseApp:
         THINKING.
         """
         return False
+
+    def _speaking_echo_tail_window_s(self) -> float:
+        """Optional subclass hook (default 0.0 = disabled): bounded window (s)
+        after a suppressed head-echo VAD segment ends during which late-arriving
+        ASRFinals are joined with the echo segment's accumulated prefix so split
+        stops still fire immediately while late non-stop fragments never trigger
+        actions.
+        """
+        return 0.0
+
+    def _clear_echo_tail(self) -> None:
+        self._echo_tail_active = False
+        self._echo_tail_until = 0.0
+        self._echo_tail_prefix = ""
+
+    def _is_echo_tail_active(self) -> bool:
+        if not getattr(self, "_echo_tail_active", False):
+            return False
+        import time as _t
+        if _t.monotonic() >= float(getattr(self, "_echo_tail_until", 0.0)):
+            self._clear_echo_tail()
+            return False
+        return True
 
     async def _sleep_after(self, timeout: float) -> None:
         try:
@@ -2967,6 +2992,8 @@ class BaseApp:
         self._eos_sent_this_turn = False
         if self._should_accumulate_speaking_asr_segment():
             self._clear_pending_asr_utterance()
+        if self._speaking_echo_tail_window_s() > 0.0:
+            self._clear_echo_tail()
         self._set_state(ConvState.IDLE)
         self._reset_sleep_timer()
 
@@ -3007,6 +3034,8 @@ class BaseApp:
                 len(self._pending_asr_utterance_text), timeout,
             )
         self._clear_pending_asr_utterance()
+        if self._speaking_echo_tail_window_s() > 0.0:
+            self._clear_echo_tail()
         logger.warning(
             "asr_final not received within %.1fs after asr_eos; "
             "assuming empty/dropped final — resetting to IDLE", timeout,
@@ -3136,7 +3165,19 @@ class BaseApp:
                             "client VAD: echo segment ended during playback; "
                             "not ending a user turn"
                         )
-                        if self._should_accumulate_speaking_asr_segment():
+                        tail_s = float(self._speaking_echo_tail_window_s())
+                        if tail_s > 0.0:
+                            import time as _t
+                            prior = self._take_pending_asr_utterance()
+                            prev_tail = (
+                                getattr(self, "_echo_tail_prefix", "")
+                                if self._is_echo_tail_active()
+                                else ""
+                            )
+                            self._echo_tail_prefix = _join_asr_segment_text(prev_tail, prior)
+                            self._echo_tail_until = _t.monotonic() + tail_s
+                            self._echo_tail_active = True
+                        elif self._should_accumulate_speaking_asr_segment():
                             self._clear_pending_asr_utterance()
                         self._vad_eos_sent = True
                     elif not self._vad_eos_sent:
@@ -3649,6 +3690,33 @@ class BaseApp:
             # pausing mid-sentence. Accumulate such segments and wait for
             # the post-EOS final instead of splitting one spoken sentence
             # into two LLM turns.
+            _echo_tail_stop = False
+            if self._is_echo_tail_active():
+                pending_now = self._take_pending_asr_utterance()
+                tail_prefix = _join_asr_segment_text(
+                    getattr(self, "_echo_tail_prefix", ""), pending_now
+                )
+                combined_echo = _join_asr_segment_text(tail_prefix, _final_text)
+                if self._is_stop_intent(combined_echo) or self._is_stop_intent(_final_text):
+                    self._clear_echo_tail()
+                    _final_text = combined_echo
+                    _echo_tail_stop = True
+                else:
+                    self._echo_tail_prefix = combined_echo
+                    logger.info(
+                        "echo-tail window suppressed late non-stop final %r "
+                        "(combined=%r, had_pending_eos=%s)",
+                        _final_text,
+                        combined_echo,
+                        _had_pending_eos,
+                    )
+                    if (
+                        _had_pending_eos
+                        and getattr(self, "_state", ConvState.IDLE) == ConvState.THINKING
+                    ):
+                        self._set_state(ConvState.IDLE)
+                        self._ensure_sleep_timer()
+                    return
             _state_allows_segment_accum = (
                 getattr(self, "_state", ConvState.IDLE)
                 in (ConvState.LISTENING, ConvState.BARGED_IN)
@@ -3659,7 +3727,8 @@ class BaseApp:
                 )
             )
             if (
-                bool(getattr(self.config, "client_vad_drive_eos", False))
+                not _echo_tail_stop
+                and bool(getattr(self.config, "client_vad_drive_eos", False))
                 and not _had_pending_eos
                 and _state_allows_segment_accum
             ):

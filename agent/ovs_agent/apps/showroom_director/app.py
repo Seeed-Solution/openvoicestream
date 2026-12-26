@@ -296,10 +296,26 @@ class ShowroomDirectorApp(MultiModeApp):
         service = getattr(self, "showroom_service", None)
         if router is None or service is None:
             return False
-        if router.route(text).kind != RouteKind.STOP:
+        stop_text: str | None = None
+        if router.route(text).kind == RouteKind.STOP:
+            stop_text = text
+        else:
+            prefix_parts: list[str] = []
+            if self._is_echo_tail_active():
+                tp = getattr(self, "_echo_tail_prefix", "")
+                if isinstance(tp, str) and tp:
+                    prefix_parts.append(tp)
+            pending = getattr(self, "_pending_asr_utterance_text", "")
+            if isinstance(pending, str) and pending:
+                prefix_parts.append(pending)
+            if prefix_parts:
+                combined = "".join(prefix_parts) + (text or "")
+                if router.route(combined).kind == RouteKind.STOP:
+                    stop_text = combined
+        if stop_text is None:
             return False
-        logger.info("showroom_director partial stop fast-path: %r", text)
-        task = service.dispatch_early_stop(text, source="partial_stop")
+        logger.info("showroom_director partial stop fast-path: %r (raw=%r)", stop_text, text)
+        task = service.dispatch_early_stop(stop_text, source="partial_stop")
         bridge = next(
             (p for p in self.plugins if isinstance(p, ShowroomStopBridgePlugin)),
             None,
@@ -335,6 +351,13 @@ class ShowroomDirectorApp(MultiModeApp):
     def _suppress_speaking_head_echo_eos(self) -> bool:
         """M3 #9: Keep head-500ms speaker leak from flipping SPEAKING -> THINKING."""
         return True
+
+    def _speaking_echo_tail_window_s(self) -> float:
+        """Bounded tail window (1.0 s) after a head-500ms echo segment ends so
+        late-arriving ASRFinals from that echo segment are joined with its
+        prefix (stopping on split negations, never falsely triggering actions).
+        """
+        return 1.0
 
     async def _should_defer_auto_sleep(self) -> bool:
         """P0 #2: Do not auto-sleep while an arm run is still active (bounded cap)."""
