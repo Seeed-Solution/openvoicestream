@@ -40,7 +40,14 @@ _LEADING_SEPARATORS = " \t\r\n\u3000.,!?;:'\"`~，。！？；：、‘’“”
 
 # ── 1. Permissive STOP patterns ──────────────────────────────────────────
 
-# Non-stop phrases containing "停" stripped ONLY from the stop-detection copy;
+# Emergency "won't stop" cues (checked BEFORE stripping non-stop compounds so
+# "怎么还不停", "怎么不停啊", "它不停", "怎么停不下来", "机械臂停不下来了"
+# always route to STOP while adverbial "不停地跳舞" / "请不停" stay non-stop).
+_EMERGENCY_WONT_STOP_RE = re.compile(
+    r"(?:怎么|为啥|为什么|咋|机械臂|手臂|机器人|它|这).{0,4}(?:不停|停不下)"
+)
+
+# Non-stop phrases containing "停" (or "结束") stripped ONLY from the stop-detection copy;
 # after stripping these, ANY remaining "停" triggers STOP (safety-first).
 _NON_STOP_COMPOUNDS = (
     "不要停下来",
@@ -57,7 +64,9 @@ _NON_STOP_COMPOUNDS = (
     "不用停",
     "别再停",
     "别停",
-    "不停",
+    "请不停",
+    "不停地",
+    "不停的",
     "停车场",
     "停车位",
     "停车费",
@@ -84,6 +93,7 @@ _NON_STOP_COMPOUNDS = (
     "停暖",
     "停气",
     "停摆",
+    "结束再试",
 )
 
 # Permissive explicit non-"停" stop substrings (Chinese).
@@ -92,8 +102,16 @@ _STOP_SUBSTRINGS = (
     "放下来",
     "放下",
     "住手",
+    "打住",
     "关掉",
     "关机",
+    "取消",
+    "结束",
+    "退出",
+    "终止",
+    "中止",
+    "算了",
+    "够了",
     "别动",
     "不要动",
     "别再动",
@@ -102,6 +120,12 @@ _STOP_SUBSTRINGS = (
     "不准动",
     "别乱动",
     "不要乱动",
+    "别做",
+    "不要做",
+    "别再做",
+    "不要再做",
+    "不用做",
+    "不做了",
     "别转",
     "不要转",
     "别再转",
@@ -164,7 +188,8 @@ _NEG_ACTION_PREFIX_ALTS = (
     "别",
 )
 _NEG_ACTION_FILLER = (
-    r"(?:给我|帮我|给它|把机械臂|把手臂|把它|把盒子|把箱子|把东西|机械臂|手臂|再|继续|去|着)?"
+    r"(?:帮我们|给我们|给大家|给我|帮我|给它|把机械臂|把手臂|把它|把盒子|把箱子|把东西"
+    r"|机械臂|手臂|表演|演示|展示|一直|老是|总是|老|总|开始|来个|做个|再|继续|去|着)*"
 )
 
 # ── 2. Strict Whitelist Full-Sentence ACTION Grammar ─────────────────────
@@ -178,8 +203,6 @@ _OPENERS = (
     "麻烦",
     "拜托",
     "请",
-    "好的",
-    "好",
     "嗯",
     "诶",
     "哎",
@@ -317,12 +340,16 @@ _SOFT_SUFFIXES = (
     "呗",
     "啊",
     "呀",
-    "啦",
     "哦",
-    "嘛",
-    "呢",
     "哈",
 )
+
+# Physical-arm objects whose trailing "可以吗" ("把机械臂抬起来可以吗") is a
+# safety/permission question rather than a command unless accompanied by a
+# leading polite request cue.
+_ARM_PERMISSION_OBJECTS = ("把机械臂", "把手臂")
+_PERMISSION_QUESTION_SUFFIXES = ("可以吗", "可以嘛")
+_LEADING_POLITE_OPENERS = ("请问", "麻烦", "拜托", "请")
 
 _QUESTION_TAIL_PARTICLES = ("吗", "么")
 
@@ -446,7 +473,7 @@ class ShowroomRouter:
             # Full-sentence whitelist regex for single action:
             #   opener* + (uncond_modal | q_modal | bare_neng | plain_subj)? + opener* + beneficiary* + clause + soft* + (polite_suffix | q_tail)? + soft*
             pattern = (
-                rf"^(?:{_OPENER_ALT})*"
+                rf"^(?P<leading_opener>(?:{_OPENER_ALT})*)"
                 rf"(?:(?P<uncond_modal>{_UNCOND_MODAL_ALT})"
                 rf"|(?P<q_modal>{_Q_MODAL_ALT})"
                 rf"|(?P<bare_neng>{_BARE_NENG_ALT})"
@@ -532,6 +559,12 @@ class ShowroomRouter:
             m_en = _EN_STOP_WORD_RE.search(raw_remainder.lower())
             if m_en is not None:
                 return m_en.group(0)
+
+        # 0.5 Emergency "won't stop" cues ("怎么还不停", "它不停", "怎么停不下来",
+        #     "机械臂停不下来了") checked BEFORE stripping non-stop compounds.
+        m_emerg = _EMERGENCY_WONT_STOP_RE.search(norm)
+        if m_emerg is not None:
+            return m_emerg.group(0)
 
         # Strip non-stop compounds ("别停", "不要停", "不停", "停车", "停电",
         # "停留", "停顿", "停不下", "暂停营业", ...) ONLY on a working copy.
@@ -686,6 +719,25 @@ class ShowroomRouter:
                     normalized=norm,
                     action_keys=(action_key,),
                     reason="not_command:bare_question",
+                )
+
+            # Rule 4: Physical-arm permission questions ("把机械臂抬起来可以吗",
+            # "把手臂抬起来可以吗") without a leading request cue must NOT trigger.
+            clause_text = m.group("clause") or ""
+            polite_suffix_text = m.group("polite_suffix") or ""
+            leading_opener_text = m.group("leading_opener") or ""
+            has_leading_polite = any(p in leading_opener_text for p in _LEADING_POLITE_OPENERS)
+            if (
+                polite_suffix_text in _PERMISSION_QUESTION_SUFFIXES
+                and any(obj in clause_text for obj in _ARM_PERMISSION_OBJECTS)
+                and not (has_uncond_modal or has_q_modal or has_bare_neng or has_request_beneficiary or has_leading_polite)
+            ):
+                return RouteDecision(
+                    kind=RouteKind.BLOCKED,
+                    raw_text=raw_text,
+                    normalized=norm,
+                    action_keys=(action_key,),
+                    reason="not_command:arm_permission_question",
                 )
             return RouteDecision(
                 kind=RouteKind.ACTION,
