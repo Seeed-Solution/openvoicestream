@@ -344,10 +344,12 @@ def test_B20_v18_placeholder_secrets_rejected_without_echoing_value() -> None:
             )
         assert bad_key not in str(exc_info.value)
 
-    # 3. Loopback bind with placeholder control key is still permitted (only non-loopback requires real key).
-    validate_dashboard_bind_security(
-        env={"OVS_DEBUG_DASHBOARD_BIND": "127.0.0.1", "OVS_CONTROL_API_KEY": bad_key}
-    )
+    # 3. Loopback bind ALSO rejects placeholder control key (P1 #8: placeholders always refused).
+    with pytest.raises(ValueError, match="placeholder") as exc_loop:
+        validate_dashboard_bind_security(
+            env={"OVS_DEBUG_DASHBOARD_BIND": "127.0.0.1", "OVS_CONTROL_API_KEY": bad_key}
+        )
+    assert bad_key not in str(exc_loop.value)
 
 
 # ── B21 & B22: A/B 配置完整构造应用 + 形态 A 零次 Reachy 请求 ─────────────
