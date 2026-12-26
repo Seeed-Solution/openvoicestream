@@ -54,11 +54,33 @@ TERMINAL_RUN_STATUSES: frozenset[str] = frozenset({"completed", "stopped", "fail
 ACTIVE_RUN_PHASES: frozenset[str] = frozenset(
     {"homing_start", "approach", "playing", "homing_end"}
 )
-_MAX_HEAD_YAW_RAD = 0.8
+_MAX_HEAD_YAW_RAD = 0.8  # ~45.8 deg relative head-to-body cap (inside Reachy 65 deg IK limit)
+_MAX_BODY_YAW_RAD = math.radians(160.0)  # Reachy Mini safe body rotation cap
+_MAX_TARGET_YAW_RAD = math.pi
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, val))
+
+
+def compute_world_yaw_target(azimuth_deg: float) -> tuple[float, float]:
+    """Compute world-frame (head_yaw, body_yaw) in radians for Reachy Mini goto.
+
+    Reachy Mini's `/api/move/goto` takes `head_pose.yaw` in the WORLD frame
+    (positive left / counter-clockwise, negative right / clockwise), and its
+    analytical IK constrains `|head_pose.yaw - body_yaw| <= 65 deg` (~1.13 rad).
+    Keeping relative offset within +/-0.8 rad (~45.8 deg) and body_yaw within
+    +/-160 deg ensures accurate world-frame orientation up to +/-180 deg without
+    head-body twisting or IK errors.
+    """
+    target = _clamp(math.radians(float(azimuth_deg)), -_MAX_TARGET_YAW_RAD, _MAX_TARGET_YAW_RAD)
+    body_yaw = _clamp(
+        target - _clamp(target, -_MAX_HEAD_YAW_RAD, _MAX_HEAD_YAW_RAD),
+        -_MAX_BODY_YAW_RAD,
+        _MAX_BODY_YAW_RAD,
+    )
+    head_yaw = _clamp(target, body_yaw - _MAX_HEAD_YAW_RAD, body_yaw + _MAX_HEAD_YAW_RAD)
+    return head_yaw, body_yaw
 
 
 class ReachyClient:
@@ -263,6 +285,7 @@ class ReachyPlugin(Plugin):
         self._arm_watching: bool = False
         self._arm_watch_gen: int = 0
         self._last_arm_run_phase: str | None = None
+        self._pending_neutral_recovery: bool = False
         self._face_lost_at: float | None = None
         self._last_scan_at: float = 0.0
         self._last_gaze_at: float = 0.0
@@ -334,7 +357,13 @@ class ReachyPlugin(Plugin):
         self._consecutive_failures = 0
         self._backoff_until = 0.0
 
-    async def _record_failure(self, op: str, exc: Exception) -> None:
+    async def _record_failure(
+        self,
+        op: str,
+        exc: Exception,
+        *,
+        allow_restart: bool = True,
+    ) -> None:
         self._consecutive_failures += 1
         delay = min(
             self._max_backoff_s,
@@ -353,7 +382,8 @@ class ReachyPlugin(Plugin):
 
         # Contract §8.5 & B34:
         # Wireless NEVER restarts daemon even if allow_daemon_restart is True!
-        if self.config.transport == "wireless":
+        # Also stop-motion neutral recovery must NEVER trigger a daemon restart.
+        if not allow_restart or self.config.transport == "wireless":
             return
 
         if (
@@ -370,7 +400,7 @@ class ReachyPlugin(Plugin):
             except Exception as restart_exc:
                 logger.warning("reachy daemon restart failed: %s", restart_exc)
 
-    async def _confirm_tracking_disabled(self) -> bool:
+    async def _confirm_tracking_disabled(self, *, allow_restart: bool = True) -> bool:
         """Disable tracking and confirm daemon accepted it before any motion."""
         try:
             ok = await self.client.tracking_disable()
@@ -380,14 +410,14 @@ class ReachyPlugin(Plugin):
                 return True
             return False
         except Exception as exc:
-            await self._record_failure("tracking_disable", exc)
+            await self._record_failure("tracking_disable", exc, allow_restart=allow_restart)
             return False
 
-    async def _stop_running_moves_best_effort(self) -> None:
+    async def _stop_running_moves_best_effort(self, *, allow_restart: bool = True) -> None:
         try:
             running = await self.client.running_moves()
         except Exception as exc:
-            await self._record_failure("running_moves", exc)
+            await self._record_failure("running_moves", exc, allow_restart=allow_restart)
             return
         for item in running:
             move_uuid = item.get("uuid") if isinstance(item, dict) else str(item)
@@ -396,7 +426,29 @@ class ReachyPlugin(Plugin):
             try:
                 await self.client.stop_move(move_uuid)
             except Exception as exc:
-                await self._record_failure("stop_move", exc)
+                await self._record_failure("stop_move", exc, allow_restart=allow_restart)
+
+    async def _attempt_neutral_recovery_locked(self, *, op: str, allow_restart: bool = False) -> bool:
+        """Attempt tracking_disable + neutral goto while holding self._lock."""
+        if not await self._confirm_tracking_disabled(allow_restart=allow_restart):
+            self._pending_neutral_recovery = True
+            return False
+        try:
+            await self.client.goto(
+                yaw=0.0,
+                pitch=0.0,
+                roll=0.0,
+                antennas=(0.0, 0.0),
+                body_yaw=0.0,
+                duration=0.8,
+            )
+            self._pending_neutral_recovery = False
+            self._record_success()
+            return True
+        except Exception as exc:
+            self._pending_neutral_recovery = True
+            await self._record_failure(op, exc, allow_restart=allow_restart)
+            return False
 
     def _next_safe_move(self) -> str:
         move = self._move_deck[self._move_index % len(self._move_deck)]
@@ -478,6 +530,9 @@ class ReachyPlugin(Plugin):
         async with self._lock:
             if self._arm_watching or self._in_backoff():
                 return
+            if self._pending_neutral_recovery:
+                if not await self._attempt_neutral_recovery_locked(op="pending_neutral_recovery"):
+                    return
             if phase == "listening":
                 try:
                     enabled = await self.client.tracking_enable(weight=1.0)
@@ -563,17 +618,25 @@ class ReachyPlugin(Plugin):
 
     async def idle_tick(self, *, now: float | None = None) -> str:
         """Periodic idle behavior:
+        - If a previous stop_motion neutralization failed, retry it first upon recovery.
         - Tracking on & face lost >= 10s -> disable tracking
         - Tracking off & >= 15s since last scan -> re-enable tracking (scan)
         - Tracking off & >= 8s since last gaze -> confirm tracking off & micro-gaze
         """
-        if not self.config.enabled or self._phase != "idle" or self._arm_watching:
+        if not self.config.enabled or self._arm_watching:
+            return "skip"
+        if not self._pending_neutral_recovery and self._phase != "idle":
             return "skip"
         t = time.monotonic() if now is None else now
         if self._in_backoff(t):
             return "backoff"
         async with self._lock:
-            if self._phase != "idle" or self._arm_watching or self._in_backoff(t):
+            if self._arm_watching or self._in_backoff(t):
+                return "skip"
+            if self._pending_neutral_recovery:
+                ok = await self._attempt_neutral_recovery_locked(op="pending_neutral_recovery")
+                return "neutral_recovered" if ok else "error"
+            if self._phase != "idle":
                 return "skip"
             if self._tracking_on:
                 try:
@@ -795,9 +858,7 @@ class ReachyPlugin(Plugin):
                 return False
 
             if tracking_disabled:
-                rad = math.radians(self.arm_azimuth_deg)
-                head_yaw = _clamp(rad, -_MAX_HEAD_YAW_RAD, _MAX_HEAD_YAW_RAD)
-                body_yaw = rad - head_yaw
+                head_yaw, body_yaw = compute_world_yaw_target(self.arm_azimuth_deg)
                 try:
                     await self.client.goto(
                         yaw=head_yaw,
@@ -806,6 +867,7 @@ class ReachyPlugin(Plugin):
                         body_yaw=body_yaw,
                         duration=0.8,
                     )
+                    self._pending_neutral_recovery = False
                     self._record_success()
                     turned = True
                 except Exception as exc:
@@ -881,37 +943,37 @@ class ReachyPlugin(Plugin):
                     await self._record_failure("arm_ended_neutral", exc)
 
     async def stop_motion(self) -> None:
-        """Stop all running Reachy moves and recover from arm-watching mode."""
+        """Stop all running Reachy moves, disable tracking, and return to neutral.
+
+        Always disables tracking and neutralizes head/body regardless of whether
+        Reachy was in arm-watching mode. If neutralization fails (e.g. daemon
+        temporarily unreachable), marks `_pending_neutral_recovery = True` so
+        subsequent ticks retry neutralization upon reconnection without ever
+        triggering a daemon restart.
+        """
         if not self.config.enabled:
             return
         self._arm_watch_gen += 1
         if self._arm_timer_task is not None and not self._arm_timer_task.done():
             self._arm_timer_task.cancel()
             self._arm_timer_task = None
-        was_arm_watching = self._arm_watching
         self._arm_watching = False
         self._last_arm_run_phase = None
 
         async with self._lock:
-            await self._stop_running_moves_best_effort()
-            if was_arm_watching:
-                if await self._confirm_tracking_disabled():
-                    try:
-                        await self.client.goto(
-                            yaw=0.0,
-                            pitch=0.0,
-                            roll=0.0,
-                            antennas=(0.0, 0.0),
-                            body_yaw=0.0,
-                            duration=0.8,
-                        )
-                        self._record_success()
-                    except Exception as exc:
-                        await self._record_failure("stop_motion_neutral", exc)
+            await self._stop_running_moves_best_effort(allow_restart=False)
+            await self._attempt_neutral_recovery_locked(
+                op="stop_motion_neutral",
+                allow_restart=False,
+            )
 
     async def _background_loop(self) -> None:
         while self._running:
             try:
+                if self._pending_neutral_recovery and not self._arm_watching and not self._in_backoff():
+                    async with self._lock:
+                        if self._pending_neutral_recovery and not self._arm_watching and not self._in_backoff():
+                            await self._attempt_neutral_recovery_locked(op="pending_neutral_recovery")
                 if self._phase == "speaking":
                     await self.speaking_tick()
                 elif self._phase == "idle":
@@ -930,4 +992,5 @@ __all__ = [
     "ReachyPlugin",
     "SAFE_MOVE_POOL",
     "TERMINAL_RUN_STATUSES",
+    "compute_world_yaw_target",
 ]
