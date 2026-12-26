@@ -175,7 +175,14 @@ def _make_showroom_config(
     )
 
 
-def _make_app_config(base_url: str, *, dashboard_port: int = 0) -> Config:
+def _make_app_config(
+    base_url: str,
+    *,
+    dashboard_port: int = 0,
+    dialogue_enabled: bool = False,
+    llm_backend: str = "openai_compat",
+    llm_base_url: str = "http://127.0.0.1:1828/v1",
+) -> Config:
     return Config(
         server_loop=False,
         tools_enabled=False,
@@ -183,9 +190,12 @@ def _make_app_config(base_url: str, *, dashboard_port: int = 0) -> Config:
         client_vad_drive_eos=True,
         default_mode="showroom",
         wake_phrases=["你好小智"],
+        llm_backend=llm_backend,
+        llm_base_url=llm_base_url,
         metadata={
             "dashboard_port": dashboard_port,
             "showroom": {
+                "dialogue_enabled": dialogue_enabled,
                 "arm": {
                     "base_url": base_url,
                     "token_env": "REBOT_TRIGGER_TOKEN",
@@ -203,6 +213,7 @@ def _make_app_config(base_url: str, *, dashboard_port: int = 0) -> Config:
                     "ARM_IN_TELEOP": "机械臂正在遥操作中。",
                     "ARM_OFFLINE": "机械臂目前离线。",
                     "ARM_ESTOP": "机械臂处于急停状态。",
+                    "action_only_hint": "我可以跳舞，也可以举起来，直接跟我说就行。",
                     "unknown": "机械臂暂时没有开始动作。",
                 },
                 "reachy": {
@@ -266,19 +277,19 @@ async def test_B06_asr_segments_plus_final_triggers_exactly_once(
         await app.showroom_service.close()
 
 
-# ── B07: LLM 不可用时动作仍可触发，闲聊给固定回答 ─────────────────────────
+# ── B07: dialogue_enabled=True 且 LLM 不可用时动作仍可触发，闲聊给固定回答 ────
 
 @pytest.mark.asyncio
 async def test_B07_llm_unavailable_action_works_chat_gets_fixed_reply(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """B07: LLM DOWN 时动作仍可正常触发，闲聊与被拦截句回固定兜底话术。"""
+    """B07 (v1.3): dialogue_enabled=True 且 LLM 不可用时，动作仍可正常触发，闲聊与被拦截句回固定兜底话术。"""
     async with FakeArmServer() as arm:
         monkeypatch.setenv("REBOT_TRIGGER_TOKEN", TEST_TOKEN)
         monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
         monkeypatch.delenv("OVS_DEBUG_DASHBOARD_BIND", raising=False)
 
-        app = ShowroomDirectorApp(_make_app_config(arm.base_url))
+        app = ShowroomDirectorApp(_make_app_config(arm.base_url, dialogue_enabled=True))
         app.slv = FakeSLV()
         app.audio = FakeAudio()
         await app.modes.start("showroom")
@@ -320,10 +331,13 @@ async def test_B07_llm_unavailable_action_works_chat_gets_fixed_reply(
 
         await app.showroom_service.close()
 
-        # 5. Unconfigured LLM (empty LLM_BASE_URL, e.g. RK3576 without external LLM):
+        # 5. dialogue_enabled=True but empty LLM_BASE_URL (unconfigured external LLM):
         #    starts cleanly, chat immediately speaks fixed fallback, arm still triggers!
-        cfg_no_llm = _make_app_config(arm.base_url)
-        cfg_no_llm.llm_base_url = ""
+        cfg_no_llm = _make_app_config(
+            arm.base_url,
+            dialogue_enabled=True,
+            llm_base_url="",
+        )
         cfg_no_llm.llm_api_key = ""
         app2 = ShowroomDirectorApp(cfg_no_llm)
         app2.slv = FakeSLV()
@@ -340,6 +354,150 @@ async def test_B07_llm_unavailable_action_works_chat_gets_fixed_reply(
             assert app2.slv.spoken[-1] == "好，我举起来。"
         finally:
             await app2.showroom_service.close()
+
+
+# ── B09: 仅动作模式（dialogue_enabled=false）零 LLM 请求、每唤醒最多提示一次、true 恢复对话 ──
+
+@pytest.mark.asyncio
+async def test_B09_action_only_mode_zero_llm_requests_hint_once_per_wake_and_opt_in_dialogue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B09 (v1.3): 仅动作模式全程 0 次 LLM 请求，无 LLM 正常启动；动作/停止/否定不变；每次唤醒最多提示一次；true 恢复对话。"""
+    from ovs_agent.llm.base import LLMEvent
+    from ovs_agent.llm.noop import NoopLLM
+    from ovs_agent.plugins.llm_availability import LLMAvailabilityPlugin
+
+    llm_http_hits: list[str] = []
+
+    async def _any_llm_req(req: web.Request) -> web.Response:
+        llm_http_hits.append(f"{req.method} {req.path}")
+        return web.json_response({"error": "should never be called in action-only mode"}, status=500)
+
+    llm_web = web.Application()
+    llm_web.router.add_route("*", "/{tail:.*}", _any_llm_req)
+    llm_runner = web.AppRunner(llm_web)
+    await llm_runner.setup()
+    llm_site = web.TCPSite(llm_runner, "127.0.0.1", 0)
+    await llm_site.start()
+    llm_port = llm_site._server.sockets[0].getsockname()[1]
+
+    try:
+        async with FakeArmServer() as arm:
+            monkeypatch.setenv("REBOT_TRIGGER_TOKEN", TEST_TOKEN)
+            monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+            monkeypatch.delenv("OVS_DEBUG_DASHBOARD_BIND", raising=False)
+
+            # Even if llm_base_url points to a live server, dialogue_enabled=False MUST force
+            # NoopLLM and disable LLMAvailabilityPlugin so warmup/probes/turns make 0 requests!
+            cfg_action_only = _make_app_config(
+                arm.base_url,
+                dialogue_enabled=False,
+                llm_backend="openai_compat",
+                llm_base_url=f"http://127.0.0.1:{llm_port}/v1",
+            )
+            app = ShowroomDirectorApp(cfg_action_only)
+            app.slv = FakeSLV()
+            app.audio = FakeAudio()
+            await app.modes.start("showroom")
+
+            try:
+                assert app.showroom_config.dialogue_enabled is False
+                assert isinstance(app.llm, NoopLLM)
+                assert app.config.llm_availability_enabled is False
+                assert not any(isinstance(p, LLMAvailabilityPlugin) for p in app.plugins)
+
+                # Startup warmup makes 0 HTTP requests.
+                await app._maybe_run_llm_warmup()
+                assert llm_http_hits == []
+
+                # Wake #1: 1st unmatched utterance speaks fixed hint ONCE; 2nd & 3rd stay silent!
+                await app.broadcast("on_wake", {"source": "test"})
+                app._state = ConvState.THINKING
+                await app.on_user_utterance("今天天气怎么样")
+                assert app.slv.spoken == [app.showroom_config.replies.action_only_hint]
+                assert len(arm.triggers) == 0
+
+                # 2nd non-command (negation) in same wake -> SILENT & restores IDLE, 0 arm triggers!
+                app.slv.spoken.clear()
+                app._state = ConvState.THINKING
+                await app.on_user_utterance("不要跳舞")
+                assert app.slv.spoken == []
+                assert app._state == ConvState.IDLE
+                assert len(arm.triggers) == 0
+
+                # 3rd non-command (question) in same wake -> STILL SILENT, 0 arm triggers!
+                app._state = ConvState.THINKING
+                await app.on_user_utterance("你会跳舞吗？")
+                assert app.slv.spoken == []
+                assert app._state == ConvState.IDLE
+                assert len(arm.triggers) == 0
+
+                # Real action & stop still work unchanged!
+                await app.on_user_utterance("跳个舞")
+                assert len(arm.triggers) == 1
+                assert arm.triggers[0]["action"] == "dance"
+                assert app.slv.spoken == ["好，看我跳。"]
+
+                await app.on_user_utterance("小智停下")
+                assert len(arm.stops) == 1
+
+                # Sleep + Wake #2 resets per-wake hint budget -> next unmatched speaks hint ONCE again!
+                await app.broadcast("on_sleep", None)
+                await app.broadcast("on_wake", {"source": "test"})
+                app.slv.spoken.clear()
+                await app.on_user_utterance("你叫什么名字")
+                assert app.slv.spoken == [app.showroom_config.replies.action_only_hint]
+
+                app.slv.spoken.clear()
+                app._state = ConvState.THINKING
+                await app.on_user_utterance("给我讲个笑话")
+                assert app.slv.spoken == []
+                assert app._state == ConvState.IDLE
+
+                # ZERO HTTP requests reached the LLM server across the entire action-only session!
+                assert llm_http_hits == []
+            finally:
+                await app.showroom_service.close()
+
+            # Also verify clean startup with NO LLM configured at all (llm_backend=noop, empty URL).
+            cfg_no_llm = _make_app_config(
+                arm.base_url,
+                dialogue_enabled=False,
+                llm_backend="noop",
+                llm_base_url="",
+            )
+            app_bare = ShowroomDirectorApp(cfg_no_llm)
+            assert isinstance(app_bare.llm, NoopLLM)
+            await app_bare.showroom_service.close()
+
+            # Now verify dialogue_enabled=True restores LLM dialogue turns!
+            cfg_dialogue = _make_app_config(
+                arm.base_url,
+                dialogue_enabled=True,
+                llm_backend="openai_compat",
+                llm_base_url=f"http://127.0.0.1:{llm_port}/v1",
+            )
+            app_chat = ShowroomDirectorApp(cfg_dialogue)
+            app_chat.slv = FakeSLV()
+            app_chat.audio = FakeAudio()
+            await app_chat.modes.start("showroom")
+
+            llm_calls: list[str] = []
+
+            async def _mock_stream_events(messages: list[dict[str, Any]], **kwargs: Any):
+                llm_calls.append(messages[-1]["content"])
+                yield LLMEvent(kind="text", text="你好，我是展厅助手。")
+                yield LLMEvent(kind="finish", finish_reason="stop")
+
+            app_chat.llm.stream_events = _mock_stream_events
+            try:
+                await app_chat.on_user_utterance("今天天气怎么样")
+                assert llm_calls == ["今天天气怎么样"]
+                assert "你好，我是展厅助手。" in "".join(app_chat.slv.spoken)
+            finally:
+                await app_chat.showroom_service.close()
+    finally:
+        await llm_runner.cleanup()
 
 
 # ── B10: 每个错误码、401/403、未知码、非 JSON、超时、连接拒绝的播报；非 running 绝不说开始 ──

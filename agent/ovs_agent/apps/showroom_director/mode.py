@@ -45,6 +45,14 @@ class ShowroomMode(AppMode):
         self.service = service
         self.config = config
         self._on_silent_turn = on_silent_turn
+        self._hint_spoken_this_wake: bool = False
+
+    def reset_wake_hint(self) -> None:
+        """Reset per-wake hint budget (called on wake/sleep/mode enter)."""
+        self._hint_spoken_this_wake = False
+
+    async def enter(self, ctx: ModeContext) -> None:  # noqa: ARG002
+        self.reset_wake_hint()
 
     def _restore_idle_if_silent(self) -> None:
         if callable(self._on_silent_turn):
@@ -120,7 +128,19 @@ class ShowroomMode(AppMode):
                 self._restore_idle_if_silent()
             return
 
-        # BLOCKED (negation/question/reported speech) or CHAT -> normal dialogue, 0 arm triggers.
+        # BLOCKED (negation/question/reported speech) or CHAT ->
+        # Action-only mode (dialogue_enabled=False): never call LLM; speak fixed
+        # hint at most once per wake, then stay silent on subsequent non-commands.
+        if not self.config.dialogue_enabled:
+            if not self._hint_spoken_this_wake:
+                self._hint_spoken_this_wake = True
+                await ctx.speak(self.config.replies.action_only_hint)
+            else:
+                logger.info("action-only mode: hint already spoken this wake; staying silent")
+                self._restore_idle_if_silent()
+            return
+
+        # dialogue_enabled=True -> normal dialogue turn with LLM-unavailable fallback.
         await self._run_dialogue_with_fallback(ctx, text)
 
 

@@ -58,7 +58,9 @@ _PUNCT_AND_SPACE_RE = re.compile(
     r"[\s\u3000.,!?;:'\"`~@#$%^&*()_+\-=\[\]{}|\\/<>，。！？；：、‘’“”（）【】《》—…·]+"
 )
 
-_SHOWROOM_KEYS = frozenset({"arm", "actions", "stop_phrases", "replies", "reachy"})
+_SHOWROOM_KEYS = frozenset(
+    {"arm", "actions", "stop_phrases", "replies", "reachy", "dialogue_enabled"}
+)
 _ARM_KEYS = frozenset(
     {
         "base_url",
@@ -92,6 +94,7 @@ _ALL_REPLY_KEYS = _REQUIRED_REPLY_KEYS | frozenset(
         "stopped",
         "ambiguous",
         "llm_unavailable",
+        "action_only_hint",
         "stop_failed",
     }
 )
@@ -105,6 +108,7 @@ DEFAULT_REPLIES: dict[str, str] = {
     "stopped": "这个动作已经被取消了。",
     "ambiguous": "你一次提到了好几个动作，请告诉我先做哪一个。",
     "llm_unavailable": "我现在聊不了天，不过你可以让我控制机械臂演示。",
+    "action_only_hint": "我可以跳舞，也可以举起来，直接跟我说就行。",
     "stop_failed": "没能停下来，请按现场急停。",
 }
 
@@ -218,6 +222,7 @@ class RepliesConfig:
     stopped: str = DEFAULT_REPLIES["stopped"]
     ambiguous: str = DEFAULT_REPLIES["ambiguous"]
     llm_unavailable: str = DEFAULT_REPLIES["llm_unavailable"]
+    action_only_hint: str = DEFAULT_REPLIES["action_only_hint"]
     stop_failed: str = DEFAULT_REPLIES["stop_failed"]
 
     def for_error_code(self, code: str | None) -> str:
@@ -242,6 +247,7 @@ class ShowroomConfig:
     stop_phrases: tuple[str, ...]
     replies: RepliesConfig
     reachy: ReachyConfig
+    dialogue_enabled: bool = False
 
 
 def validate_runtime_guards(config: Any, *, env: Mapping[str, str] | None = None) -> None:
@@ -493,12 +499,18 @@ def parse_showroom_config(
             doa_enabled=doa_enabled,
         )
 
+    dialogue_enabled = _parse_bool(
+        raw_showroom.get("dialogue_enabled", False),
+        "metadata.showroom.dialogue_enabled",
+    )
+
     return ShowroomConfig(
         arm=arm_cfg,
         actions=actions,
         stop_phrases=tuple(stop_phrases),
         replies=replies_cfg,
         reachy=reachy_cfg,
+        dialogue_enabled=dialogue_enabled,
     )
 
 

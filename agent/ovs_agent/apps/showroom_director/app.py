@@ -57,7 +57,7 @@ def _load_persisted_phrases(wake: dict, fallback: list[str]) -> list[str]:
 
 
 class ShowroomStopBridgePlugin(Plugin):
-    """Bridges BaseApp's exact-match `on_user_stop_intent` broadcast into ShowroomService.
+    """Bridges BaseApp's exact-match `on_user_stop_intent` and wake/sleep lifecycle.
 
     IMPORTANT: Does NOT override `on_user_utterance` (which fires for every ASR
     segment and final). Physical actions are NEVER triggered from plugin hooks.
@@ -65,15 +65,24 @@ class ShowroomStopBridgePlugin(Plugin):
 
     name = "showroom_stop_bridge"
 
-    def __init__(self, app: Any, service: ShowroomService) -> None:
+    def __init__(self, app: Any, service: ShowroomService, *, mode: ShowroomMode | None = None) -> None:
         super().__init__(app)
         self._service = service
+        self._mode = mode
 
     async def on_user_stop_intent(self, data: str) -> None:
         logger.info("showroom_stop_bridge caught BaseApp stop intent: %r", data)
         # BaseApp already cancelled _llm_turn_task and aborted TTS before broadcasting
         # on_user_stop_intent; arm stop still fires immediately and idempotently.
         await self._service.stop(source="base_stop_intent", cancel_dialogue=False)
+
+    async def on_wake(self, data: dict) -> None:  # noqa: ARG002
+        if self._mode is not None:
+            self._mode.reset_wake_hint()
+
+    async def on_sleep(self, data: Any) -> None:  # noqa: ARG002
+        if self._mode is not None:
+            self._mode.reset_wake_hint()
 
 
 class ShowroomDirectorApp(MultiModeApp):
@@ -105,12 +114,13 @@ class ShowroomDirectorApp(MultiModeApp):
         # Pin default_mode to showroom so ModeManager starts directly on ShowroomMode.
         config.default_mode = "showroom"
 
-        # Allow running without any external LLM configured (e.g. RK3576 with empty
-        # LLM_BASE_URL or llm_backend=noop): switch to NoopLLM and disable background
-        # LLM health probing so startup never fails and chat speaks the fixed fallback.
+        # Contract v1.3: in action-only mode (dialogue_enabled=False, default) or
+        # when no external LLM is configured, force NoopLLM and disable LLM
+        # availability probing BEFORE super().__init__ so zero LLM clients, zero
+        # warmup requests, and zero probe requests are ever created or sent.
         raw_llm_backend = str(getattr(config, "llm_backend", "") or "").strip().lower()
         raw_llm_url = str(getattr(config, "llm_base_url", "") or "").strip()
-        if raw_llm_backend == "noop" or not raw_llm_url:
+        if (not self.showroom_config.dialogue_enabled) or raw_llm_backend == "noop" or not raw_llm_url:
             config.llm_backend = "noop"
             config.llm_availability_enabled = False
 
@@ -141,17 +151,16 @@ class ShowroomDirectorApp(MultiModeApp):
             stop_phrases=self.showroom_config.stop_phrases,
             wake_phrases=list(getattr(config, "wake_phrases", []) or []),
         )
-        self.register(ShowroomStopBridgePlugin(self, self.showroom_service))
+        self.showroom_mode = ShowroomMode(
+            self.showroom_router,
+            self.showroom_service,
+            self.showroom_config,
+            on_silent_turn=self._restore_idle_after_silent_turn,
+        )
+        self.register(ShowroomStopBridgePlugin(self, self.showroom_service, mode=self.showroom_mode))
 
         self.modes = ModeManager(self._make_mode_ctx)
-        self.modes.register(
-            ShowroomMode(
-                self.showroom_router,
-                self.showroom_service,
-                self.showroom_config,
-                on_silent_turn=self._restore_idle_after_silent_turn,
-            )
-        )
+        self.modes.register(self.showroom_mode)
 
         if kws_enabled:
             model = dict(wake.get("model", {}) or {})
