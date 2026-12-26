@@ -203,7 +203,10 @@ class DebugDashboardPlugin(Plugin):
 
         @web.middleware
         async def control_auth_middleware(request, handler):
-            if request.path.startswith("/api/control/"):
+            extra_prefixes = getattr(self.app, "dashboard_control_auth_prefixes", ()) or ()
+            if request.path.startswith("/api/control/") or any(
+                request.path.startswith(prefix) for prefix in extra_prefixes
+            ):
                 keys = self._get_control_api_keys()
                 if keys:
                     if not self._check_control_auth(request, keys):
@@ -290,6 +293,11 @@ class DebugDashboardPlugin(Plugin):
         # Static assets (css/js).
         if _STATIC_DIR.exists():
             web_app.router.add_static("/static/", str(_STATIC_DIR), show_index=False)
+
+        # Optional app-specific routes (e.g. showroom_director button endpoints).
+        register_extra = getattr(self.app, "register_dashboard_routes", None)
+        if callable(register_extra):
+            register_extra(web_app, self)
 
         self._runner = web.AppRunner(web_app)
         await self._runner.setup()
