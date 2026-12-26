@@ -172,56 +172,76 @@ class ShowroomService:
         except Exception:
             logger.warning("%s failed (degraded)", label, exc_info=True)
 
+    async def _issue_compensating_stop(
+        self,
+        action_key: str,
+        request_id: str,
+        resp: ArmTriggerResponse | None,
+    ) -> bool:
+        logger.warning(
+            "stop raced with uncertain in-flight trigger "
+            "(action=%s request_id=%s status=%s error=%s); issuing compensating stop",
+            action_key,
+            request_id,
+            resp.http_status if resp else None,
+            resp.error_kind if resp else None,
+        )
+        comp_res = await self.arm_client.stop(timeout_s=self.config.arm.stop_timeout_s)
+        if not comp_res.ok:
+            logger.critical(
+                "compensating arm stop FAILED after stop/trigger race (action=%s request_id=%s)",
+                action_key,
+                request_id,
+            )
+            await self._speak_text(
+                self.config.replies.stop_failed,
+                rearm_audio=True,
+                best_effort=True,
+            )
+        return comp_res.ok
+
     async def _execute_trigger_http(
         self,
         action_key: str,
         request_id: str,
         stop_gen_at_start: int,
-    ) -> tuple[ArmTriggerResponse | None, int, bool, bool]:
-        """Run HTTP trigger + at most 1 retry with same request_id + late-202 stop compensation.
+    ) -> tuple[ArmTriggerResponse | None, int, bool, bool, bool]:
+        """Run HTTP trigger + at most 1 retry with same request_id + compensating stop on stop race.
 
-        Runs as a shielded service-owned task so cancelling a caller's LLM turn
-        never loses sight of an in-flight 202 that requires a compensating stop.
-        Returns: (response, attempts, cancelled_by_stop, compensated_stop).
+        Compensating stop rule (safety-first):
+        If a stop occurred while this trigger was in flight, ALWAYS issue a
+        compensating `POST /api/actions/stop` UNLESS EVERY attempt was provably
+        not accepted (`connect_refused`, `connect_timeout`, or 4xx with JSON `code`).
+        This covers 202, 5xx, invalid_json, timeout, ServerDisconnectedError / reset,
+        AND attempt-1-uncertain followed by attempt-2-connect-refused!
+
+        Returns: (response, attempts, cancelled_by_stop, compensated_stop, any_attempt_uncertain).
         """
         attempts = 0
         resp: ArmTriggerResponse | None = None
+        any_attempt_uncertain = False
 
         for attempt in (1, 2):
             if self._stop_generation != stop_gen_at_start:
-                return resp, attempts, True, False
+                compensated = False
+                if any_attempt_uncertain:
+                    compensated = await self._issue_compensating_stop(action_key, request_id, resp)
+                return resp, attempts, True, compensated, any_attempt_uncertain
+
             attempts = attempt
             resp = await self.arm_client.trigger(action_key, request_id)
+            if not resp.request_definitely_not_accepted:
+                any_attempt_uncertain = True
 
             # Check stop race immediately after response returns!
             if self._stop_generation != stop_gen_at_start:
                 compensated = False
-                if resp.http_status == 202 or resp.error_kind == "timeout":
-                    logger.warning(
-                        "stop raced with in-flight trigger (action=%s request_id=%s status=%s error=%s); "
-                        "issuing compensating stop",
-                        action_key,
-                        request_id,
-                        resp.http_status,
-                        resp.error_kind,
-                    )
-                    comp_res = await self.arm_client.stop(timeout_s=self.config.arm.stop_timeout_s)
-                    compensated = comp_res.ok
-                    if not comp_res.ok:
-                        logger.critical(
-                            "compensating arm stop FAILED after stop/trigger race (action=%s request_id=%s)",
-                            action_key,
-                            request_id,
-                        )
-                        await self._speak_text(
-                            self.config.replies.stop_failed,
-                            rearm_audio=True,
-                            best_effort=True,
-                        )
-                return resp, attempts, True, compensated
+                if any_attempt_uncertain:
+                    compensated = await self._issue_compensating_stop(action_key, request_id, resp)
+                return resp, attempts, True, compensated, any_attempt_uncertain
 
-            # Retry ONLY on connection error or timeout, at most once, with the SAME request_id.
-            if resp.error_kind in ("timeout", "connect") and attempt == 1:
+            # Retry ONLY on transport errors, at most once, with the SAME request_id.
+            if resp.error_kind in ("connect_refused", "connect_timeout", "timeout", "disconnected") and attempt == 1:
                 logger.info(
                     "retrying arm trigger once with same request_id=%s after %s",
                     request_id,
@@ -230,19 +250,24 @@ class ShowroomService:
                 continue
             break
 
-        # If still uncertain after timeout retries, probe /api/state (contract §8.2)
-        # for diagnostic visibility, but NEVER claim started without 202+running.
-        if resp is not None and resp.error_kind == "timeout":
+        # If transport outcome is uncertain (timeout, disconnect/reset, or connect fail
+        # after an earlier uncertain attempt), probe /api/state for observability and
+        # NEVER claim started.
+        if resp is not None and (
+            resp.error_kind in ("timeout", "disconnected")
+            or (any_attempt_uncertain and resp.error_kind in ("connect_refused", "connect_timeout"))
+        ):
             state = await self.arm_client.get_state(timeout_s=min(self.config.arm.connect_timeout_s, 1.0))
             logger.warning(
-                "arm trigger still uncertain after %d attempts (action=%s request_id=%s state=%s)",
+                "arm trigger still uncertain after %d attempts (action=%s request_id=%s error=%s state=%s)",
                 attempts,
                 action_key,
                 request_id,
+                resp.error_kind,
                 state.get("state") if isinstance(state, dict) else None,
             )
 
-        return resp, attempts, False, False
+        return resp, attempts, False, False, any_attempt_uncertain
 
     async def trigger(
         self,
@@ -278,7 +303,7 @@ class ShowroomService:
         self._inflight_triggers.add(http_task)
         http_task.add_done_callback(self._inflight_triggers.discard)
 
-        resp, attempts, cancelled_by_stop, compensated_stop = await asyncio.shield(http_task)
+        resp, attempts, cancelled_by_stop, compensated_stop, any_attempt_uncertain = await asyncio.shield(http_task)
 
         if cancelled_by_stop or self._stop_generation != stop_gen:
             return TriggerResult(
@@ -336,10 +361,14 @@ class ShowroomService:
         elif resp.http_status == 202 and resp.status == "stopped":
             reply = self.config.replies.stopped
             code = "STOPPED"
-        elif resp.error_kind == "timeout":
+        elif resp.error_kind in ("timeout", "disconnected") or (
+            any_attempt_uncertain and resp.error_kind in ("connect_refused", "connect_timeout")
+        ):
+            # Connection drop/reset or read timeout: request may have reached arm.
+            # Report honestly as uncertain (NOT "offline").
             reply = self.config.replies.timeout
-            code = "TIMEOUT"
-        elif resp.error_kind == "connect":
+            code = "TIMEOUT" if resp.error_kind == "timeout" else "UNCERTAIN_TRANSPORT"
+        elif resp.error_kind in ("connect_refused", "connect_timeout"):
             reply = self.config.replies.ARM_OFFLINE
             code = "ARM_OFFLINE"
         elif resp.error_kind == "invalid_json":

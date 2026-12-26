@@ -23,8 +23,17 @@ class ArmTriggerResponse:
     status: str | None = None
     expected_duration_s: float | None = None
     deduplicated: bool | None = None
-    error_kind: str | None = None  # None | "timeout" | "connect" | "invalid_json" | "http_error"
+    # error_kind values:
+    #   None              — HTTP 202 with valid JSON dict
+    #   "connect_refused" — ClientConnectorError (failed to establish connection; not sent)
+    #   "connect_timeout" — ConnectionTimeoutError (connect phase timed out; not sent)
+    #   "timeout"         — read/total timeout (request may have been received by arm)
+    #   "disconnected"    — ServerDisconnectedError / reset / EOF after connect (uncertain)
+    #   "invalid_json"    — HTTP response body was not a valid JSON object (uncertain)
+    #   "http_error"      — non-202 HTTP status with JSON body (or 401/403 non-JSON)
+    error_kind: str | None = None
     error_detail: str | None = None
+    has_json_code: bool = False
 
     @property
     def is_running_accepted(self) -> bool:
@@ -35,6 +44,29 @@ class ArmTriggerResponse:
             and self.status == "running"
             and bool(self.run_id)
         )
+
+    @property
+    def request_definitely_not_accepted(self) -> bool:
+        """True ONLY when we know with certainty the arm did NOT start an action:
+
+        1. Connection establishment failed before sending HTTP payload
+           (`connect_refused` / `connect_timeout`), OR
+        2. Explicit 4xx HTTP rejection carrying a structured JSON `code`.
+
+        Everything else (202, 5xx, 4xx without JSON `code`, `invalid_json`,
+        `timeout`, `disconnected`) is uncertain and MUST trigger a compensating
+        stop if a stop raced with this in-flight trigger.
+        """
+        if self.error_kind in ("connect_refused", "connect_timeout"):
+            return True
+        if (
+            self.error_kind == "http_error"
+            and self.http_status is not None
+            and 400 <= self.http_status < 500
+            and self.has_json_code
+        ):
+            return True
+        return False
 
 
 @dataclass(frozen=True)
@@ -103,9 +135,33 @@ class ArmClient:
             ) as resp:
                 status = resp.status
                 raw_text = await resp.text()
+        except aiohttp.ConnectionTimeoutError as exc:
+            logger.warning(
+                "arm trigger connect timeout: action=%s request_id=%s (%s)",
+                action,
+                request_id,
+                type(exc).__name__,
+            )
+            return ArmTriggerResponse(
+                http_status=None,
+                error_kind="connect_timeout",
+                error_detail=type(exc).__name__,
+            )
+        except aiohttp.ClientConnectorError as exc:
+            logger.warning(
+                "arm trigger connect refused/failed: action=%s request_id=%s (%s)",
+                action,
+                request_id,
+                type(exc).__name__,
+            )
+            return ArmTriggerResponse(
+                http_status=None,
+                error_kind="connect_refused",
+                error_detail=type(exc).__name__,
+            )
         except (asyncio.TimeoutError, aiohttp.ServerTimeoutError) as exc:
             logger.warning(
-                "arm trigger timeout: action=%s request_id=%s (%s)",
+                "arm trigger read/total timeout: action=%s request_id=%s (%s)",
                 action,
                 request_id,
                 type(exc).__name__,
@@ -115,16 +171,16 @@ class ArmClient:
                 error_kind="timeout",
                 error_detail=type(exc).__name__,
             )
-        except (aiohttp.ClientError, OSError) as exc:
+        except (aiohttp.ServerDisconnectedError, aiohttp.ClientError, OSError) as exc:
             logger.warning(
-                "arm trigger connection error: action=%s request_id=%s (%s)",
+                "arm trigger connection interrupted/reset: action=%s request_id=%s (%s)",
                 action,
                 request_id,
                 type(exc).__name__,
             )
             return ArmTriggerResponse(
                 http_status=None,
-                error_kind="connect",
+                error_kind="disconnected",
                 error_detail=type(exc).__name__,
             )
 
@@ -152,11 +208,13 @@ class ArmClient:
                     code="UNAUTHORIZED" if status == 401 else "FORBIDDEN",
                     error_kind="http_error",
                     error_detail=f"HTTP {status} non-JSON",
+                    has_json_code=False,
                 )
             return ArmTriggerResponse(
                 http_status=status,
                 error_kind="invalid_json",
                 error_detail=f"HTTP {status} non-JSON body",
+                has_json_code=False,
             )
 
         if status == 202:
@@ -176,17 +234,20 @@ class ArmClient:
                 expected_duration_s=expected_duration_s,
                 deduplicated=bool(dedup) if isinstance(dedup, bool) else None,
                 error_kind=None,
+                has_json_code=False,
             )
 
-        code = data.get("code")
+        raw_code = data.get("code")
+        code = str(raw_code).strip() if isinstance(raw_code, str) and raw_code.strip() else None
         message = data.get("message")
         return ArmTriggerResponse(
             http_status=status,
             data=data,
-            code=str(code) if isinstance(code, str) and code else None,
+            code=code,
             message=str(message) if isinstance(message, str) else None,
             error_kind="http_error",
             error_detail=f"HTTP {status} code={code!r}",
+            has_json_code=bool(code),
         )
 
     async def stop(self, *, timeout_s: float | None = None) -> ArmStopResponse:

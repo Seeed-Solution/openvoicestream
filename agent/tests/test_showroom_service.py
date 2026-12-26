@@ -205,7 +205,11 @@ def _make_app_config(
                 },
                 "actions": {
                     "dance": {"phrases": ["跳个舞", "跳舞"], "start": "好，看我跳。"},
-                    "lift": {"phrases": ["举起来", "抬起来"], "start": "好，我举起来。"},
+                    "lift": {
+                        "phrases": ["举起来", "抬起来"],
+                        "objects": ["把机械臂", "把手臂", "把它", "把盒子", "把箱子", "把东西"],
+                        "start": "好，我举起来。",
+                    },
                 },
                 "stop_phrases": ["别跳了", "不要动了"],
                 "replies": {
@@ -256,25 +260,29 @@ async def test_B06_asr_segments_plus_final_triggers_exactly_once(
         app._broadcast = _spy_broadcast
 
         # Simulate LISTENING with client_vad_drive_eos=True: two mid-utterance segments
-        # (no EOS yet) followed by final post-EOS segment.
-        app._state = ConvState.LISTENING
-        app._eos_sent_this_turn = False
-        await app._dispatch_one(ASRFinal(text="跳个舞"))
-        await app._dispatch_one(ASRFinal(text="跳个舞"))
-        # Neither segment should have triggered the arm!
-        assert len(arm.triggers) == 0
+        # (no EOS yet; segment 1 literally contains the valid action phrase "跳个舞"
+        # to prove plugin `on_user_utterance` broadcasts NEVER trigger!) followed by
+        # the post-EOS final assembling "跳个舞一下".
+        try:
+            app._state = ConvState.LISTENING
+            app._eos_sent_this_turn = False
+            await app._dispatch_one(ASRFinal(text="跳个舞"))
+            await app._dispatch_one(ASRFinal(text="一下"))
+            # Neither segment should have triggered the arm!
+            assert len(arm.triggers) == 0
 
-        # Now client VAD sends EOS and server returns post-EOS final.
-        app._eos_sent_this_turn = True
-        await app._dispatch_one(ASRFinal(text=""))
-        if app._llm_turn_task is not None:
-            await app._llm_turn_task
+            # Now client VAD sends EOS and server returns post-EOS final.
+            app._eos_sent_this_turn = True
+            await app._dispatch_one(ASRFinal(text=""))
+            if app._llm_turn_task is not None:
+                await app._llm_turn_task
 
-        assert len(seen_broadcasts) == 3  # 2 segment broadcasts + 1 final broadcast
-        assert len(arm.triggers) == 1
-        assert arm.triggers[0]["action"] == "dance"
-        assert app.slv.spoken == ["好，看我跳。"]
-        await app.showroom_service.close()
+            assert len(seen_broadcasts) == 3  # 2 segment broadcasts + 1 final broadcast
+            assert len(arm.triggers) == 1
+            assert arm.triggers[0]["action"] == "dance"
+            assert app.slv.spoken == ["好，看我跳。"]
+        finally:
+            await app.showroom_service.close()
 
 
 # ── B07: dialogue_enabled=True 且 LLM 不可用时动作仍可触发，闲聊给固定回答 ────
@@ -417,10 +425,10 @@ async def test_B09_action_only_mode_zero_llm_requests_hint_once_per_wake_and_opt
                 assert app.slv.spoken == [app.showroom_config.replies.action_only_hint]
                 assert len(arm.triggers) == 0
 
-                # 2nd non-command (negation) in same wake -> SILENT & restores IDLE, 0 arm triggers!
+                # 2nd non-command (narration false positive) in same wake -> SILENT & restores IDLE, 0 arm triggers!
                 app.slv.spoken.clear()
                 app._state = ConvState.THINKING
-                await app.on_user_utterance("不要跳舞")
+                await app.on_user_utterance("她在跳舞")
                 assert app.slv.spoken == []
                 assert app._state == ConvState.IDLE
                 assert len(arm.triggers) == 0
@@ -432,6 +440,11 @@ async def test_B09_action_only_mode_zero_llm_requests_hint_once_per_wake_and_opt
                 assert app._state == ConvState.IDLE
                 assert len(arm.triggers) == 0
 
+                # Negation + action ("不要跳舞") -> permissive idempotent STOP, 0 triggers!
+                await app.on_user_utterance("不要跳舞")
+                assert len(arm.triggers) == 0
+                assert len(arm.stops) == 1
+
                 # Real action & stop still work unchanged!
                 await app.on_user_utterance("跳个舞")
                 assert len(arm.triggers) == 1
@@ -439,7 +452,7 @@ async def test_B09_action_only_mode_zero_llm_requests_hint_once_per_wake_and_opt
                 assert app.slv.spoken == ["好，看我跳。"]
 
                 await app.on_user_utterance("小智停下")
-                assert len(arm.stops) == 1
+                assert len(arm.stops) == 2
 
                 # Sleep + Wake #2 resets per-wake hint budget -> next unmatched speaks hint ONCE again!
                 await app.broadcast("on_sleep", None)
@@ -742,6 +755,283 @@ async def test_B12_stop_races_inflight_trigger_late_202_sends_compensating_stop(
         await service.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_name,outcome_factory,expect_compensating_stop",
+    [
+        (
+            "202_running",
+            lambda: _resp_202_running(),
+            True,
+        ),
+        (
+            "timeout",
+            lambda: _resp_err("timeout"),
+            True,
+        ),
+        (
+            "disconnected_reset",
+            lambda: _resp_err("disconnected"),
+            True,
+        ),
+        (
+            "invalid_json_202",
+            lambda: _resp_err("invalid_json", http_status=202),
+            True,
+        ),
+        (
+            "5xx_with_json_code",
+            lambda: _resp_http(503, code="ARM_FAULT", has_json_code=True),
+            True,
+        ),
+        (
+            "500_without_code",
+            lambda: _resp_http(500, code=None, has_json_code=False),
+            True,
+        ),
+        (
+            "4xx_without_json_code",
+            lambda: _resp_http(400, code=None, has_json_code=False),
+            True,
+        ),
+        (
+            "4xx_with_json_code_explicit_reject",
+            lambda: _resp_http(409, code="ARM_BUSY", has_json_code=True),
+            False,
+        ),
+        (
+            "connect_refused_not_sent",
+            lambda: _resp_err("connect_refused"),
+            False,
+        ),
+        (
+            "connect_timeout_not_sent",
+            lambda: _resp_err("connect_timeout"),
+            False,
+        ),
+    ],
+)
+async def test_B12_compensating_stop_matrix_all_error_kinds(
+    case_name: str,
+    outcome_factory,
+    expect_compensating_stop: bool,
+) -> None:
+    """B12 (审查第 3 节): 除明确 4xx+JSON code 及建连阶段失败外，停止竞争一律补发 stop（事件同步，零 sleep）。"""
+    from ovs_agent.apps.showroom_director.arm_client import ArmStopResponse
+
+    trigger_entered = asyncio.Event()
+    release_trigger = asyncio.Event()
+    stop_count = 0
+    second_stop = asyncio.Event()
+
+    class _BarrierArmClient:
+        async def trigger(self, action: str, request_id: str):
+            trigger_entered.set()
+            await release_trigger.wait()
+            return outcome_factory()
+
+        async def stop(self, *, timeout_s: float | None = None) -> ArmStopResponse:
+            nonlocal stop_count
+            stop_count += 1
+            if stop_count >= 2:
+                second_stop.set()
+            return ArmStopResponse(ok=True, http_status=200)
+
+        async def get_state(self, *, timeout_s: float | None = None):
+            return {"state": "standby"}
+
+        async def close(self) -> None:
+            pass
+
+    cfg = _make_showroom_config("http://127.0.0.1:9")
+    service = ShowroomService(cfg, _BarrierArmClient())  # type: ignore[arg-type]
+    try:
+        trig_task = asyncio.create_task(service.trigger("dance", speak=False))
+        await asyncio.wait_for(trigger_entered.wait(), timeout=2.0)
+
+        stop_res = await service.stop(source="button", cancel_dialogue=False)
+        assert stop_res.ok is True
+        assert stop_count == 1
+
+        release_trigger.set()
+        trig_res = await asyncio.wait_for(trig_task, timeout=2.0)
+        assert trig_res.started is False
+        assert trig_res.cancelled_by_stop is True
+
+        if expect_compensating_stop:
+            await asyncio.wait_for(second_stop.wait(), timeout=2.0)
+            assert stop_count == 2, f"case {case_name}: expected compensating stop"
+            assert trig_res.compensated_stop is True
+        else:
+            assert stop_count == 1, f"case {case_name}: unexpected compensating stop"
+            assert trig_res.compensated_stop is False
+    finally:
+        release_trigger.set()
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_B12_attempt1_uncertain_then_attempt2_connect_refused_still_compensates_and_replies_uncertain() -> None:
+    """B12/B10 (审查第 3 节): 第 1 次断开/不确定、第 2 次建连失败时，竞态仍补发停止；无竞态时报不确定而非离线。"""
+    from ovs_agent.apps.showroom_director.arm_client import ArmStopResponse
+
+    # Part A: Stop arrives during Attempt 2 (which fails with connect_refused after Attempt 1 disconnected).
+    attempt2_entered = asyncio.Event()
+    release_attempt2 = asyncio.Event()
+    stop_count = 0
+    call_num = 0
+
+    class _TwoStepArmClient:
+        async def trigger(self, action: str, request_id: str):
+            nonlocal call_num
+            call_num += 1
+            if call_num == 1:
+                return _resp_err("disconnected")
+            attempt2_entered.set()
+            await release_attempt2.wait()
+            return _resp_err("connect_refused")
+
+        async def stop(self, *, timeout_s: float | None = None) -> ArmStopResponse:
+            nonlocal stop_count
+            stop_count += 1
+            return ArmStopResponse(ok=True, http_status=200)
+
+        async def get_state(self, *, timeout_s: float | None = None):
+            return {"state": "standby"}
+
+        async def close(self) -> None:
+            pass
+
+    cfg = _make_showroom_config("http://127.0.0.1:9")
+    svc = ShowroomService(cfg, _TwoStepArmClient())  # type: ignore[arg-type]
+    try:
+        t = asyncio.create_task(svc.trigger("dance", speak=False))
+        await asyncio.wait_for(attempt2_entered.wait(), timeout=2.0)
+
+        await svc.stop(source="button", cancel_dialogue=False)
+        assert stop_count == 1
+
+        release_attempt2.set()
+        res = await asyncio.wait_for(t, timeout=2.0)
+        assert res.cancelled_by_stop is True
+        assert res.compensated_stop is True
+        assert stop_count == 2  # Must compensate because Attempt 1 was uncertain!
+    finally:
+        release_attempt2.set()
+        await svc.close()
+
+    # Part B: Real TCP disconnect / ServerDisconnectedError (no stop) -> speaks UNCERTAIN, NOT "离线"!
+    drop_paths: list[str] = []
+
+    async def _drop_connection(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        # Read request line/headers then immediately close socket without HTTP response -> ServerDisconnectedError.
+        raw = await reader.read(4096)
+        first_line = raw.decode("utf-8", errors="replace").splitlines()[0] if raw else ""
+        drop_paths.append(first_line)
+        writer.close()
+        await writer.wait_closed()
+
+    tcp_srv = await asyncio.start_server(_drop_connection, "127.0.0.1", 0)
+    drop_port = tcp_srv.sockets[0].getsockname()[1]
+    try:
+        cfg_drop = _make_showroom_config(f"http://127.0.0.1:{drop_port}")
+        slv = FakeSLV()
+        ctx = ModeContext(
+            config=Config(),
+            slv=slv,
+            llm=None,
+            session=Session(),
+            audio=FakeAudio(),
+            events=EventBus(),
+            broadcast=lambda *a, **k: asyncio.sleep(0),
+        )
+        svc_drop = ShowroomService(cfg_drop, ArmClient(cfg_drop.arm))
+        try:
+            res_drop = await svc_drop.trigger("dance", ctx=ctx, speak=True)
+            assert res_drop.started is False
+            assert res_drop.attempts == 2
+            trigger_hits = [p for p in drop_paths if "POST /api/trigger" in p]
+            state_hits = [p for p in drop_paths if "GET /api/state" in p]
+            assert len(trigger_hits) == 2
+            assert len(state_hits) >= 1
+            assert slv.spoken == [cfg_drop.replies.timeout]
+            assert "离线" not in slv.spoken[0]
+            assert "看我跳" not in slv.spoken[0]
+        finally:
+            await svc_drop.close()
+    finally:
+        tcp_srv.close()
+        await tcp_srv.wait_closed()
+
+    # Part C: Attempt 1 disconnected + Attempt 2 connect_refused (no stop) -> STILL speaks UNCERTAIN, NOT "离线"!
+    class _DisconnectThenRefusedClient:
+        def __init__(self) -> None:
+            self.n = 0
+            self.state_probed = 0
+
+        async def trigger(self, action: str, request_id: str):
+            self.n += 1
+            return _resp_err("disconnected") if self.n == 1 else _resp_err("connect_refused")
+
+        async def get_state(self, *, timeout_s: float | None = None):
+            self.state_probed += 1
+            return None
+
+        async def close(self) -> None:
+            pass
+
+    dtr_client = _DisconnectThenRefusedClient()
+    slv_c = FakeSLV()
+    ctx_c = ModeContext(
+        config=Config(),
+        slv=slv_c,
+        llm=None,
+        session=Session(),
+        audio=FakeAudio(),
+        events=EventBus(),
+        broadcast=lambda *a, **k: asyncio.sleep(0),
+    )
+    svc_c = ShowroomService(cfg, dtr_client)  # type: ignore[arg-type]
+    try:
+        res_c = await svc_c.trigger("dance", ctx=ctx_c, speak=True)
+        assert res_c.started is False
+        assert dtr_client.state_probed == 1
+        assert slv_c.spoken == [cfg.replies.timeout]
+        assert "离线" not in slv_c.spoken[0]
+    finally:
+        await svc_c.close()
+
+
+def _resp_202_running():
+    from ovs_agent.apps.showroom_director.arm_client import ArmTriggerResponse
+
+    return ArmTriggerResponse(
+        http_status=202,
+        run_id="r-race",
+        status="running",
+        expected_duration_s=5.0,
+        deduplicated=False,
+        error_kind=None,
+    )
+
+
+def _resp_err(error_kind: str, *, http_status: int | None = None):
+    from ovs_agent.apps.showroom_director.arm_client import ArmTriggerResponse
+
+    return ArmTriggerResponse(http_status=http_status, error_kind=error_kind, has_json_code=False)
+
+
+def _resp_http(http_status: int, *, code: str | None, has_json_code: bool):
+    from ovs_agent.apps.showroom_director.arm_client import ArmTriggerResponse
+
+    return ArmTriggerResponse(
+        http_status=http_status,
+        code=code,
+        error_kind="http_error",
+        has_json_code=has_json_code,
+    )
+
+
 # ── B13: 停止先发给机械臂，不被挂起的 TTS、LLM 或 Reachy 阻塞；失败说请按现场急停 ──
 
 @pytest.mark.asyncio
@@ -952,9 +1242,11 @@ async def test_B14_B15_B16_button_endpoints_auth_shared_service_and_all_states(
 async def test_B02_B03_B05_end_to_end_mode_routing_and_dual_stop_paths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """B02/B03/B05 端到端验证：反例与歧义 0 次 HTTP 触发；BaseApp 精确停与 Mode 路由停双路径均生效。"""
+    """B02/B03/B05 端到端 HTTP 桩验证：全量反例/审查句/停止句/歧义句均断言真实 HTTP trigger/stop 次数。"""
     from tests.test_showroom_router import (
-        B02_NEGATIVE_AND_NON_COMMAND_CASES,
+        B02_ALL_NON_TRIGGER_CASES,
+        B03_ALL_STOP_UTTERANCES,
+        B03_ANTI_STOP_EXCLUSIONS,
         B05_AMBIGUOUS_MULTI_ACTION,
     )
 
@@ -963,36 +1255,46 @@ async def test_B02_B03_B05_end_to_end_mode_routing_and_dual_stop_paths(
         monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
         monkeypatch.delenv("OVS_DEBUG_DASHBOARD_BIND", raising=False)
 
-        app = ShowroomDirectorApp(_make_app_config(arm.base_url))
+        app = ShowroomDirectorApp(_make_app_config(arm.base_url, dialogue_enabled=False))
         app.slv = FakeSLV()
         app.audio = FakeAudio()
         await app.modes.start("showroom")
 
-        class _DownBreaker:
-            state = AvailabilityState.DOWN
-            consecutive_failures = 3
-
-        app.llm_availability = _DownBreaker()
-
         try:
-            # B02: every negation/question/reported utterance produces ZERO HTTP triggers.
-            for text in B02_NEGATIVE_AND_NON_COMMAND_CASES:
+            # B02: EVERY review false-positive & showroom counterexample -> 0 triggers, 0 stops!
+            for text in B02_ALL_NON_TRIGGER_CASES:
+                await app.on_user_utterance(text)
+            assert len(arm.triggers) == 0, f"B02 unexpectedly triggered: {arm.triggers}"
+            assert len(arm.stops) == 0, f"B02 unexpectedly stopped: {len(arm.stops)}"
+
+            # Anti-stop exclusions ("不要停", "停车场在哪", "不停地跳舞", ...) -> 0 triggers, 0 stops!
+            for text in B03_ANTI_STOP_EXCLUSIONS:
                 await app.on_user_utterance(text)
             assert len(arm.triggers) == 0
+            assert len(arm.stops) == 0
 
-            # B05: every ambiguous utterance produces ZERO HTTP triggers and speaks clarification.
+            # B05: EVERY ambiguous utterance -> 0 triggers, 0 stops, speaks clarification!
             for text in B05_AMBIGUOUS_MULTI_ACTION:
                 app.slv.spoken.clear()
                 await app.on_user_utterance(text)
                 assert app.slv.spoken == [app.showroom_config.replies.ambiguous]
             assert len(arm.triggers) == 0
+            assert len(arm.stops) == 0
+
+            # B03: EVERY review stop phrase (12 + negation+action + extra) -> 0 triggers, exact 1 stop each!
+            for idx, text in enumerate(B03_ALL_STOP_UTTERANCES, start=1):
+                await app.on_user_utterance(text)
+                assert len(arm.triggers) == 0, f"stop utterance {text!r} triggered arm!"
+                assert len(arm.stops) == idx, f"stop utterance {text!r} did NOT send POST /api/actions/stop"
+
+            stops_before_dispatch = len(arm.stops)
 
             # B03 dual stop paths via BaseApp._dispatch_one:
             # Path A: "停下" matches BaseApp._is_stop_intent -> on_user_stop_intent -> ShowroomStopBridgePlugin
             app._state = ConvState.IDLE
             app._eos_sent_this_turn = True
             await app._dispatch_one(ASRFinal(text="停下"))
-            assert len(arm.stops) == 1
+            assert len(arm.stops) == stops_before_dispatch + 1
 
             # Path B: "小智停下" misses BaseApp._is_stop_intent -> ShowroomMode -> ShowroomService.stop
             app._state = ConvState.IDLE
@@ -1000,15 +1302,15 @@ async def test_B02_B03_B05_end_to_end_mode_routing_and_dual_stop_paths(
             await app._dispatch_one(ASRFinal(text="小智停下"))
             if app._llm_turn_task is not None:
                 await app._llm_turn_task
-            assert len(arm.stops) == 2
+            assert len(arm.stops) == stops_before_dispatch + 2
 
-            # Path B2: "别跳了" -> ShowroomMode -> ShowroomService.stop
+            # Path B2: "停止跳舞" -> ShowroomMode -> ShowroomService.stop (0 triggers!)
             app._state = ConvState.IDLE
             app._eos_sent_this_turn = True
-            await app._dispatch_one(ASRFinal(text="别跳了"))
+            await app._dispatch_one(ASRFinal(text="停止跳舞"))
             if app._llm_turn_task is not None:
                 await app._llm_turn_task
-            assert len(arm.stops) == 3
+            assert len(arm.stops) == stops_before_dispatch + 3
             assert len(arm.triggers) == 0
         finally:
             await app.showroom_service.close()
