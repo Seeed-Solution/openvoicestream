@@ -56,6 +56,10 @@ B01_POSITIVE_COMMANDS = [
     ("请举起来一下", "lift"),
     ("給我們跳個舞！", "dance"),
     ("小智小智，抬起来呀", "lift"),
+    # v1-7 Part C: 整句白名单体验项
+    ("跳个舞给大家看看", "dance"),
+    ("跳个舞呗", "dance"),
+    ("开始跳舞", "dance"),
 ]
 
 
@@ -150,6 +154,23 @@ B02_EXTRA_SHOWROOM_FALSE_POSITIVES = [
     "不是要你举起来",
     "不想看跳舞",
     "把盒子跳舞",  # dance 不允许 lift 的 objects
+    # v1-7 Part B: 必须不触发（陈述/能力疑问/去掉一起）
+    "一起跳舞吧",
+    "能跳舞吗",
+    "能跳舞吗？",
+    "可以跳舞",
+    "能举起来吗",
+    "可以举起来",
+    "你可以跳舞",
+    "你能跳舞",
+    "我想看你跳舞",
+    "我想看跳舞",
+    # v1-7 验收 2 补充反例
+    "我可以跳舞",
+    "小朋友跳舞",
+    "咱们跳舞",
+    "把手举起来",
+    "开始跳舞了",  # 叙述「开始了」不在白名单内
 ]
 
 B02_ALL_NON_TRIGGER_CASES = B02_REVIEW_FALSE_POSITIVE_CASES + B02_EXTRA_SHOWROOM_FALSE_POSITIVES
@@ -225,6 +246,15 @@ B03_EXTRA_STOP_CASES = [
     "暂时不要跳个舞",
     "不准举起来",
     "现在不要抬起来",
+    # v1-7 Part A: 全部 7 条停止漏判修复
+    "快让它停",
+    "别转了",
+    "关掉",
+    "please stop",
+    "Please Stop!",
+    "叫停",
+    "不许动",
+    "可以停了",
 ]
 
 B03_ALL_STOP_UTTERANCES = B03_REVIEW_STOP_CASES + B03_EXTRA_STOP_CASES
@@ -240,12 +270,18 @@ def test_B03_permissive_stop_phrases(text: str) -> None:
 
 B03_ANTI_STOP_EXCLUSIONS = [
     "不要停",
+    "别停",
     "别停啊",
+    "请不停",
     "停车场在哪",
     "这个动作停顿几秒",
     "那边停电了",
     "在这里停留一下",
+    "暂停营业了",
+    "停不下来了",
     "不停地跳舞",
+    "nonstop",
+    "stopwatch",
 ]
 
 
@@ -272,9 +308,11 @@ B04_POLITE_REQUESTS = [
     ("能不能跳个舞啊", "dance"),
     ("可以跳个舞吗", "dance"),
     ("可以跳个舞吗？", "dance"),
+    ("你可以跳个舞吗", "dance"),
     ("你可以跳个舞吗？", "dance"),
     ("你能跳个舞吗？", "dance"),
     ("你能跳个舞吗", "dance"),
+    ("可以帮我举起来吗", "lift"),
     ("你能不能帮我跳个舞", "dance"),
     ("能帮我跳个舞吗？", "dance"),
     ("可以给我跳个舞吗", "dance"),

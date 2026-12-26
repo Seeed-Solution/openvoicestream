@@ -3,21 +3,26 @@
 Design principles (safety-asymmetric):
   1. STOP is permissive (false stop is cheap & idempotent; missed stop is unsafe):
      - Strip known non-stop compounds containing "停" ("别停", "不要停", "不停",
-       "停车", "停电", "停留", "停顿") ONLY on a working copy so any explicit
-       stop word elsewhere in the same sentence still triggers STOP.
-     - Explicit stop substrings ("停下", "停止", "停手", "停机", "放下来",
-       "别跳", "不要跳", "不要再跳", "不要继续跳", "别举", "不要举", "别动",
-       "不要动", YAML stop_phrases, English stop/halt) -> STOP.
+       "停车", "停电", "停留", "停顿", "停不下", "暂停营业", ...) ONLY on a
+       working copy; if ANY "停" remains in the cleaned Chinese text, route to
+       STOP (no fragile collocation enumeration).
+     - Explicit non-"停" stop substrings ("放下来", "放下", "住手", "关掉",
+       "关机", "别动", "不要动", "不许动", "不准动", "别转", "不要转", "别跳",
+       "不要跳", "别举", "不要举", YAML stop_phrases) -> STOP.
+     - English word-boundary matching (`stop` / `halt`) runs on the
+       pre-normalized lowercase text BEFORE spaces are stripped so "please stop"
+       matches while "nonstop" and "stopwatch" do NOT.
      - Negation + any configured action phrase (e.g. "不要跳舞", "别举起来")
        -> STOP (idempotent when idle; never triggers motion).
   2. ACTION is a strict full-sentence whitelist grammar (ZERO leftover chars):
      `[opener]* [request_modal]? [beneficiary/address]* [verb]? [action.objects]? <phrase> [suffix]*`
      - Any unrecognized character/word (e.g. "她在跳舞", "我想学跳舞", "跳舞机",
-       "大家把手举起来", "你会跳舞吗", "它能跳舞吗", "机械臂会跳舞") fails the
-       full-sentence match and NEVER triggers physical motion.
-     - Question-like utterances (ending in 吗/么 or containing ?/？) require an
-       explicit polite-request modal or polite-request suffix (e.g. "能不能跳个舞",
-       "可以跳个舞吗", "你能跳个舞吗", "跳个舞好不好").
+       "大家把手举起来", "一起跳舞吧", "我可以跳舞", "小朋友跳舞", "咱们跳舞",
+       "把手举起来") fails the full-sentence match and NEVER triggers motion.
+     - Bare statements like "可以跳舞" and bare capability questions like
+       "能跳舞吗" / "你会跳舞吗" / "它能跳舞吗" do NOT trigger; polite requests
+       ("能不能跳个舞", "可以跳个舞吗", "你能跳个舞吗", "可以帮我举起来吗",
+       "你可以跳个舞吗", "能帮我跳个舞吗") DO trigger.
   3. Multi-action commands matching >= 2 distinct actions -> AMBIGUOUS (no trigger).
   4. Everything else -> CHAT / BLOCKED (0 arm triggers).
 """
@@ -36,53 +41,73 @@ _LEADING_SEPARATORS = " \t\r\n\u3000.,!?;:'\"`~，。！？；：、‘’“”
 # ── 1. Permissive STOP patterns ──────────────────────────────────────────
 
 # Non-stop phrases containing "停" stripped ONLY from the stop-detection copy;
-# if the rest of the utterance still contains an explicit stop cue, it still stops.
+# after stripping these, ANY remaining "停" triggers STOP (safety-first).
 _NON_STOP_COMPOUNDS = (
     "不要停下来",
     "别停下来",
     "不要停下",
     "别停下",
+    "暂停营业",
+    "暂停服务",
+    "暂停开放",
+    "暂停使用",
+    "停不下来",
+    "停不下",
     "不要停",
     "不用停",
+    "别再停",
     "别停",
-    "停不下",
     "不停",
     "停车场",
+    "停车位",
+    "停车费",
     "停车",
     "停留",
     "停顿",
     "停电",
     "停水",
     "停产",
+    "停业",
+    "停靠",
+    "停泊",
+    "停放",
+    "停课",
+    "停工",
+    "停职",
+    "停薪",
+    "停牌",
+    "停刊",
+    "停播",
+    "停航",
+    "停飞",
+    "停运",
+    "停暖",
+    "停气",
+    "停摆",
 )
 
-# Permissive explicit stop substrings (Chinese).
+# Permissive explicit non-"停" stop substrings (Chinese).
+# Any remaining "停" after stripping _NON_STOP_COMPOUNDS is handled directly.
 _STOP_SUBSTRINGS = (
-    "停下",
-    "停止",
-    "停手",
-    "停机",
-    "停一下",
-    "停一停",
-    "暂停",
     "放下来",
     "放下",
     "住手",
-    "快停",
-    "赶紧停",
-    "赶快停",
-    "马上停",
-    "立刻停",
-    "立即停",
-    "给我停",
-    "先停",
-    "够了停",
-    "好了停",
-    "行了停",
+    "关掉",
+    "关机",
     "别动",
     "不要动",
     "别再动",
     "不要再动",
+    "不许动",
+    "不准动",
+    "别乱动",
+    "不要乱动",
+    "别转",
+    "不要转",
+    "别再转",
+    "不要再转",
+    "不转了",
+    "不用转",
     "别演",
     "不要演",
     "别跳",
@@ -111,12 +136,9 @@ _STOP_SUBSTRINGS = (
     "不抬了",
 )
 
-# Bare stop utterance wrappers (for single-char "停" / "停停停" / English "stop").
-_BARE_STOP_RE = re.compile(
-    r"^(?:哎呀|哎|诶|喂|呃|嗯|够了|好了|行了|算了|快点|快|赶紧|赶快|马上|立刻|立即|现在|先|请|麻烦|帮我|给我)*"
-    r"(?:停+|stop(?:it|now|please)?|halt)"
-    r"(?:一下|吧|啊|呀|啦|哦|嘛|呢|了)*$"
-)
+# English word-boundary stop check runs on pre-normalized lowercase text BEFORE
+# spaces/punctuation are stripped so "please stop" matches while "nonstop" /
+# "stopwatch" do NOT.
 _EN_STOP_WORD_RE = re.compile(r"(?<![a-z0-9])(?:stop|halt)(?![a-z0-9])")
 
 # Negation markers that, when followed by a configured action phrase, route to STOP.
@@ -135,6 +157,7 @@ _NEG_ACTION_PREFIX_ALTS = (
     "不要",
     "不用",
     "不准",
+    "不许",
     "禁止",
     "取消",
     "停止",
@@ -173,24 +196,40 @@ _OPENERS = (
     "赶快",
     "马上",
     "立刻",
-    "一起",
 )
 
-_POLITE_REQUEST_MODALS = (
+# Unconditional polite-request modals (always a request, even without "吗"/suffix).
+_UNCONDITIONAL_POLITE_MODALS = (
     "你能不能",
     "您能不能",
     "你可不可以",
     "您可不可以",
     "能不能",
     "可不可以",
+    "方不方便",
+)
+
+# Modals that form a polite request ONLY with a question/request tail
+# ("可以跳个舞吗", "你能跳个舞吗", "你可以跳个舞吗", "可以帮我举起来吗",
+# "方便抬起来一下吗"), NOT as bare statements ("可以跳舞").
+_QUESTION_POLITE_MODALS = (
     "你可以",
     "您可以",
     "你能",
     "您能",
     "可以",
-    "能",
-    "方不方便",
     "方便",
+)
+
+# Bare "能" without 2nd-person subject ("能跳舞吗") is a capability question and
+# must NOT trigger unless accompanied by an explicit request beneficiary
+# ("能帮我跳个舞吗") or polite suffix ("能跳舞好吗").
+_BARE_NENG_MODALS = ("能",)
+
+_POLITE_REQUEST_MODALS = (
+    *_UNCONDITIONAL_POLITE_MODALS,
+    *_QUESTION_POLITE_MODALS,
+    *_BARE_NENG_MODALS,
 )
 
 _NON_POLITE_SUBJECT_PREFIXES = (
@@ -218,6 +257,18 @@ _BENEFICIARY_AND_ADDRESS = (
     "机器人",
 )
 
+_REQUEST_BENEFICIARIES = (
+    "帮我们",
+    "帮大家",
+    "帮我",
+    "给我们",
+    "给大家",
+    "给我",
+    "为我们",
+    "为大家",
+    "为我",
+)
+
 _PERFORMANCE_VERBS = (
     "表演一下",
     "表演一个",
@@ -233,6 +284,7 @@ _PERFORMANCE_VERBS = (
     "来个",
     "做一个",
     "做个",
+    "开始",
 )
 
 _POLITE_REQUEST_SUFFIXES = (
@@ -249,7 +301,11 @@ _POLITE_REQUEST_SUFFIXES = (
 )
 
 _SOFT_SUFFIXES = (
+    "给大家看看",
+    "给我们看看",
     "给我看看",
+    "给大家看",
+    "给我们看",
     "给我看",
     "看一看",
     "看看",
@@ -258,6 +314,7 @@ _SOFT_SUFFIXES = (
     "谢谢",
     "感谢",
     "吧",
+    "呗",
     "啊",
     "呀",
     "啦",
@@ -294,6 +351,10 @@ def _alt(items: Iterable[str]) -> str:
 
 
 _OPENER_ALT = _alt(_OPENERS)
+_MULTI_OPENER_ALT = _alt((*_OPENERS, "一起"))
+_UNCOND_MODAL_ALT = _alt(_UNCONDITIONAL_POLITE_MODALS)
+_Q_MODAL_ALT = _alt(_QUESTION_POLITE_MODALS)
+_BARE_NENG_ALT = _alt(_BARE_NENG_MODALS)
 _POLITE_MODAL_ALT = _alt(_POLITE_REQUEST_MODALS)
 _PLAIN_SUBJ_ALT = _alt(_NON_POLITE_SUBJECT_PREFIXES)
 _BENEFICIARY_ALT = _alt(_BENEFICIARY_AND_ADDRESS)
@@ -383,12 +444,15 @@ class ShowroomRouter:
             self._action_clause_patterns[key] = clause
 
             # Full-sentence whitelist regex for single action:
-            #   opener* + (polite_modal | plain_subj)? + opener* + beneficiary* + clause + soft* + (polite_suffix | q_tail)? + soft*
+            #   opener* + (uncond_modal | q_modal | bare_neng | plain_subj)? + opener* + beneficiary* + clause + soft* + (polite_suffix | q_tail)? + soft*
             pattern = (
                 rf"^(?:{_OPENER_ALT})*"
-                rf"(?:(?P<polite_modal>{_POLITE_MODAL_ALT})|(?P<plain_subj>{_PLAIN_SUBJ_ALT}))?"
+                rf"(?:(?P<uncond_modal>{_UNCOND_MODAL_ALT})"
+                rf"|(?P<q_modal>{_Q_MODAL_ALT})"
+                rf"|(?P<bare_neng>{_BARE_NENG_ALT})"
+                rf"|(?P<plain_subj>{_PLAIN_SUBJ_ALT}))?"
                 rf"(?:{_OPENER_ALT})*"
-                rf"(?:{_BENEFICIARY_ALT})*"
+                rf"(?P<beneficiary>(?:{_BENEFICIARY_ALT})*)"
                 rf"(?P<clause>{clause})"
                 rf"(?:{_SOFT_SUFFIX_ALT})*"
                 rf"(?:(?P<polite_suffix>{_POLITE_SUFFIX_ALT})|(?P<q_tail>{_Q_TAIL_ALT}))?"
@@ -408,12 +472,12 @@ class ShowroomRouter:
         if len(self._action_clause_patterns) >= 2:
             any_clause = "|".join(f"(?:{c})" for c in self._action_clause_patterns.values())
             self._multi_action_re: re.Pattern[str] | None = re.compile(
-                rf"^(?:{_OPENER_ALT})*"
+                rf"^(?:{_MULTI_OPENER_ALT})*"
                 rf"(?:{_POLITE_MODAL_ALT}|{_PLAIN_SUBJ_ALT})?"
-                rf"(?:{_OPENER_ALT})*"
+                rf"(?:{_MULTI_OPENER_ALT})*"
                 rf"(?:{_BENEFICIARY_ALT})*"
                 rf"(?:{any_clause})"
-                rf"(?:(?:{_CONNECTOR_ALT})?(?:{_OPENER_ALT})*(?:{_BENEFICIARY_ALT})*(?:{any_clause}))+"
+                rf"(?:(?:{_CONNECTOR_ALT})?(?:{_MULTI_OPENER_ALT})*(?:{_BENEFICIARY_ALT})*(?:{any_clause}))+"
                 rf"(?:{_SOFT_SUFFIX_ALT})*"
                 rf"(?:{_POLITE_SUFFIX_ALT}|{_Q_TAIL_ALT})?"
                 rf"(?:{_SOFT_SUFFIX_ALT})*$"
@@ -458,12 +522,19 @@ class ShowroomRouter:
                     break
         return s
 
-    def _match_stop(self, norm: str) -> str | None:
+    def _match_stop(self, norm: str, raw_remainder: str = "") -> str | None:
         if not norm:
             return None
 
-        # Strip non-stop compounds ("别停", "不要停", "不停", "停车", "停电", ...)
-        # from a working copy so any explicit stop cue elsewhere in the sentence still fires!
+        # 0. English word-boundary match on pre-normalized lowercase text so
+        #    "please stop" matches while "nonstop" / "stopwatch" do NOT.
+        if raw_remainder:
+            m_en = _EN_STOP_WORD_RE.search(raw_remainder.lower())
+            if m_en is not None:
+                return m_en.group(0)
+
+        # Strip non-stop compounds ("别停", "不要停", "不停", "停车", "停电",
+        # "停留", "停顿", "停不下", "暂停营业", ...) ONLY on a working copy.
         cleaned = norm
         for compound in _NON_STOP_COMPOUNDS:
             if compound in cleaned:
@@ -478,23 +549,26 @@ class ShowroomRouter:
             if len(sp) == 1 and cleaned == sp:
                 return sp
 
-        # 2. Permissive built-in stop substrings
+        # 2. Chinese safety-first rule: after stripping non-stop compounds, ANY
+        #    remaining "停" is STOP (covers "快让它停", "叫停", "可以停了", ...).
+        if "停" in cleaned:
+            return "停"
+
+        # 3. Permissive built-in non-"停" stop substrings
         for sp in _STOP_SUBSTRINGS:
             if sp in cleaned:
                 return sp
 
-        # 3. Negation + any configured action phrase ("不要跳舞", "别举起来", ...) -> STOP
+        # 4. Negation + any configured action phrase ("不要跳舞", "别举起来", ...) -> STOP
         if self._neg_action_re is not None:
             m = self._neg_action_re.search(cleaned)
             if m is not None:
                 return m.group(0)
 
-        # 4. Bare "停" / "停停" / English "stop" / "halt"
-        if _BARE_STOP_RE.match(cleaned):
-            return cleaned
-        m_en = _EN_STOP_WORD_RE.search(cleaned)
-        if m_en is not None:
-            return m_en.group(0)
+        # Fallback English word-boundary check on normalized text (e.g. "stop")
+        m_en_norm = _EN_STOP_WORD_RE.search(cleaned)
+        if m_en_norm is not None:
+            return m_en_norm.group(0)
 
         return None
 
@@ -520,7 +594,7 @@ class ShowroomRouter:
             )
 
         # 1. Permissive STOP check (safety-first: runs before action matching!)
-        stop_hit = self._match_stop(norm)
+        stop_hit = self._match_stop(norm, raw_remainder=remainder)
         if stop_hit is not None:
             return RouteDecision(
                 kind=RouteKind.STOP,
@@ -568,12 +642,44 @@ class ShowroomRouter:
         action_key, matched_phrase = mentioned_actions[0]
         m = self._single_action_regexes[action_key].match(norm)
         if m is not None:
-            has_polite_modal = bool(m.group("polite_modal"))
+            has_uncond_modal = bool(m.group("uncond_modal"))
+            has_q_modal = bool(m.group("q_modal"))
+            has_bare_neng = bool(m.group("bare_neng"))
+            beneficiary_text = m.group("beneficiary") or ""
+            has_request_beneficiary = any(b in beneficiary_text for b in _REQUEST_BENEFICIARIES)
             has_polite_suffix = bool(m.group("polite_suffix"))
             has_q_tail = bool(m.group("q_tail"))
-            # Question-form utterances ("跳舞吗？", "你跳舞吗") must carry an explicit
-            # polite-request cue ("能不能", "可以...吗", "你能...吗", "...好不好").
-            if (has_question_mark or has_q_tail) and not (has_polite_modal or has_polite_suffix):
+            has_question_cue = has_question_mark or has_q_tail
+
+            # Rule 1: Bare "能" ("能跳舞", "能跳舞吗") is a capability statement/question
+            # and must NOT trigger unless framed as an explicit request with a beneficiary
+            # ("能帮我跳个舞吗") or polite suffix ("能跳舞好吗").
+            if has_bare_neng:
+                if not (has_polite_suffix or (has_request_beneficiary and has_question_cue)):
+                    return RouteDecision(
+                        kind=RouteKind.BLOCKED,
+                        raw_text=raw_text,
+                        normalized=norm,
+                        action_keys=(action_key,),
+                        reason="not_command:bare_neng_capability",
+                    )
+
+            # Rule 2: "可以/你可以/你能/方便" WITHOUT a question/polite tail ("可以跳舞")
+            # is a bare statement (or playback echo fragment) and must NOT trigger.
+            if has_q_modal and not (has_question_cue or has_polite_suffix):
+                return RouteDecision(
+                    kind=RouteKind.BLOCKED,
+                    raw_text=raw_text,
+                    normalized=norm,
+                    action_keys=(action_key,),
+                    reason="not_command:bare_modal_statement",
+                )
+
+            # Rule 3: Question-form utterances without any polite-request cue
+            # ("跳舞吗？", "你跳舞吗") must NOT trigger.
+            if has_question_cue and not (
+                has_uncond_modal or has_q_modal or has_bare_neng or has_polite_suffix
+            ):
                 return RouteDecision(
                     kind=RouteKind.BLOCKED,
                     raw_text=raw_text,
