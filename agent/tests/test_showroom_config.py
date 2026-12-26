@@ -370,6 +370,8 @@ def test_B22_all_scenario_configs_construct_app(
     assert app.tool_registry.list_openai_tools() == []
     assert app.showroom_config.actions["lift"].start == "好，看我的。"
     assert app.showroom_config.replies.action_only_hint == "想看表演，请照着提示牌上的话跟我说。"
+    assert isinstance(app.config.sleep_timeout_s, float)
+    assert app.config.sleep_timeout_s == pytest.approx(90.0)
 
     # Contract v1.1: stop holds pose in place (no homing on stop), so no reply may claim "回到原位".
     replies_dump = repr(app.showroom_config.replies)

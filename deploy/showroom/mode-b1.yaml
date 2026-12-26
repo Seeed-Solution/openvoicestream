@@ -43,6 +43,7 @@ audio_input_sample_rate: 16000
 audio_output_sample_rate: 24000
 
 pipeline_mode: "${PIPELINE_MODE:-wake_word}"
+sleep_timeout_s: "${SLEEP_TIMEOUT_S:-90}"
 wake_sources: []
 wake_mic_skip_ms: "${WAKEWORD_MIC_SKIP_MS:-120}"
 wake_phrases:

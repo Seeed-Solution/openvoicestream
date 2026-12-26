@@ -1319,11 +1319,11 @@ async def test_B02_B03_B05_B08a_end_to_end_mode_routing_and_dual_stop_paths(
 
 
 @pytest.mark.asyncio
-async def test_B13_v15_native_stop_word_reaches_arm_when_slv_abort_hangs_and_dedups(
+async def test_B13_v15_all_stop_phrases_reach_arm_within_500ms_when_slv_abort_hangs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """B13 (v1.5 §8): 框架原生停止词（「停」「停下」）在 slv.abort 永久挂起时，0.5 s 内机械臂仍收到停止；
-    同句重复广播去重，且延迟释放的旧停止回声绝不误停随后新触发的动作。"""
+    """B13 (v1.5 §8 / Batch 3): 走真实 BaseApp._dispatch_one 终稿路径，slv.abort 永久挂起时，
+    「停」「停下」「小智停下」「停止跳舞」均在 0.5 s 内让机械臂桩收到停止；ASR 分段加终稿 trigger 为 0。"""
     import time
 
     async with FakeArmServer() as arm:
@@ -1339,70 +1339,255 @@ async def test_B13_v15_native_stop_word_reaches_arm_when_slv_abort_hangs_and_ded
         monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
         monkeypatch.delenv("OVS_DEBUG_DASHBOARD_BIND", raising=False)
 
-        # 1) Native stop words ("停", "停下") with permanently hung slv.abort():
-        #    arm MUST receive POST /api/actions/stop within 0.5 s!
-        for native_word in ("停", "停下"):
+        # 1) All 4 required stop utterances with permanently hung slv.abort()
+        for stop_utterance in ("停", "停下", "小智停下", "停止跳舞"):
             stop_received.clear()
             stops_before = len(arm.stops)
-            abort_entered = asyncio.Event()
-            abort_hang = asyncio.Event()  # Never set while checking 0.5 s SLA!
+            abort_hang = asyncio.Event()  # Never set during the 0.5 s SLA assertion!
 
-            async def _hung_abort() -> None:
-                abort_entered.set()
-                await abort_hang.wait()
+            async def _hung_abort(ev: asyncio.Event = abort_hang) -> None:
+                await ev.wait()
 
             app = ShowroomDirectorApp(_make_app_config(arm.base_url))
             app.slv = FakeSLV(abort_hook=_hung_abort)
             app.audio = FakeAudio()
             await app.modes.start("showroom")
 
+            dispatch_task: asyncio.Task[Any] | None = None
             try:
                 app._state = ConvState.SPEAKING
                 app._eos_sent_this_turn = True
                 t0 = time.monotonic()
-                dispatch_task = asyncio.create_task(app._dispatch_one(ASRFinal(text=native_word)))
-                await asyncio.wait_for(abort_entered.wait(), timeout=0.5)
+                dispatch_task = asyncio.create_task(
+                    app._dispatch_one(ASRFinal(text=stop_utterance))
+                )
                 await asyncio.wait_for(stop_received.wait(), timeout=0.5)
                 elapsed = time.monotonic() - t0
-                assert elapsed < 0.5, f"{native_word!r} took {elapsed:.3f}s (>0.5s)"
+                assert elapsed < 0.5, f"{stop_utterance!r} took {elapsed:.3f}s (>0.5s)"
                 assert len(arm.stops) == stops_before + 1
-                assert not dispatch_task.done()  # slv.abort() is genuinely still hung!
-
-                # While slv.abort() was hung, operator triggers a NEW action via button!
-                trig = await app.showroom_service.trigger("dance", source="button", speak=False)
-                assert trig.started is True
-                assert len(arm.triggers) >= 1
-
-                # Now slv.abort() finally unblocks and BaseApp broadcasts delayed on_user_stop_intent!
-                # The stale echo MUST NOT fire a second stop that would kill the newly started action!
-                abort_hang.set()
-                await asyncio.wait_for(dispatch_task, timeout=1.0)
-                assert len(arm.stops) == stops_before + 1
-
-                # A genuinely NEW stop after the new trigger MUST still fire immediately!
-                stop_received.clear()
-                app._state = ConvState.IDLE
-                app._eos_sent_this_turn = True
-                app.slv = FakeSLV()
-                await app._dispatch_one(ASRFinal(text="停下"))
-                assert len(arm.stops) == stops_before + 2
+                assert len(arm.triggers) == 0
             finally:
                 abort_hang.set()
+                if dispatch_task is not None:
+                    await asyncio.wait_for(dispatch_task, timeout=1.0)
+                if app._llm_turn_task is not None:
+                    await asyncio.wait_for(app._llm_turn_task, timeout=1.0)
                 await app.showroom_service.close()
 
-        # 2) Same-utterance deduplication: mid-utterance segment "停下" + final "停下"
-        #    + on_user_stop_intent("停下") -> EXACTLY 1 POST /api/actions/stop!
-        stops_before = len(arm.stops)
+        # 2) ASR mid-utterance segments + final: 0 triggers (even when a segment looks like an action)
+        #    and same-utterance stop broadcasts are deduplicated to 1 stop!
         app2 = ShowroomDirectorApp(_make_app_config(arm.base_url))
         app2.slv = FakeSLV()
         app2.audio = FakeAudio()
         await app2.modes.start("showroom")
         try:
+            # 2a) Mid-utterance "跳个舞" + "很难吗？" -> final "跳个舞很难吗？" -> 0 triggers!
+            app2._state = ConvState.LISTENING
+            app2._eos_sent_this_turn = False
+            await app2._dispatch_one(ASRFinal(text="跳个舞"))
+            await app2._dispatch_one(ASRFinal(text="很难吗？"))
+            app2._eos_sent_this_turn = True
+            await app2._dispatch_one(ASRFinal(text=""))
+            if app2._llm_turn_task is not None:
+                await app2._llm_turn_task
+            assert len(arm.triggers) == 0
+
+            # 2b) Mid-utterance "停下" + final "" -> deduplicated to exactly 1 stop, 0 triggers!
+            stops_before = len(arm.stops)
             app2._state = ConvState.LISTENING
             app2._eos_sent_this_turn = False
             await app2._dispatch_one(ASRFinal(text="停下"))
             app2._eos_sent_this_turn = True
             await app2._dispatch_one(ASRFinal(text=""))
             assert len(arm.stops) == stops_before + 1
+            assert len(arm.triggers) == 0
+
+            # 2c) Mid-utterance "停止" + "跳舞" -> final "停止跳舞" -> deduplicated to 1 stop, 0 triggers!
+            stops_before = len(arm.stops)
+            app2._state = ConvState.LISTENING
+            app2._eos_sent_this_turn = False
+            await app2._dispatch_one(ASRFinal(text="停止"))
+            await app2._dispatch_one(ASRFinal(text="跳舞"))
+            app2._eos_sent_this_turn = True
+            await app2._dispatch_one(ASRFinal(text=""))
+            if app2._llm_turn_task is not None:
+                await app2._llm_turn_task
+            assert len(arm.stops) == stops_before + 1
+            assert len(arm.triggers) == 0
         finally:
             await app2.showroom_service.close()
+
+
+@pytest.mark.asyncio
+async def test_B13_v15_repeated_stops_in_same_utterance_speak_stop_failed_at_most_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B13 (v1.5 / Batch 3 要求 1): 机械臂停止失败时，同一句话的多次广播/兜底最多播报一次「没能停下来」。"""
+    async with FakeArmServer() as arm:
+        async def _fail_stop(req: web.Request) -> web.Response:
+            return web.json_response({"code": "ARM_FAULT", "message": "stop failed"}, status=500)
+
+        arm.stop_handler = _fail_stop
+
+        monkeypatch.setenv("REBOT_TRIGGER_TOKEN", TEST_TOKEN)
+        monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+        monkeypatch.delenv("OVS_DEBUG_DASHBOARD_BIND", raising=False)
+
+        app = ShowroomDirectorApp(_make_app_config(arm.base_url))
+        app.slv = FakeSLV()
+        app.audio = FakeAudio()
+        await app.modes.start("showroom")
+        try:
+            stop_failed_text = app.showroom_config.replies.stop_failed
+
+            # 1) Native stop word ("停下"): mid-utterance segment + final + on_user_stop_intent
+            app.slv.spoken.clear()
+            app._state = ConvState.LISTENING
+            app._eos_sent_this_turn = False
+            await app._dispatch_one(ASRFinal(text="停下"))
+            app._eos_sent_this_turn = True
+            await app._dispatch_one(ASRFinal(text=""))
+            assert app.slv.spoken.count(stop_failed_text) == 1
+
+            # 2) Mode stop phrase ("小智停下"): mid-utterance segment + final + ShowroomMode
+            app.slv.spoken.clear()
+            app._state = ConvState.LISTENING
+            app._eos_sent_this_turn = False
+            await app._dispatch_one(ASRFinal(text="小智停下"))
+            app._eos_sent_this_turn = True
+            await app._dispatch_one(ASRFinal(text=""))
+            if app._llm_turn_task is not None:
+                await app._llm_turn_task
+            assert app.slv.spoken.count(stop_failed_text) == 1
+        finally:
+            await app.showroom_service.close()
+
+
+@pytest.mark.asyncio
+async def test_B13_v15_stop_bridge_plugin_tracks_tasks_and_cleans_up_on_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B13 (v1.5 / Batch 3 要求 2): ShowroomStopBridgePlugin 持有后台停止任务引用，并在 stop() 关闭时回收。"""
+    from ovs_agent.apps.showroom_director.app import ShowroomStopBridgePlugin
+
+    async with FakeArmServer() as arm:
+        stop_entered = asyncio.Event()
+        release_stop = asyncio.Event()
+
+        async def _slow_stop(req: web.Request) -> web.Response:
+            stop_entered.set()
+            await release_stop.wait()
+            return web.json_response({"ok": True}, status=200)
+
+        arm.stop_handler = _slow_stop
+
+        monkeypatch.setenv("REBOT_TRIGGER_TOKEN", TEST_TOKEN)
+        monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+        monkeypatch.delenv("OVS_DEBUG_DASHBOARD_BIND", raising=False)
+
+        app = ShowroomDirectorApp(_make_app_config(arm.base_url))
+        app.slv = FakeSLV()
+        app.audio = FakeAudio()
+        await app.modes.start("showroom")
+
+        bridge = next(p for p in app.plugins if isinstance(p, ShowroomStopBridgePlugin))
+        dispatch_task: asyncio.Task[Any] | None = None
+        try:
+            app._state = ConvState.IDLE
+            app._eos_sent_this_turn = True
+            dispatch_task = asyncio.create_task(app._dispatch_one(ASRFinal(text="停下")))
+            await asyncio.wait_for(stop_entered.wait(), timeout=1.0)
+
+            # Plugin holds live reference to the in-flight background stop task!
+            assert len(bridge._tasks) == 1
+            tracked = next(iter(bridge._tasks))
+            assert not tracked.done()
+
+            # Closing plugin cancels and reclaims all tracked tasks!
+            await bridge.stop()
+            assert len(bridge._tasks) == 0
+            assert tracked.cancelled() or tracked.done()
+        finally:
+            release_stop.set()
+            if dispatch_task is not None:
+                await asyncio.wait_for(dispatch_task, timeout=1.0)
+            await app.showroom_service.close()
+
+
+@pytest.mark.asyncio
+async def test_B13_v15_stop_followed_by_new_dance_not_misstopped_by_old_utterance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B13 (v1.5 / Batch 3 要求 3): 先说停紧接着新句/按钮触发跳舞，旧句的重复/延迟停止绝不误停新动作。"""
+    async with FakeArmServer() as arm:
+        stop_received = asyncio.Event()
+
+        async def _on_stop(req: web.Request) -> web.Response:
+            stop_received.set()
+            return web.json_response({"ok": True}, status=200)
+
+        arm.stop_handler = _on_stop
+
+        monkeypatch.setenv("REBOT_TRIGGER_TOKEN", TEST_TOKEN)
+        monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+        monkeypatch.delenv("OVS_DEBUG_DASHBOARD_BIND", raising=False)
+
+        # Case A: Voice "停下" with delayed slv.abort() -> button trigger("dance") ->
+        #         delayed on_user_stop_intent("停下") MUST NOT stop the new dance!
+        abort_entered = asyncio.Event()
+        abort_release = asyncio.Event()
+
+        async def _delayed_abort() -> None:
+            abort_entered.set()
+            await abort_release.wait()
+
+        app = ShowroomDirectorApp(_make_app_config(arm.base_url))
+        app.slv = FakeSLV(abort_hook=_delayed_abort)
+        app.audio = FakeAudio()
+        await app.modes.start("showroom")
+
+        try:
+            app._state = ConvState.SPEAKING
+            app._eos_sent_this_turn = True
+            dispatch_task = asyncio.create_task(app._dispatch_one(ASRFinal(text="停下")))
+            await asyncio.wait_for(abort_entered.wait(), timeout=0.5)
+            await asyncio.wait_for(stop_received.wait(), timeout=0.5)
+            assert len(arm.stops) == 1
+
+            # New trigger starts while old slv.abort() is still pending.
+            trig = await app.showroom_service.trigger("dance", source="button", speak=False)
+            assert trig.started is True
+            assert len(arm.triggers) == 1
+
+            # Old slv.abort() unblocks -> BaseApp broadcasts stale on_user_stop_intent("停下").
+            abort_release.set()
+            await asyncio.wait_for(dispatch_task, timeout=1.0)
+            assert len(arm.stops) == 1  # Stale echo did NOT mis-stop dance!
+
+            # Case B: Real voice "停下" (segment + final) immediately followed by voice "跳个舞"!
+            app.slv = FakeSLV()
+            app._state = ConvState.LISTENING
+            app._eos_sent_this_turn = False
+            await app._dispatch_one(ASRFinal(text="停下"))
+            app._eos_sent_this_turn = True
+            await app._dispatch_one(ASRFinal(text=""))
+            assert len(arm.stops) == 2
+
+            app._state = ConvState.IDLE
+            app._eos_sent_this_turn = True
+            await app._dispatch_one(ASRFinal(text="跳个舞"))
+            if app._llm_turn_task is not None:
+                await app._llm_turn_task
+            assert len(arm.triggers) == 2
+            assert arm.triggers[-1]["action"] == "dance"
+            assert app.slv.spoken[-1] == "好，看我跳。"
+            assert len(arm.stops) == 2  # No stray stop after new dance!
+
+            # A genuinely NEW voice "停下" after the new dance MUST still stop!
+            app._state = ConvState.IDLE
+            app._eos_sent_this_turn = True
+            await app._dispatch_one(ASRFinal(text="停下"))
+            assert len(arm.stops) == 3
+        finally:
+            abort_release.set()
+            await app.showroom_service.close()

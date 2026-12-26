@@ -12,8 +12,10 @@ RuntimeKwsSource) with strict showroom invariants:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import math
 from pathlib import Path
 from typing import Any
 
@@ -83,14 +85,30 @@ class ShowroomStopBridgePlugin(Plugin):
         self._service = service
         self._router = router
         self._mode = mode
+        self._tasks: set[asyncio.Task[Any]] = set()
 
     async def on_user_utterance(self, data: str) -> None:
         if not isinstance(data, str) or not data.strip():
             return
-        # STOP-ONLY fast path: never trigger arm actions here!
-        if self._router.route(data).kind == RouteKind.STOP:
-            logger.info("showroom_stop_bridge fast-path stop on utterance: %r", data)
-            self._service.dispatch_early_stop(data, source="utterance_stop")
+        # STOP-ONLY fast path: never trigger arm actions here, never await, never raise!
+        try:
+            if self._router.route(data).kind == RouteKind.STOP:
+                logger.info("showroom_stop_bridge fast-path stop on utterance: %r", data)
+                task = self._service.dispatch_early_stop(data, source="utterance_stop")
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+        except Exception:
+            logger.warning("showroom_stop_bridge on_user_utterance failed", exc_info=True)
+
+    async def stop(self) -> None:
+        pending = list(self._tasks)
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._tasks.clear()
+        await super().stop()
 
     async def on_user_stop_intent(self, data: str) -> None:
         logger.info("showroom_stop_bridge caught BaseApp stop intent: %r", data)
@@ -140,6 +158,21 @@ class ShowroomDirectorApp(MultiModeApp):
 
         # Pin default_mode to showroom so ModeManager starts directly on ShowroomMode.
         config.default_mode = "showroom"
+
+        # Coerce sleep_timeout_s if expanded from a YAML env placeholder (e.g. "${SLEEP_TIMEOUT_S:-90}").
+        raw_sleep_timeout = getattr(config, "sleep_timeout_s", None)
+        if raw_sleep_timeout is not None and not isinstance(raw_sleep_timeout, float):
+            try:
+                parsed_sleep = float(raw_sleep_timeout)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"sleep_timeout_s must be a positive number; got {raw_sleep_timeout!r}"
+                ) from exc
+            if not math.isfinite(parsed_sleep) or parsed_sleep <= 0:
+                raise ValueError(
+                    f"sleep_timeout_s must be a positive finite number; got {raw_sleep_timeout!r}"
+                )
+            config.sleep_timeout_s = parsed_sleep
 
         # Contract v1.3: in action-only mode (dialogue_enabled=False, default) or
         # when no external LLM is configured, force NoopLLM and disable LLM
