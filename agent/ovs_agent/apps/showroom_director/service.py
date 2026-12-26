@@ -72,7 +72,7 @@ class ShowroomService:
         cleanup_timeout_s: float = 0.5,
         reachy_stop_timeout_s: float = 4.0,
         speak_timeout_s: float = 2.0,
-        unconsumed_alert_delay_s: float = 0.6,
+        unconsumed_alert_delay_s: float = 1.5,
         echo_window_s: float = 15.0,
         active_run_unknown_failure_limit: int = 3,
         active_run_unknown_max_s: float = 120.0,
@@ -103,6 +103,18 @@ class ShowroomService:
         # Fallback alert timer when early stop fails and downstream never consumes (e.g. hung abort).
         self._fallback_alert_task: asyncio.Task[Any] | None = None
         self._fallback_alert_token: int = 0
+        # Stop-failed emergency alert protection & single-speak state (M2 #6 & M3 #8).
+        self._stop_failed_alert_active: bool = False
+        self._stop_failed_alert_started_at: float = 0.0
+        self._stop_failed_alert_saw_playback: bool = False
+        self._stop_failed_alert_speaking_in_flight: bool = False
+        self._utterance_alert_spoken: bool = False
+        # Reachy-only per-utterance stop dedup (M2 #4): avoids head stutter on
+        # incremental stop partials while NEVER deduplicating arm POST /api/actions/stop.
+        self._reachy_utterance_stopped: bool = False
+        self._reachy_utterance_stopped_at: float = 0.0
+        self._reachy_stop_inflight: bool = False
+        self._reachy_utterance_dedup_window_s: float = 3.0
         # Active arm run tracking for auto-sleep deferral (P0 #2).
         self._active_run_id: str | None = None
         self._active_run_started_at: float = 0.0
@@ -214,21 +226,78 @@ class ShowroomService:
         if task is not None and not task.done():
             task.cancel()
 
-    def _schedule_unconsumed_stop_failed_alert(self) -> None:
-        """Schedule a bounded fallback alert if downstream never consumes a failed early stop."""
+    def mark_stop_failed_alert_done(self) -> None:
+        """Clear protected stop-failed alert flag once its playback finishes."""
+        self._stop_failed_alert_active = False
+        self._stop_failed_alert_saw_playback = False
+
+    def is_stop_failed_alert_playing(self) -> bool:
+        """Return True while the emergency stop-failed alert is actively playing (M2 #6 / M3 #8)."""
+        if not self._stop_failed_alert_active:
+            return False
+        now = time.monotonic()
+        if (now - self._stop_failed_alert_started_at) >= 10.0:
+            self._stop_failed_alert_active = False
+            self._stop_failed_alert_saw_playback = False
+            return False
+        if self._stop_failed_alert_speaking_in_flight:
+            return True
+        if self.app is not None:
+            audio = getattr(self.app, "audio", None)
+            is_playing = bool(getattr(audio, "is_playing", False))
+            state = getattr(self.app, "_state", None)
+            state_val = getattr(state, "value", state)
+            drain = getattr(self.app, "_playback_drain_task", None)
+            drain_active = drain is not None and not drain.done()
+            if is_playing or state_val == "speaking" or drain_active:
+                self._stop_failed_alert_saw_playback = True
+                return True
+            if self._stop_failed_alert_saw_playback:
+                self._stop_failed_alert_active = False
+                self._stop_failed_alert_saw_playback = False
+                return False
+            # Brief grace window between slv.speak() returning and first TTS audio chunk.
+            if (now - self._stop_failed_alert_started_at) >= 0.5:
+                self._stop_failed_alert_active = False
+                return False
+        return True
+
+    async def _speak_stop_failed_alert(self, *, ctx: Any = None) -> str:
+        """Speak stop_failed emergency alert with playback protection enabled."""
+        text = self.config.replies.stop_failed
+        self._stop_failed_alert_active = True
+        self._stop_failed_alert_started_at = time.monotonic()
+        self._stop_failed_alert_saw_playback = False
+        self._stop_failed_alert_speaking_in_flight = True
+        self._utterance_alert_spoken = True
+        try:
+            await self._speak_text(text, ctx=ctx, rearm_audio=True, best_effort=True)
+        finally:
+            self._stop_failed_alert_speaking_in_flight = False
+        return text
+
+    def _schedule_unconsumed_stop_failed_alert(self, *, stop_started_at: float | None = None) -> None:
+        """Schedule a bounded fallback alert if downstream never consumes a failed early stop.
+
+        Delay stays strictly longer than typical real VAD+SLV finalize (~750-950 ms)
+        after fast failures so normal ASRFinal consumes cleanly without cutting off
+        the alert, while capping total shout-to-speak latency under 3.0 s (M2 #6).
+        """
         self._cancel_fallback_alert()
         token = self._fallback_alert_token
+        delay = self._unconsumed_alert_delay_s
+        if stop_started_at is not None:
+            elapsed = max(0.0, time.monotonic() - stop_started_at)
+            delay = min(delay, max(0.05, 2.7 - elapsed))
 
         async def _fallback() -> None:
             try:
-                await asyncio.sleep(self._unconsumed_alert_delay_s)
+                await asyncio.sleep(delay)
                 if token != self._fallback_alert_token:
                     return
-                await self._speak_text(
-                    self.config.replies.stop_failed,
-                    rearm_audio=True,
-                    best_effort=True,
-                )
+                if self._utterance_alert_spoken:
+                    return
+                await self._speak_stop_failed_alert()
             except asyncio.CancelledError:
                 pass
             finally:
@@ -244,13 +313,17 @@ class ShowroomService:
         *,
         source: str,
     ) -> StopResult:
-        """Execute an early stop WITHOUT speaking immediately (P0 #3).
+        """Execute an early stop WITHOUT speaking immediately (P0 #3, M2 #5, M2 #6).
 
-        Speaking is deferred to `finalize_utterance_stop` (after slv.abort and
-        stop_playback finish) so our own abort/stop_playback never mutes the
-        emergency alert. If downstream never consumes (e.g. hung slv.abort),
-        a bounded fallback timer re-arms audio and speaks the alert once.
+        - On first failure, immediately auto-retries ONCE (M2 #5) without waiting
+          for any subsequent ASRFinal (critical when old J4012 server drops ASR).
+        - Speaking is deferred to `finalize_utterance_stop` (after slv.abort and
+          stop_playback finish) so our own abort/stop_playback never mutes the
+          emergency alert. If downstream never consumes (e.g. hung slv.abort),
+          a bounded fallback timer (> real VAD+final latency, <= 3 s total)
+          re-arms audio and speaks the alert once.
         """
+        stop_started_at = time.monotonic()
         try:
             res = await self.stop(
                 source=source,
@@ -258,6 +331,18 @@ class ShowroomService:
                 _increment_generation=False,
                 speak_on_failure=False,
             )
+            if not res.ok:
+                self._inflight_early_stop_coalesced = False
+                logger.warning(
+                    "early stop attempt 1 failed (source=%s); issuing immediate auto-retry",
+                    source,
+                )
+                res = await self.stop(
+                    source=f"{source}_auto_retry",
+                    cancel_dialogue=False,
+                    _increment_generation=False,
+                    speak_on_failure=False,
+                )
             while not res.ok and self._inflight_early_stop_coalesced:
                 self._inflight_early_stop_coalesced = False
                 logger.warning(
@@ -273,10 +358,12 @@ class ShowroomService:
 
             if res.ok:
                 self._cancel_fallback_alert()
+                self._utterance_alert_spoken = False
                 return res
 
             # Arm bounded fallback alert in case downstream never consumes (e.g. hung abort).
-            self._schedule_unconsumed_stop_failed_alert()
+            if not self._utterance_alert_spoken:
+                self._schedule_unconsumed_stop_failed_alert(stop_started_at=stop_started_at)
             return res
         finally:
             if self._inflight_early_stop_task is asyncio.current_task():
@@ -366,18 +453,23 @@ class ShowroomService:
             self._cancel_fallback_alert()
 
             if res is not None and res.ok:
+                self._reachy_utterance_stopped = False
+                self._utterance_alert_spoken = False
                 return res
 
             # Wait boundedly for local abort/stop_playback before retrying & speaking alert.
             if dialogue_cleanup:
                 await asyncio.gather(*dialogue_cleanup, return_exceptions=True)
 
+            already_spoke_alert = self._utterance_alert_spoken
             retry_res = await self.stop(
                 source=f"{source}_retry",
                 ctx=ctx,
                 cancel_dialogue=False,
-                speak_on_failure=True,
+                speak_on_failure=not already_spoke_alert,
             )
+            self._reachy_utterance_stopped = False
+            self._utterance_alert_spoken = False
             return retry_res
 
         # 2) Stale echo from an earlier trigger epoch -> ignore so new action is NOT mis-stopped!
@@ -386,7 +478,16 @@ class ShowroomService:
 
         # 3) No prior early stop -> execute fresh stop normally.
         self._cancel_fallback_alert()
-        return await self.stop(source=source, ctx=ctx, cancel_dialogue=cancel_dialogue)
+        already_spoke_alert = self._utterance_alert_spoken and self.is_stop_failed_alert_playing()
+        res = await self.stop(
+            source=source,
+            ctx=ctx,
+            cancel_dialogue=cancel_dialogue and not self.is_stop_failed_alert_playing(),
+            speak_on_failure=not already_spoke_alert,
+        )
+        self._reachy_utterance_stopped = False
+        self._utterance_alert_spoken = False
+        return res
 
     def _drop_echo(self, norm: str, *, epoch: int) -> None:
         if norm:
@@ -411,6 +512,8 @@ class ShowroomService:
         """Reset per-utterance early-stop state on non-stop finalization."""
         self._last_early_stop_task = None
         self._last_early_stop_epoch = None
+        self._reachy_utterance_stopped = False
+        self._utterance_alert_spoken = False
         self._pending_early_stop_echoes = [
             (n, e) for (n, e) in self._pending_early_stop_echoes if e < self._trigger_epoch
         ]
@@ -685,6 +788,8 @@ class ShowroomService:
         self._trigger_epoch += 1
         self._last_early_stop_task = None
         self._last_early_stop_epoch = None
+        self._reachy_utterance_stopped = False
+        self._utterance_alert_spoken = False
         self._prune_pending_echoes()
 
         stop_gen = self._stop_generation
@@ -732,7 +837,12 @@ class ShowroomService:
             )
             reply = action_cfg.start
             if speak:
-                await self._speak_text(reply, ctx=ctx, best_effort=(ctx is None))
+                await self._speak_text(
+                    reply,
+                    ctx=ctx,
+                    rearm_audio=(source == "button"),
+                    best_effort=(ctx is None),
+                )
             return TriggerResult(
                 ok=True,
                 started=True,
@@ -788,7 +898,12 @@ class ShowroomService:
             reply = self.config.replies.for_error_code(code)
 
         if speak:
-            await self._speak_text(reply, ctx=ctx, best_effort=(ctx is None))
+            await self._speak_text(
+                reply,
+                ctx=ctx,
+                rearm_audio=(source == "button"),
+                best_effort=(ctx is None),
+            )
         return TriggerResult(
             ok=False,
             started=False,
@@ -836,18 +951,46 @@ class ShowroomService:
         if self.reachy is not None:
             reachy_stop = getattr(self.reachy, "stop_motion", None)
             if callable(reachy_stop):
-                # P0 #5: give Reachy neutralization 3-5s (default 4.0s) in the
-                # background without ever delaying arm stop!
-                cleanup_tasks.append(
-                    self._track_bg(
-                        self._safe_call(
-                            reachy_stop(),
-                            "reachy.stop_motion",
-                            timeout_s=self._reachy_stop_timeout_s,
-                        ),
-                        name="showroom-stop-reachy",
-                    )
+                now_mono = time.monotonic()
+                if (
+                    self._reachy_utterance_stopped
+                    and (now_mono - self._reachy_utterance_stopped_at) > self._reachy_utterance_dedup_window_s
+                ):
+                    self._reachy_utterance_stopped = False
+                should_stop_reachy = (
+                    not self._reachy_stop_inflight
+                    and (source == "button" or not self._reachy_utterance_stopped)
                 )
+                if should_stop_reachy:
+                    self._reachy_stop_inflight = True
+
+                    async def _run_reachy_stop() -> None:
+                        try:
+                            res = await asyncio.wait_for(
+                                reachy_stop(),
+                                timeout=self._reachy_stop_timeout_s,
+                            )
+                            # ReachyPlugin.stop_motion returns bool (True=neutralized,
+                            # False=failed); simple test doubles returning None count as ok.
+                            if res is False:
+                                self._reachy_utterance_stopped = False
+                            else:
+                                self._reachy_utterance_stopped = True
+                                self._reachy_utterance_stopped_at = time.monotonic()
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            self._reachy_utterance_stopped = False
+                            logger.warning("reachy.stop_motion failed (degraded)", exc_info=True)
+                        finally:
+                            self._reachy_stop_inflight = False
+
+                    # P0 #5 & M2 #4: give Reachy neutralization 3-5s (default 4.0s) in
+                    # background without delaying arm stop, and deduplicate per utterance
+                    # when succeeded (retrying automatically if previous call failed).
+                    cleanup_tasks.append(
+                        self._track_bg(_run_reachy_stop(), name="showroom-stop-reachy")
+                    )
 
         # 3. Await ONLY the shielded arm stop request (bounded <= 2.0s).
         #    If outer caller is cancelled, arm_stop_task keeps running to completion
@@ -856,6 +999,7 @@ class ShowroomService:
 
         if arm_res.ok:
             self._clear_active_run()
+            self.mark_stop_failed_alert_done()
 
         # Let fast local cleanup tasks advance a tick without blocking on any hung dependency.
         if cleanup_tasks:
@@ -873,8 +1017,7 @@ class ShowroomService:
                 # Wait boundedly for local abort/stop_playback before re-arming & speaking alert.
                 if dialogue_cleanup:
                     await asyncio.gather(*dialogue_cleanup, return_exceptions=True)
-                spoken = self.config.replies.stop_failed
-                await self._speak_text(spoken, ctx=ctx, rearm_audio=True, best_effort=True)
+                spoken = await self._speak_stop_failed_alert(ctx=ctx)
 
         return StopResult(
             ok=arm_res.ok,

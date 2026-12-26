@@ -52,6 +52,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEPLOY_DIR = REPO_ROOT / "deploy" / "showroom"
 
 
+@pytest.fixture(autouse=True)
+def _default_control_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OVS_CONTROL_API_KEY", "test-pr142-control-key")
+
+
 class OldServerFakeSLV(FakeSLV):
     """Simulates the old J4012 speech image that predates `keep_asr`.
 

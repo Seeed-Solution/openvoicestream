@@ -20,7 +20,7 @@
 > 仅动作模式与路由/防自触发规则：
 > - **零 LLM 请求**：`dialogue_enabled: false` 时强制使用 `NoopLLM` 并关闭 `LLMAvailabilityPlugin`，启动时和运行期均对 `:1828` 零连接、零 warmup、零可用性探测。
 > - **动作路由（白名单整句匹配）**：规整并剥唤醒词后，整句须完整匹配 `[礼貌/祈使前缀]* + [可选对象] + 配置短语 + [语气/礼貌后缀]*`（无任何剩余字）才触发；抬举类可选对象通过 YAML 中 `actions.<key>.objects` 配置（如 `lift.objects: [把机械臂, 把手臂, 把它, 把盒子, 把箱子, 把东西]`）。
-> - **停止路由（宽松安全匹配 + 快速通道）**：剔除已知非停止复合词（如「停车/停电/停留/停顿/停不下/不停/别停/不要停/暂停营业」）后，中文剩余文本只要含「停」即判停；同时覆盖「别转了/关掉/不许动/放下来/别跳/不要跳/不要举/别动…」、否定+动作短语（「不要跳舞」「别举起来」）以及英文整词边界 `stop`/`halt`（`please stop` 判停，`nonstop`/`stopwatch` 不误停）；`on_user_utterance` 广播阶段即对停止词异步下发机械臂停止（仅在途合并、失败补发、绝不吞掉后续停止），即使 `slv.abort` 挂起也在 0.5 s 内直达机械臂。
+> - **停止路由（宽松安全匹配 + 快速通道）**：剔除已知非停止复合词（如「停车/停电/停留/停顿/不停/别停/不要停/暂停营业」）后，中文剩余文本只要含「停」（含「停不下来」「停不下」）即判停；同时覆盖「别转了/关掉/不许动/放下来/别跳/不要跳/不要举/别动…」、否定+动作短语（「不要跳舞」「别举起来」）以及英文整词边界 `stop`/`halt`（`please stop` 判停，`nonstop`/`stopwatch` 不误停）；`on_user_utterance` 广播阶段即对停止词异步下发机械臂停止（仅在途合并、首次失败自动重试、绝不吞掉后续停止），即使 `slv.abort` 挂起也在 0.5 s 内直达机械臂。
 > - **防自触发校验**：所有固定话术（开始语、提示语及全部 `replies`）启动时均对其全部前缀与后缀执行路由校验，凡命中 `ACTION` 或 `STOP`（含自定义停止词/动作短语）直接拒绝启动，防止扬声器播报被麦克风收回后自触发动作或自触发喊停。
 > - **仅动作提示节流**：疑问/叙述或未命中话语不进对话，改播 `replies.action_only_hint`，**每次唤醒最多提示一次**，同一唤醒周期内后续未命中保持安静。
 
@@ -55,7 +55,7 @@ cp deploy/showroom/.env.example deploy/showroom/.env
 - `OVS_AUTO_DOWNLOAD_ARTIFACTS=1`（**首次启动必须联网**以填充全新 `showroom-speech-models` 卷；离线预置见第 6 步）
 - `SLEEP_TIMEOUT_S=90`（建议设 `90`–`120` 秒，须长于最长动作总时长；详见 §6 安全须知）
 - `ARM_AZIMUTH_DEG=<Reachy 看向机械臂的方位角，度；正左负右：正值为 Reachy 左侧/逆时针，负值为 Reachy 右侧/顺时针，0 为正前方>`
-- `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE`：先按第 1 步记下设备名填入，待第 3 步构建完成后可在容器内用 `sounddevice` 进一步核实并固定。
+- `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE`：先按第 1 步记下设备名填入，待第 3 步构建完成后可在容器内用 `sounddevice` 进一步核实并固定。**格式注意**：优先填无空格的稳定子串（如 `AUDIO_INPUT_DEVICE=XVF3800`、`AUDIO_OUTPUT_DEVICE=XVF3800`）；若设备名含空格或括号，**务必加双引号**（如 `AUDIO_INPUT_DEVICE="reSpeaker XVF3800"`），否则第 7 步执行 `source deploy/showroom/.env` 会因 bash 语法报错。
 
 ### 第 3 步：在 J4012 上本地构建 `director` 镜像并核实 PortAudio 独立声卡名
 
@@ -75,7 +75,7 @@ docker save ovs-agent:showroom-director | gzip -1 > ovs-agent-showroom-director.
 # 在目标 J4012 导入：
 gunzip -c ovs-agent-showroom-director.tar.gz | docker load
 ```
-构建完成后，列出容器内 PortAudio 识别到的完整设备名并核实回填至 `deploy/showroom/.env` 的 `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE`（如 `reSpeaker` 等独立声卡，**勿选 Reachy 声卡**）：
+构建完成后，列出容器内 PortAudio 识别到的完整设备名并核实回填至 `deploy/showroom/.env` 的 `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE`（如无空格子串 `XVF3800` 或带双引号的完整设备名 `"reSpeaker XVF3800"`，**勿选 Reachy 声卡**）：
 ```bash
 docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env \
   run --rm --no-deps director \
@@ -99,7 +99,7 @@ docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/sho
 
 ### 第 5 步：启动宿主机有线 `reachy-mini-daemon`（`:8000`）并唤醒电机（启动 `director` 前必做）
 
-1. **固定 Reachy 串口（避免误打开其它机械臂串口）**：启动前拔掉无关的 CH343 串口设备，确认 Reachy 的稳定串口路径 `/dev/serial/by-id/<reachy>`，并显式传入 `--serialport`（**不要依赖默认 `auto`**，默认会按 `1a86:55d3` 自动扫描，可能误打开其它 CH343 机械臂串口；同时**保持媒体管道开启，严禁加 `--no-media`**，且确认 `:8000` 未被占用）：
+1. **固定 Reachy 串口并在单独终端前台运行（避免误打开其它机械臂串口）**：启动前拔掉无关的 CH343 串口设备，确认 Reachy 的稳定串口路径 `/dev/serial/by-id/<reachy>`，并显式传入 `--serialport`（**不要依赖默认 `auto`**，默认会按 `1a86:55d3` 自动扫描，可能误打开其它 CH343 机械臂串口；同时**保持媒体管道开启，严禁加 `--no-media`**，且确认 `:8000` 未被占用）。**注意：`reachy-mini-daemon` 默认在前台阻塞运行，请保持该终端打开（或使用 `tmux`/systemd 托管），以下第 2、3 小步的 `curl` 命令请在另一个新终端执行**：
    ```bash
    reachy-mini-daemon --serialport /dev/serial/by-id/<reachy>
    ```

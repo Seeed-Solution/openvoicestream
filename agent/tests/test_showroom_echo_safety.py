@@ -37,6 +37,11 @@ DEFAULT_APP_CONFIG = (
 )
 
 
+@pytest.fixture(autouse=True)
+def _default_control_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OVS_CONTROL_API_KEY", "test-echo-safety-control-key")
+
+
 def _all_prefixes_and_suffixes(text: str) -> list[tuple[str, str]]:
     items: list[tuple[str, str]] = []
     for i in range(1, len(text) + 1):

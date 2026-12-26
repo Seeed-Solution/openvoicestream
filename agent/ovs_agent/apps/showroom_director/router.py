@@ -3,9 +3,9 @@
 Design principles (safety-asymmetric):
   1. STOP is permissive (false stop is cheap & idempotent; missed stop is unsafe):
      - Strip known non-stop compounds containing "停" ("别停", "不要停", "不停",
-       "停车", "停电", "停留", "停顿", "停不下", "暂停营业", ...) ONLY on a
-       working copy; if ANY "停" remains in the cleaned Chinese text, route to
-       STOP (no fragile collocation enumeration).
+       "停车", "停电", "停留", "停顿", "暂停营业", ...) ONLY on a
+       working copy; if ANY "停" remains in the cleaned Chinese text (including
+       "停不下来" / "停不下"), route to STOP (no fragile collocation enumeration).
      - Explicit non-"停" stop substrings ("放下来", "放下", "住手", "关掉",
        "关机", "别动", "不要动", "不许动", "不准动", "别转", "不要转", "别跳",
        "不要跳", "别举", "不要举", YAML stop_phrases) -> STOP.
@@ -58,8 +58,6 @@ _NON_STOP_COMPOUNDS = (
     "暂停服务",
     "暂停开放",
     "暂停使用",
-    "停不下来",
-    "停不下",
     "不要停",
     "不用停",
     "别再停",
@@ -350,6 +348,22 @@ _ARM_PERMISSION_OBJECTS = ("把机械臂", "把手臂")
 _PERMISSION_QUESTION_SUFFIXES = ("可以吗", "可以嘛")
 _LEADING_POLITE_OPENERS = ("请问", "麻烦", "拜托", "请")
 
+# Bare robot/arm nouns ("机械臂"/"机器人", NOT preceded by imperative "让"/"叫")
+# combined with exclamation/narration openers, verb "开始", or exclamatory
+# trailing particles ("啊"/"呀"/"哦"/"哈") describe bystander commentary rather
+# than a direct command (M1 #2).
+_BARE_ROBOT_ADDRESSES = ("机械臂", "机器人")
+_IMPERATIVE_ROBOT_ADDRESSES = (
+    "让机械臂",
+    "叫机械臂",
+    "让手臂",
+    "叫手臂",
+    "让机器人",
+    "叫机器人",
+)
+_NARRATION_EXCL_OPENERS = ("诶", "哎", "嗯", "那", "现在")
+_EXCL_SUFFIX_PARTICLES = ("啊", "呀", "哦", "哈")
+
 _QUESTION_TAIL_PARTICLES = ("吗", "么")
 
 _MULTI_ACTION_CONNECTORS = (
@@ -477,12 +491,12 @@ class ShowroomRouter:
                 rf"|(?P<q_modal>{_Q_MODAL_ALT})"
                 rf"|(?P<bare_neng>{_BARE_NENG_ALT})"
                 rf"|(?P<plain_subj>{_PLAIN_SUBJ_ALT}))?"
-                rf"(?:{_OPENER_ALT})*"
+                rf"(?P<mid_opener>(?:{_OPENER_ALT})*)"
                 rf"(?P<beneficiary>(?:{_BENEFICIARY_ALT})*)"
                 rf"(?P<clause>{clause})"
-                rf"(?:{_SOFT_SUFFIX_ALT})*"
+                rf"(?P<tail_soft_1>(?:{_SOFT_SUFFIX_ALT})*)"
                 rf"(?:(?P<polite_suffix>{_POLITE_SUFFIX_ALT})|(?P<q_tail>{_Q_TAIL_ALT}))?"
-                rf"(?:{_SOFT_SUFFIX_ALT})*$"
+                rf"(?P<tail_soft_2>(?:{_SOFT_SUFFIX_ALT})*)$"
             )
             self._single_action_regexes[key] = re.compile(pattern)
 
@@ -725,6 +739,8 @@ class ShowroomRouter:
             clause_text = m.group("clause") or ""
             polite_suffix_text = m.group("polite_suffix") or ""
             leading_opener_text = m.group("leading_opener") or ""
+            mid_opener_text = m.group("mid_opener") or ""
+            tail_soft_text = (m.group("tail_soft_1") or "") + (m.group("tail_soft_2") or "")
             has_leading_polite = any(p in leading_opener_text for p in _LEADING_POLITE_OPENERS)
             if (
                 polite_suffix_text in _PERMISSION_QUESTION_SUFFIXES
@@ -738,6 +754,32 @@ class ShowroomRouter:
                     action_keys=(action_key,),
                     reason="not_command:arm_permission_question",
                 )
+
+            # Rule 5 (M1 #2): Bare "机械臂"/"机器人" (not preceded by imperative
+            # "让"/"叫") combined with narration/exclamation openers ("诶"/"哎"/"嗯"/
+            # "那"/"现在"), verb "开始", or exclamatory tail ("啊"/"呀"/"哦"/"哈")
+            # is bystander commentary ("诶，机械臂跳舞啊", "现在机械臂跳舞",
+            # "机械臂开始跳舞", "机器人跳舞呀") and must NOT trigger.
+            stripped_beneficiary = beneficiary_text
+            for imp in _IMPERATIVE_ROBOT_ADDRESSES:
+                stripped_beneficiary = stripped_beneficiary.replace(imp, "")
+            has_bare_robot_address = any(
+                noun in stripped_beneficiary for noun in _BARE_ROBOT_ADDRESSES
+            )
+            if has_bare_robot_address:
+                all_openers = leading_opener_text + mid_opener_text
+                has_narration_opener = any(op in all_openers for op in _NARRATION_EXCL_OPENERS)
+                has_kaishi_verb = clause_text.startswith("开始")
+                has_excl_tail = any(p in tail_soft_text for p in _EXCL_SUFFIX_PARTICLES)
+                if has_narration_opener or has_kaishi_verb or has_excl_tail:
+                    return RouteDecision(
+                        kind=RouteKind.BLOCKED,
+                        raw_text=raw_text,
+                        normalized=norm,
+                        action_keys=(action_key,),
+                        reason="not_command:bare_robot_narration",
+                    )
+
             return RouteDecision(
                 kind=RouteKind.ACTION,
                 raw_text=raw_text,

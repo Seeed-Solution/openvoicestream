@@ -98,6 +98,7 @@ def test_B08_no_arm_in_llm_tool_registry(monkeypatch: pytest.MonkeyPatch) -> Non
     """B08: ShowroomDirectorApp 的 LLM 工具列表为空，绝不包含机械臂工具。"""
     monkeypatch.setenv("REBOT_TRIGGER_TOKEN", "test-trigger-tok")
     monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+    monkeypatch.setenv("OVS_CONTROL_API_KEY", "test-control-api-key")
     monkeypatch.delenv("OVS_DEBUG_DASHBOARD_BIND", raising=False)
     app = ShowroomDirectorApp(_valid_config())
     assert app.config.tools_enabled is False
@@ -314,7 +315,7 @@ def test_B08b_anti_self_trigger_rejects_action_phrases_in_spoken_texts() -> None
 
 
 def test_B16_non_loopback_bind_requires_control_api_key() -> None:
-    """B16 (config guard): 非回环监听且无 OVS_CONTROL_API_KEY 拒绝启动。"""
+    """B16 & L1 (config guard): 非回环与回环监听均必须配置非空有效 OVS_CONTROL_API_KEY。"""
     for host in ("0.0.0.0", "::", "192.168.1.50", "example.local"):
         with pytest.raises(ValueError, match="OVS_CONTROL_API_KEY"):
             validate_dashboard_bind_security(env={"OVS_DEBUG_DASHBOARD_BIND": host})
@@ -324,7 +325,11 @@ def test_B16_non_loopback_bind_requires_control_api_key() -> None:
         )
 
     for loopback in ("127.0.0.1", "::1", "[::1]", "localhost", ""):
-        validate_dashboard_bind_security(env={"OVS_DEBUG_DASHBOARD_BIND": loopback})
+        with pytest.raises(ValueError, match="OVS_CONTROL_API_KEY"):
+            validate_dashboard_bind_security(env={"OVS_DEBUG_DASHBOARD_BIND": loopback})
+        validate_dashboard_bind_security(
+            env={"OVS_DEBUG_DASHBOARD_BIND": loopback, "OVS_CONTROL_API_KEY": "k-loopback"}
+        )
 
 
 def test_B20_v18_placeholder_secrets_rejected_without_echoing_value() -> None:
@@ -373,6 +378,7 @@ def test_B22_all_scenario_configs_construct_app(
     monkeypatch.setenv("REBOT_TRIGGER_TOKEN", "placeholder-token")
     monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
     monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
+    monkeypatch.setenv("OVS_CONTROL_API_KEY", "test-control-api-key")
     monkeypatch.setenv("WAKEWORD_BACKEND", "disabled")
     monkeypatch.setenv("AUDIO_INPUT_DEVICE", "reSpeaker-test-in")
     monkeypatch.setenv("AUDIO_OUTPUT_DEVICE", "usb-speaker-test-out")
@@ -451,6 +457,7 @@ async def test_B21_mode_a_zero_reachy_requests(monkeypatch: pytest.MonkeyPatch) 
         monkeypatch.setenv("REACHY_BASE_URL", f"http://127.0.0.1:{reachy_port}")
         monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
         monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
+        monkeypatch.setenv("OVS_CONTROL_API_KEY", "test-control-api-key")
         monkeypatch.setenv("WAKEWORD_BACKEND", "disabled")
 
         cfg = load_config(DEPLOY_DIR / "mode-a.yaml")
@@ -529,6 +536,7 @@ def test_B40_compose_files_valid_j4012_and_rk3576(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("REBOT_TRIGGER_TOKEN", "showroom-tok")
     monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
     monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
+    monkeypatch.setenv("OVS_CONTROL_API_KEY", "test-control-api-key")
     monkeypatch.setenv("WAKEWORD_BACKEND", "disabled")
     monkeypatch.setenv("LLM_BASE_URL", "")
     monkeypatch.setenv("LLM_API_KEY", "")

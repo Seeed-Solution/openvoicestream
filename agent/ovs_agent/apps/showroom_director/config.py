@@ -302,37 +302,35 @@ def validate_runtime_guards(config: Any, *, env: Mapping[str, str] | None = None
 
 
 def validate_dashboard_bind_security(*, env: Mapping[str, str] | None = None) -> None:
-    """Validate OVS_CONTROL_API_KEY and dashboard bind security (P1 #8).
+    """Validate OVS_CONTROL_API_KEY and dashboard bind security (P1 #8, L1).
 
-    - Whenever OVS_CONTROL_API_KEY is non-empty (including loopback binds):
-      * Reject comma-only / blank-item values that parse to zero keys (e.g. ",").
+    Showroom requires authentication on ALL non-health :18000 routes, so a
+    non-empty, non-placeholder OVS_CONTROL_API_KEY is ALWAYS required — even on
+    loopback binds (127.0.0.1 / ::1 / localhost):
+      * Reject unset, blank, or comma-only values that parse to zero keys.
       * Reject ANY key item starting with `replace-with-` (case-insensitive),
         without echoing the secret value in the error message.
-    - Whenever binding :18000 on a non-loopback host:
-      * Require at least one valid non-placeholder OVS_CONTROL_API_KEY.
     """
     environ = os.environ if env is None else env
     bind_host = (environ.get("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1") or "").strip() or "127.0.0.1"
     raw_key = environ.get("OVS_CONTROL_API_KEY")
-    parsed_keys: list[str] = []
 
-    if raw_key is not None and raw_key.strip():
-        parsed_keys = parse_control_api_keys(raw_key)
-        if not parsed_keys:
-            raise ValueError(
-                "OVS_CONTROL_API_KEY is set but contains no usable key after splitting on ','"
-            )
-        for key in parsed_keys:
-            if _is_placeholder_secret(key):
-                raise ValueError(
-                    f"OVS_CONTROL_API_KEY must not contain a placeholder value starting with "
-                    f"{_PLACEHOLDER_SECRET_PREFIX!r}; set a real secret"
-                )
-
-    if not is_loopback_host(bind_host) and not parsed_keys:
+    if raw_key is None or not raw_key.strip():
         raise ValueError(
-            f"OVS_CONTROL_API_KEY is required when OVS_DEBUG_DASHBOARD_BIND={bind_host!r} is non-loopback"
+            f"OVS_CONTROL_API_KEY is required for showroom_director (OVS_DEBUG_DASHBOARD_BIND={bind_host!r})"
         )
+
+    parsed_keys = parse_control_api_keys(raw_key)
+    if not parsed_keys:
+        raise ValueError(
+            "OVS_CONTROL_API_KEY is set but contains no usable key after splitting on ','"
+        )
+    for key in parsed_keys:
+        if _is_placeholder_secret(key):
+            raise ValueError(
+                f"OVS_CONTROL_API_KEY must not contain a placeholder value starting with "
+                f"{_PLACEHOLDER_SECRET_PREFIX!r}; set a real secret"
+            )
 
 
 def parse_showroom_config(

@@ -877,21 +877,12 @@ class ReachyPlugin(Plugin):
             if not self._is_watch_active(watch_gen):
                 if turned:
                     # Stop arrived while goto(azimuth) was in flight (and stop_motion
-                    # may have timed out waiting on _lock). Return to neutral cleanly
-                    # and NEVER create the watch timer.
-                    if await self._confirm_tracking_disabled():
-                        try:
-                            await self.client.goto(
-                                yaw=0.0,
-                                pitch=0.0,
-                                roll=0.0,
-                                antennas=(0.0, 0.0),
-                                body_yaw=0.0,
-                                duration=0.8,
-                            )
-                            self._record_success()
-                        except Exception as exc:
-                            await self._record_failure("arm_started_stop_recover", exc)
+                    # may have timed out waiting on _lock). Reuse neutral recovery so
+                    # any transient error sets _pending_neutral_recovery without restarting.
+                    await self._attempt_neutral_recovery_locked(
+                        op="arm_started_stop_recover",
+                        allow_restart=False,
+                    )
                 return False
 
             has_valid_expected = (
@@ -928,21 +919,12 @@ class ReachyPlugin(Plugin):
         async with self._lock:
             if watch_gen is not None and watch_gen != self._arm_watch_gen:
                 return
-            if await self._confirm_tracking_disabled():
-                try:
-                    await self.client.goto(
-                        yaw=0.0,
-                        pitch=0.0,
-                        roll=0.0,
-                        antennas=(0.0, 0.0),
-                        body_yaw=0.0,
-                        duration=0.8,
-                    )
-                    self._record_success()
-                except Exception as exc:
-                    await self._record_failure("arm_ended_neutral", exc)
+            await self._attempt_neutral_recovery_locked(
+                op="arm_ended_neutral",
+                allow_restart=False,
+            )
 
-    async def stop_motion(self) -> None:
+    async def stop_motion(self) -> bool:
         """Stop all running Reachy moves, disable tracking, and return to neutral.
 
         Always disables tracking and neutralizes head/body regardless of whether
@@ -950,9 +932,11 @@ class ReachyPlugin(Plugin):
         temporarily unreachable), marks `_pending_neutral_recovery = True` so
         subsequent ticks retry neutralization upon reconnection without ever
         triggering a daemon restart.
+
+        Returns True iff neutral recovery succeeded (or plugin disabled).
         """
         if not self.config.enabled:
-            return
+            return True
         self._arm_watch_gen += 1
         if self._arm_timer_task is not None and not self._arm_timer_task.done():
             self._arm_timer_task.cancel()
@@ -962,7 +946,7 @@ class ReachyPlugin(Plugin):
 
         async with self._lock:
             await self._stop_running_moves_best_effort(allow_restart=False)
-            await self._attempt_neutral_recovery_locked(
+            return await self._attempt_neutral_recovery_locked(
                 op="stop_motion_neutral",
                 allow_restart=False,
             )

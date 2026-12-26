@@ -91,10 +91,19 @@ class ShowroomStopBridgePlugin(Plugin):
         if not isinstance(data, str) or not data.strip():
             return
         # STOP-ONLY fast path: never trigger arm actions here, never await, never raise!
+        # Also inspect accumulated pending segments (e.g. "你不要" + "跳舞") so split
+        # negations trigger stop immediately before client VAD EOS arrives (M1 #3).
         try:
+            candidate: str | None = None
             if self._router.route(data).kind == RouteKind.STOP:
-                logger.info("showroom_stop_bridge fast-path stop on utterance: %r", data)
-                task = self._service.dispatch_early_stop(data, source="utterance_stop")
+                candidate = data
+            else:
+                pending = getattr(self.app, "_pending_asr_utterance_text", "")
+                if isinstance(pending, str) and pending.strip() and self._router.route(pending).kind == RouteKind.STOP:
+                    candidate = pending
+            if candidate is not None:
+                logger.info("showroom_stop_bridge fast-path stop on utterance: %r", candidate)
+                task = self._service.dispatch_early_stop(candidate, source="utterance_stop")
                 self._tasks.add(task)
                 task.add_done_callback(self._tasks.discard)
         except Exception:
@@ -124,6 +133,9 @@ class ShowroomStopBridgePlugin(Plugin):
     async def on_assistant_sentence_start(self, data: str) -> None:
         if isinstance(data, str) and data.strip():
             self._service.record_spoken_text(data)
+
+    async def on_assistant_done(self, data: Any = None) -> None:  # noqa: ARG002
+        self._service.mark_stop_failed_alert_done()
 
     async def on_wake(self, data: dict) -> None:  # noqa: ARG002
         if self._mode is not None:
@@ -295,10 +307,33 @@ class ShowroomDirectorApp(MultiModeApp):
         if bridge is not None:
             bridge._tasks.add(task)
             task.add_done_callback(bridge._tasks.discard)
-        if getattr(self.audio, "is_playing", False) or (
-            self._llm_turn_task is not None and not self._llm_turn_task.done()
+        if (
+            not service.is_stop_failed_alert_playing()
+            and (
+                getattr(self.audio, "is_playing", False)
+                or (self._llm_turn_task is not None and not self._llm_turn_task.done())
+            )
         ):
             service.cancel_dialogue_best_effort()
+        return True
+
+    def _should_accumulate_speaking_asr_segment(self) -> bool:
+        """M1 #3: Accumulate mid-utterance segments during SPEAKING until client VAD EOS."""
+        return True
+
+    def _should_cancel_stale_drain_on_final(self) -> bool:
+        """M3 #8: Cancel stale _playback_drain_task when a new valid final opens a new turn."""
+        return True
+
+    def _is_protected_alert_playing(self) -> bool:
+        """M2 #6 / M3 #8: Protect active stop-failed emergency alert from cutoff."""
+        service = getattr(self, "showroom_service", None)
+        if service is None:
+            return False
+        return service.is_stop_failed_alert_playing()
+
+    def _suppress_speaking_head_echo_eos(self) -> bool:
+        """M3 #9: Keep head-500ms speaker leak from flipping SPEAKING -> THINKING."""
         return True
 
     async def _should_defer_auto_sleep(self) -> bool:
@@ -363,6 +398,28 @@ class ShowroomDirectorApp(MultiModeApp):
                 },
                 status=404,
             )
+
+        # L2: If assistant is SLEEPING, wake first so the start line is audible
+        # (playback discard latch cleared) and visitors can immediately shout
+        # "停" during the arm motion without saying the wake word first.
+        # (Button STOP below intentionally NEVER wakes — B14.)
+        from ovs_agent.state import ConvState
+
+        if getattr(self, "_state", None) == ConvState.SLEEPING:
+            wake_fn = getattr(self, "wake", None)
+            if callable(wake_fn):
+                try:
+                    await wake_fn(source="button")
+                except TypeError:
+                    await wake_fn()
+                except Exception:
+                    logger.warning("button action wake() failed; proceeding with trigger", exc_info=True)
+            arm_fn = getattr(getattr(self, "audio", None), "arm_for_next_turn", None)
+            if callable(arm_fn):
+                try:
+                    arm_fn()
+                except Exception:
+                    pass
 
         res = await self.showroom_service.trigger(action, source="button", speak=True)
         http_status = 202 if res.started else (res.http_status or 503)

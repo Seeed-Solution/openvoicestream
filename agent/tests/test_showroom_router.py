@@ -255,6 +255,11 @@ B03_EXTRA_STOP_CASES = [
     "叫停",
     "不许动",
     "可以停了",
+    # M1 #1: 「停不下来」「停不下」不再豁免，一律判停
+    "停不下来了",
+    "停不下来",
+    "停不下",
+    "根本停不下来",
 ]
 
 B03_ALL_STOP_UTTERANCES = B03_REVIEW_STOP_CASES + B03_EXTRA_STOP_CASES
@@ -278,7 +283,6 @@ B03_ANTI_STOP_EXCLUSIONS = [
     "那边停电了",
     "在这里停留一下",
     "暂停营业了",
-    "停不下来了",
     "不停地跳舞",
     "nonstop",
     "stopwatch",

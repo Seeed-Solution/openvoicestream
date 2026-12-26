@@ -38,6 +38,11 @@ from ovs_agent.state import ConvState
 TEST_TOKEN = "unit-test-secret-trigger-token"
 
 
+@pytest.fixture(autouse=True)
+def _default_control_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OVS_CONTROL_API_KEY", "unit-test-control-api-key")
+
+
 class FakeSLV:
     def __init__(self, *, abort_hook=None, speak_hook=None) -> None:
         self.spoken: list[str] = []
@@ -1596,54 +1601,55 @@ async def test_B13_v15_stop_followed_by_new_dance_not_misstopped_by_old_utteranc
 
 @pytest.mark.asyncio
 async def test_B13_v18_early_stop_never_swallowed_after_failure_or_unconsumed_success() -> None:
-    """B13 (v1-8 一): 早停任务已完成时（无论失败还是成功未 consume），再次喊停绝不被吞，必须重新下发。"""
+    """B13 (v1-8 一 + M2 #5): 早停任务已完成时（无论失败还是成功未 consume），再次喊停绝不被吞，必须重新下发。"""
     async with FakeArmServer() as arm:
         call_n = 0
 
-        async def _fail_first_then_ok(req: web.Request) -> web.Response:
+        async def _fail_first_two_then_ok(req: web.Request) -> web.Response:
             nonlocal call_n
             call_n += 1
-            if call_n == 1:
+            if call_n <= 2:
                 return web.json_response({"code": "ARM_FAULT"}, status=500)
             return web.json_response({"ok": True}, status=200)
 
-        arm.stop_handler = _fail_first_then_ok
+        arm.stop_handler = _fail_first_two_then_ok
         cfg = _make_showroom_config(arm.base_url)
         service = ShowroomService(cfg, ArmClient(cfg.arm))
         try:
-            # 1) Stop #1 fails -> subsequent stops MUST NOT be swallowed!
+            # 1) Stop #1 fails both initial + M2 #5 auto-retry -> subsequent stops MUST NOT be swallowed!
             r1 = await service.dispatch_early_stop("停")
             assert r1.ok is False
-            assert len(arm.stops) == 1
+            assert len(arm.stops) == 2
 
             r2 = await service.dispatch_early_stop("停")
             assert r2.ok is True
-            assert len(arm.stops) == 2
+            assert len(arm.stops) == 3
 
             r3 = await service.dispatch_early_stop("快停下")
             assert r3.ok is True
-            assert len(arm.stops) == 3
+            assert len(arm.stops) == 4
 
             # 2) Stop succeeded and downstream NEVER consumed (e.g. external web UI started arm) ->
             #    new stop utterances MUST still dispatch!
             r4 = await service.dispatch_early_stop("停")
             assert r4.ok is True
-            assert len(arm.stops) == 4
+            assert len(arm.stops) == 5
 
             r5 = await service.dispatch_early_stop("快停下")
             assert r5.ok is True
-            assert len(arm.stops) == 5
+            assert len(arm.stops) == 6
         finally:
             await service.close()
 
 
 @pytest.mark.asyncio
 async def test_B13_v18_inflight_coalesced_stop_failure_retries_and_downstream_retries_failed_early_stop() -> None:
-    """B13 (v1-8 一): 在途合并的那次停止最终失败时必须补发；早停失败时下游 finalize_utterance_stop 须重发且不重复播报。"""
+    """B13 (v1-8 一 + M2 #5): 在途合并的那次停止最终失败时必须补发；早停失败时下游 finalize_utterance_stop 须重发且不重复播报。"""
     async with FakeArmServer() as arm:
         stop1_entered = asyncio.Event()
         release_stop1 = asyncio.Event()
         stop_calls = 0
+        fail_until = 1
 
         async def _stop_handler(req: web.Request) -> web.Response:
             nonlocal stop_calls
@@ -1651,6 +1657,8 @@ async def test_B13_v18_inflight_coalesced_stop_failure_retries_and_downstream_re
             if stop_calls == 1:
                 stop1_entered.set()
                 await release_stop1.wait()
+                return web.json_response({"code": "ARM_FAULT"}, status=500)
+            if stop_calls <= fail_until:
                 return web.json_response({"code": "ARM_FAULT"}, status=500)
             return web.json_response({"ok": True}, status=200)
 
@@ -1674,24 +1682,26 @@ async def test_B13_v18_inflight_coalesced_stop_failure_retries_and_downstream_re
             release_stop1.set()
             res = await asyncio.wait_for(t1, timeout=1.0)
             assert res.ok is True
-            assert len(arm.stops) == 2  # Initial failed stop + automatic coalesced follow-up!
+            assert len(arm.stops) == 2  # Initial failed stop + automatic follow-up!
             assert fake_app.slv.spoken == []  # Follow-up succeeded -> no false stop_failed alarm
 
-            # Case 2: Early stop fails (no coalescing), then downstream finalize_utterance_stop retries & succeeds!
+            # Case 2: Early stop fails (both initial + M2 #5 auto-retry), then downstream finalize_utterance_stop retries & succeeds!
             stop_calls = 0
+            fail_until = 2
             stop1_entered.clear()
-            release_stop1.set()  # Fail #1 immediately, succeed #2
+            release_stop1.set()  # Fail #1 & #2, succeed #3
+            stops_before_c2 = len(arm.stops)
             t_fail = service.dispatch_early_stop("停下")
             r_fail = await asyncio.wait_for(t_fail, timeout=1.0)
             assert r_fail.ok is False
-            assert len(arm.stops) == 3
+            assert len(arm.stops) == stops_before_c2 + 2
 
             r_down = await service.finalize_utterance_stop("停下", source="base_stop_intent")
             assert r_down is not None and r_down.ok is True
-            assert len(arm.stops) == 4  # Downstream retried because early stop failed!
+            assert len(arm.stops) == stops_before_c2 + 3  # Downstream retried because early stop failed!
 
-            # Case 3: Both early stop AND downstream retry fail -> downstream still retries HTTP,
-            #         but stop_failed is spoken AT MOST ONCE for this utterance!
+            # Case 3: Both early stop (initial + M2 #5 auto-retry) AND downstream retry fail ->
+            #         downstream still retries HTTP, and stop_failed is spoken AT MOST ONCE for this utterance!
             async def _always_500(req: web.Request) -> web.Response:
                 return web.json_response({"code": "ARM_FAULT"}, status=500)
 
@@ -1703,7 +1713,7 @@ async def test_B13_v18_inflight_coalesced_stop_failure_retries_and_downstream_re
             assert r_fail2.ok is False
             r_down2 = await service.finalize_utterance_stop("停下", source="base_stop_intent")
             assert r_down2 is not None and r_down2.ok is False
-            assert len(arm.stops) == stops_before + 2
+            assert len(arm.stops) == stops_before + 3
             assert fake_app.slv.spoken.count(cfg.replies.stop_failed) == 1
         finally:
             release_stop1.set()
