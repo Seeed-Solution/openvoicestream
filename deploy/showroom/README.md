@@ -90,7 +90,7 @@ docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/sho
    ```bash
    docker compose --env-file .env \
      -f deploy/docker-compose.yml \
-     -f deploy/docker-compose.showroom.yml up -d
+     -f deploy/docker-compose.showroom.yml up -d --build
    ```
 3. 健康检查：
    ```bash
