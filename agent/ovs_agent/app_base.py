@@ -1190,6 +1190,36 @@ class BaseApp:
         """Optional subclass hook: return True to postpone auto-sleep."""
         return False
 
+    def _should_accumulate_speaking_asr_segment(self) -> bool:
+        """Optional subclass hook (default False): accumulate mid-utterance
+        ASRFinal segments while SPEAKING if client VAD is in speech and
+        asr_eos has not yet been sent.
+        """
+        return False
+
+    def _should_cancel_stale_drain_on_final(self) -> bool:
+        """Optional subclass hook (default False): cancel a leftover
+        _playback_drain_task when a new valid ASRFinal arrives even when
+        barge-in is disabled, preventing the old drain from flipping the new
+        turn back to IDLE.
+        """
+        return False
+
+    def _is_protected_alert_playing(self) -> bool:
+        """Optional subclass hook (default False): return True while a critical
+        safety alert is actively playing so incoming finals do not abort or
+        cut off the alert.
+        """
+        return False
+
+    def _suppress_speaking_head_echo_eos(self) -> bool:
+        """Optional subclass hook (default False): when barge-in is disabled,
+        still mark client VAD speech starting inside the initial playback echo
+        window as an echo segment so speaker leak does not flip SPEAKING to
+        THINKING.
+        """
+        return False
+
     async def _sleep_after(self, timeout: float) -> None:
         try:
             await asyncio.sleep(timeout)
@@ -1199,6 +1229,8 @@ class BaseApp:
         if getattr(self, "_state", ConvState.IDLE) == ConvState.IDLE:
             if await self._should_defer_auto_sleep():
                 self._reset_sleep_timer()
+                return
+            if getattr(self, "_state", ConvState.IDLE) != ConvState.IDLE:
                 return
             await self.sleep()
 
@@ -2933,6 +2965,8 @@ class BaseApp:
         # paths. Without clearing this, the next utterance could
         # short-circuit ``send_asr_eos_once`` and never receive a final.
         self._eos_sent_this_turn = False
+        if self._should_accumulate_speaking_asr_segment():
+            self._clear_pending_asr_utterance()
         self._set_state(ConvState.IDLE)
         self._reset_sleep_timer()
 
@@ -3057,6 +3091,20 @@ class BaseApp:
                             minimum_ms,
                         )
                         self._vad_echo_segment = True
+                    elif (
+                        self.audio.is_playing
+                        and self._state == ConvState.SPEAKING
+                        and self._suppress_speaking_head_echo_eos()
+                        and not self._barge_in_delay_elapsed()[0]
+                    ):
+                        _, elapsed_ms, minimum_ms = self._barge_in_delay_elapsed()
+                        logger.info(
+                            "client VAD speech %.0fms after playback start "
+                            "(need >=%dms; marking echo segment with barge-in off)",
+                            elapsed_ms,
+                            minimum_ms,
+                        )
+                        self._vad_echo_segment = True
                     elif self.audio.is_playing:
                         logger.info(
                             "client VAD speech while playback buffered in state=%s; "
@@ -3088,6 +3136,8 @@ class BaseApp:
                             "client VAD: echo segment ended during playback; "
                             "not ending a user turn"
                         )
+                        if self._should_accumulate_speaking_asr_segment():
+                            self._clear_pending_asr_utterance()
                         self._vad_eos_sent = True
                     elif not self._vad_eos_sent:
                         import time as _t
@@ -3599,11 +3649,19 @@ class BaseApp:
             # pausing mid-sentence. Accumulate such segments and wait for
             # the post-EOS final instead of splitting one spoken sentence
             # into two LLM turns.
+            _state_allows_segment_accum = (
+                getattr(self, "_state", ConvState.IDLE)
+                in (ConvState.LISTENING, ConvState.BARGED_IN)
+                or (
+                    self._should_accumulate_speaking_asr_segment()
+                    and getattr(self, "_state", ConvState.IDLE) == ConvState.SPEAKING
+                    and getattr(self, "_vad_state", "idle") == "speech"
+                )
+            )
             if (
                 bool(getattr(self.config, "client_vad_drive_eos", False))
                 and not _had_pending_eos
-                and getattr(self, "_state", ConvState.IDLE)
-                in (ConvState.LISTENING, ConvState.BARGED_IN)
+                and _state_allows_segment_accum
             ):
                 self._accumulate_asr_segment(_final_text)
                 self._cancel_wake_command_timeout()
@@ -3641,6 +3699,7 @@ class BaseApp:
                 getattr(self.audio, "is_playing", False)
                 and self._barge_in_enabled()
                 and not self._server_loop_enabled()
+                and not self._is_protected_alert_playing()
             ):
                 logger.info(
                     "new user turn while the previous reply is still playing; "
@@ -3660,6 +3719,15 @@ class BaseApp:
                 # reply would otherwise play right after re-arming.
                 self._awaiting_new_reply = True
                 superseded = True
+            elif (
+                self._should_cancel_stale_drain_on_final()
+                and not self._server_loop_enabled()
+                and not self._is_protected_alert_playing()
+            ):
+                drain_task = getattr(self, "_playback_drain_task", None)
+                if drain_task is not None and not drain_task.done():
+                    drain_task.cancel()
+                    self._playback_drain_task = None
             # Re-enable speaker playback for the next turn. stop_playback
             # latched discard=True on the prior barge-in / sleep so SLV's
             # tail-end TTS didn't keep playing; clear that now so the new
@@ -3707,14 +3775,15 @@ class BaseApp:
                         await self._llm_turn_task
                     except (asyncio.CancelledError, Exception):
                         pass
-                try:
-                    await self.slv.abort()
-                except Exception:  # pragma: no cover - best effort
-                    pass
-                try:
-                    await self.audio.stop_playback()
-                except Exception:  # pragma: no cover - best effort
-                    pass
+                if not self._is_protected_alert_playing():
+                    try:
+                        await self.slv.abort()
+                    except Exception:  # pragma: no cover - best effort
+                        pass
+                    try:
+                        await self.audio.stop_playback()
+                    except Exception:  # pragma: no cover - best effort
+                        pass
 
                 if is_exit:
                     await self._broadcast("on_user_exit_intent", full_text)
@@ -3745,6 +3814,12 @@ class BaseApp:
 
                 self._set_state(ConvState.IDLE)
                 self._reset_sleep_timer()
+                return
+            if self._is_protected_alert_playing():
+                logger.info(
+                    "protected alert actively playing; skipping non-stop turn for %r",
+                    full_text,
+                )
                 return
             # Spawn the LLM turn as a tracked task so the dispatch loop
             # stays free to handle queued TTSAudio (playback) and
