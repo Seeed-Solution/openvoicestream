@@ -65,7 +65,7 @@ services:
       - run
       - showroom_director
       - --config
-      - /opt/voice/config/${SHOWROOM_CONFIG:-mode-a.yaml}
+      - /opt/voice/config/${SHOWROOM_CONFIG:-mode-b2.yaml}
     depends_on:
       speech:
         condition: service_healthy
@@ -86,6 +86,9 @@ services:
       REBOT_BASE_URL: ${REBOT_BASE_URL:-http://127.0.0.1:5000}
       REBOT_TRIGGER_TOKEN: ${REBOT_TRIGGER_TOKEN:?REBOT_TRIGGER_TOKEN must be set}
       REACHY_BASE_URL: ${REACHY_BASE_URL:-http://127.0.0.1:8000}
+      ARM_AZIMUTH_DEG: ${ARM_AZIMUTH_DEG:-30}
+      AUDIO_INPUT_DEVICE: ${AUDIO_INPUT_DEVICE:-auto}
+      AUDIO_OUTPUT_DEVICE: ${AUDIO_OUTPUT_DEVICE:-auto}
       PIPELINE_MODE: ${PIPELINE_MODE:-wake_word}
       WAKEWORD_BACKEND: ${WAKEWORD_BACKEND:-sherpa_onnx}
       WAKEWORD_PHRASE: ${WAKEWORD_PHRASE:-你好小智}

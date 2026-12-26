@@ -293,6 +293,11 @@ def test_B22_all_scenario_configs_construct_app(
     assert app.modes.get("showroom") is not None
     assert app.tool_registry.list_openai_tools() == []
 
+    # Contract v1.1: stop holds pose in place (no homing on stop), so no reply may claim "回到原位".
+    replies_dump = repr(app.showroom_config.replies)
+    assert "原位" not in replies_dump
+    assert "回零" not in replies_dump
+
 
 @pytest.mark.asyncio
 async def test_B21_mode_a_zero_reachy_requests(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -378,7 +383,7 @@ def test_B40_compose_files_valid_and_r2100_constraints() -> None:
     j4012_raw = yaml.safe_load(j4012_path.read_text(encoding="utf-8"))
     r2100_raw = yaml.safe_load(r2100_path.read_text(encoding="utf-8"))
 
-    # R2100: NO edge-llm service, 2+2 CPU threads
+    # R2100: NO edge-llm service, 2+2 CPU threads, B2 first-field default
     r2100_services = r2100_raw["services"]
     assert "llm" not in r2100_services
     assert all("edge-llm" not in str(v) for v in r2100_services.values())
@@ -386,12 +391,16 @@ def test_B40_compose_files_valid_and_r2100_constraints() -> None:
     assert speech_env["STREAMING_ASR_NUM_THREADS"] == "${STREAMING_ASR_NUM_THREADS:-2}"
     assert speech_env["TTS_NUM_THREADS"] == "${TTS_NUM_THREADS:-2}"
     assert r2100_services["director"]["environment"]["OVS_AGENT_SERVER_LOOP"] == "0"
+    assert any("mode-b2.yaml" in str(x) for x in r2100_services["director"]["command"])
 
-    # J4012: optional local-llm on port 1828, director server-loop off
+    # J4012: optional local-llm strictly on port 1828 (NOT 8000, owned by Reachy), B2 default
     j4012_services = j4012_raw["services"]
     assert j4012_services["llm"]["profiles"] == ["local-llm"]
     assert str(j4012_services["llm"]["environment"]["PORT"]) == "1828"
     assert j4012_services["director"]["environment"]["OVS_AGENT_SERVER_LOOP"] == "0"
+    assert any("mode-b2.yaml" in str(x) for x in j4012_services["director"]["command"])
+    assert "1828" in j4012_services["director"]["environment"]["LLM_BASE_URL"]
+    assert ":8000" not in j4012_services["director"]["environment"]["LLM_BASE_URL"]
 
     # Verify docker compose config passes when docker CLI is available
     docker_bin = shutil.which("docker")

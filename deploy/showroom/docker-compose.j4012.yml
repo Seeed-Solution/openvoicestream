@@ -95,7 +95,9 @@ services:
       EDGELLM_MAX_INPUT_TOKENS: "8192"
       EDGELLM_MAX_CONTEXT_TOKENS: "8192"
       HF_ENDPOINT: ${HF_ENDPOINT:-https://hf-mirror.com}
-      # Port 1828 per showroom contract §1 (keeps :8000 free for reachy-mini-daemon).
+      # Port 1828 per showroom contract v1.1 §1 (MANDATORY: :8000 is owned by
+      # reachy-mini-daemon in Mode B2; do NOT use docker-compose.jetson-rebot.yml's
+      # default EDGE_LLM_HOST_PORT=8000 or it will collide with Reachy).
       PORT: "1828"
       WARMUP_TIMEOUT: "300"
       WARMUP_INFERENCE_TIMEOUT: "300"
@@ -123,7 +125,7 @@ services:
       - run
       - showroom_director
       - --config
-      - /opt/voice/config/${SHOWROOM_CONFIG:-mode-a.yaml}
+      - /opt/voice/config/${SHOWROOM_CONFIG:-mode-b2.yaml}
     depends_on:
       speech:
         condition: service_healthy
@@ -144,6 +146,9 @@ services:
       REBOT_BASE_URL: ${REBOT_BASE_URL:-http://127.0.0.1:5000}
       REBOT_TRIGGER_TOKEN: ${REBOT_TRIGGER_TOKEN:?REBOT_TRIGGER_TOKEN must be set}
       REACHY_BASE_URL: ${REACHY_BASE_URL:-http://127.0.0.1:8000}
+      ARM_AZIMUTH_DEG: ${ARM_AZIMUTH_DEG:-30}
+      AUDIO_INPUT_DEVICE: ${AUDIO_INPUT_DEVICE:-auto}
+      AUDIO_OUTPUT_DEVICE: ${AUDIO_OUTPUT_DEVICE:-auto}
       PIPELINE_MODE: ${PIPELINE_MODE:-wake_word}
       WAKEWORD_BACKEND: ${WAKEWORD_BACKEND:-sherpa_onnx}
       WAKEWORD_PHRASE: ${WAKEWORD_PHRASE:-你好小智}

@@ -1,4 +1,7 @@
-# Showroom Mode B2: Wired Reachy Mini (USB-connected to main control box).
+# Showroom Mode B2 (First-Field Default): Wired Reachy Mini connected via USB
+# to the main control box (J4012 or R2100/CM5) + Arm (:5000).
+# Audio uses Reachy Mini's built-in USB microphone and speaker (override via
+# AUDIO_INPUT_DEVICE / AUDIO_OUTPUT_DEVICE if multiple USB audio cards exist).
 slv_url: "${OVS_SLV_URL:-ws://127.0.0.1:8621/v2v/stream}"
 
 slv_config:
@@ -33,8 +36,11 @@ llm_enable_thinking: false
 
 system_prompt: "${SYSTEM_PROMPT:-你是展厅语音助手。回答简短自然，一两句话即可，不要使用列表或Markdown。不要宣称你已经触发了机械臂动作。}"
 
-audio_input_device: auto
-audio_output_device: auto
+# Wired Reachy Mini exposes its built-in USB mic + speaker over ALSA.
+# Keep `auto` when Reachy is the sole USB duplex audio device, or pin the exact
+# ALSA/PortAudio name via AUDIO_INPUT_DEVICE / AUDIO_OUTPUT_DEVICE in .env.
+audio_input_device: "${AUDIO_INPUT_DEVICE:-auto}"
+audio_output_device: "${AUDIO_OUTPUT_DEVICE:-auto}"
 mic_channels: auto
 mic_channel_select: auto
 audio_input_sample_rate: 16000
