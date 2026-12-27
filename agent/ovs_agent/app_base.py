@@ -335,6 +335,8 @@ class BaseApp:
         self._boot_ts: float = 0.0
         self._dispatch_task: asyncio.Task | None = None
         self._llm_turn_task: asyncio.Task | None = None
+        self._turn_gen: int = 0
+        self._abort_owned_tasks: set[asyncio.Task] = set()
         self._first_tts_seen = False
         self._last_tts_started_sentence: str = ""
         self._last_tts_started_ts: float = 0.0
@@ -2669,6 +2671,90 @@ class BaseApp:
             f"{user_text!r}"
         )
 
+    async def _cancel_llm_turn_owned(self) -> None:
+        """Cancel and await ``_llm_turn_task`` under outer ownership so
+        ``app_mode``'s ``CancelledError`` handler skips duplicate ``slv.abort()``."""
+        llm_task = getattr(self, "_llm_turn_task", None)
+        if llm_task is None or llm_task.done():
+            return
+        owned = getattr(self, "_abort_owned_tasks", None)
+        if owned is None:
+            owned = set()
+            self._abort_owned_tasks = owned
+        owned.add(llm_task)
+        llm_task.cancel()
+        try:
+            await llm_task
+        except (asyncio.CancelledError, Exception):
+            pass
+        finally:
+            owned.discard(llm_task)
+
+    async def abort_current_turn(
+        self, *, keep_asr: bool = False, reason: str = "manual"
+    ) -> list[str]:
+        """Single-owner turn abort: cancel LLM, send one SLV abort, stop
+        playback, and (if turn generation did not advance concurrently) cancel
+        turn watchdogs and reset non-SLEEPING FSM state to IDLE."""
+        logger.info("abort_current_turn (reason=%s, keep_asr=%s)", reason, keep_asr)
+        errs: list[str] = []
+        snap_gen = getattr(self, "_turn_gen", 0)
+        await self._cancel_llm_turn_owned()
+
+        slv = getattr(self, "slv", None)
+        if slv is not None:
+            try:
+                if keep_asr:
+                    await slv.abort(keep_asr=True)
+                else:
+                    await slv.abort()
+            except Exception as e:
+                errs.append(f"abort: {e}")
+
+        audio = getattr(self, "audio", None)
+        if audio is not None:
+            try:
+                await audio.stop_playback()
+            except Exception as e:
+                errs.append(f"stop_playback: {e}")
+
+        if getattr(self, "_turn_gen", 0) == snap_gen:
+            for helper_name in (
+                "_cancel_thinking_watchdog",
+                "_cancel_asr_watchdog",
+                "_cancel_stall_watchdog",
+                "_cancel_wake_command_timeout",
+                "_cancel_bargein_eos_fallback",
+                "_clear_pending_asr_utterance",
+            ):
+                fn = getattr(self, helper_name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        logger.debug(
+                            "abort_current_turn: %s failed", helper_name, exc_info=True
+                        )
+
+            drain_task = getattr(self, "_playback_drain_task", None)
+            if drain_task is not None and not drain_task.done():
+                drain_task.cancel()
+            self._first_tts_seen = False
+            self._eos_sent_this_turn = False
+            self._awaiting_new_reply = False
+
+            if getattr(self, "_state", ConvState.IDLE) != ConvState.SLEEPING:
+                set_state = getattr(self, "_set_state", None)
+                if callable(set_state):
+                    set_state(ConvState.IDLE)
+                reset_sleep = getattr(self, "_reset_sleep_timer", None)
+                if callable(reset_sleep):
+                    try:
+                        reset_sleep()
+                    except Exception:
+                        pass
+        return errs
+
     async def _interrupt_current_turn_for_barge_in(self) -> None:
         """Stop the audible assistant turn before accepting barge-in audio.
 
@@ -2696,12 +2782,7 @@ class BaseApp:
         path sends `keep_asr=True` and, for the same reason, keeps the
         locally accumulated mid-utterance segments instead of dropping them.
         """
-        if self._llm_turn_task is not None and not self._llm_turn_task.done():
-            self._llm_turn_task.cancel()
-            try:
-                await self._llm_turn_task
-            except (asyncio.CancelledError, Exception):
-                pass
+        await self._cancel_llm_turn_owned()
         playback_position_ms = 0
         position = getattr(self.audio, "playback_position_ms", None)
         if callable(position):
@@ -3328,15 +3409,6 @@ class BaseApp:
                 )
                 if self._state == ConvState.SPEAKING:
                     self._set_state(ConvState.BARGED_IN)
-                # Cancel any in-flight LLM turn FIRST: otherwise it keeps
-                # streaming tokens to SLV which immediately restarts TTS
-                # and undoes our barge-in stop_playback below.
-                if self._llm_turn_task is not None and not self._llm_turn_task.done():
-                    self._llm_turn_task.cancel()
-                    try:
-                        await self._llm_turn_task
-                    except (asyncio.CancelledError, Exception):
-                        pass
                 await self._interrupt_current_turn_for_barge_in()
             elif self._state in (ConvState.SPEAKING, ConvState.BARGED_IN) and self.audio.is_playing:
                 # barge-in disabled (e.g. translation/transcription apps): keep
@@ -3362,12 +3434,6 @@ class BaseApp:
                 and self._barge_in_delay_elapsed()[0]
             ):
                 self._set_state(ConvState.BARGED_IN)
-                if self._llm_turn_task is not None and not self._llm_turn_task.done():
-                    self._llm_turn_task.cancel()
-                    try:
-                        await self._llm_turn_task
-                    except (asyncio.CancelledError, Exception):
-                        pass
                 await self._interrupt_current_turn_for_barge_in()
             elif (
                 self._state == ConvState.SPEAKING
@@ -3747,6 +3813,7 @@ class BaseApp:
             # docstring). Cancelled by the first tts_started/tts_done
             # event or by SLVError, whichever comes first.
             self._arm_thinking_watchdog()
+            self._turn_gen = getattr(self, "_turn_gen", 0) + 1
             self._llm_turn_task = asyncio.create_task(
                 self._run_user_utterance(full_text, evt.language),
                 name="llm-turn",

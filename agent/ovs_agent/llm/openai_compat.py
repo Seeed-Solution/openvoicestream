@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
+import math
+import os
 import time
 from typing import Any, AsyncIterator
 
@@ -20,6 +23,44 @@ class LLMStreamError(Exception):
     retry logic deliberately leaves it alone — by the time we see it the
     caller has already received partial tokens and a transparent retry
     would emit duplicates."""
+
+
+def _resolve_warmup_timeout_s(timeout_s: float | None) -> float:
+    raw = os.environ.get("OVS_LLM_WARMUP_TIMEOUT_S")
+    if raw is not None and raw.strip():
+        try:
+            parsed = float(raw.strip())
+            if math.isfinite(parsed) and parsed > 0.0:
+                return parsed
+        except ValueError:
+            pass
+    if timeout_s is not None and math.isfinite(timeout_s) and timeout_s > 0.0:
+        return float(timeout_s)
+    return 45.0
+
+
+async def _close_response_shielded(response: Any) -> None:
+    """Close an async HTTP stream response without letting repeated
+    ``CancelledError``s abort socket teardown, then re-raise ``CancelledError``
+    if cancellation occurred while waiting."""
+    close_fn = getattr(response, "close", None)
+    if not callable(close_fn):
+        return
+    res = close_fn()
+    if not inspect.isawaitable(res):
+        return
+    close_task = asyncio.ensure_future(res)
+    cancelled = False
+    try:
+        while not close_task.done():
+            try:
+                await asyncio.shield(close_task)
+            except asyncio.CancelledError:
+                cancelled = True
+    except Exception:  # pragma: no cover - best effort
+        logger.debug("LLM stream response.close() failed", exc_info=True)
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 def _is_retryable(exc: BaseException) -> bool:
@@ -100,6 +141,13 @@ class OpenAICompatBackend(LLMBackend):
         # checks this attribute after the iterator drains.
         self.last_cache_metrics = None
         response = await self.client.chat.completions.create(**request_kwargs)
+        try:
+            async for ev in self._iter_response_chunks(response):
+                yield ev
+        finally:
+            await _close_response_shielded(response)
+
+    async def _iter_response_chunks(self, response: Any) -> AsyncIterator[LLMEvent]:
         async for chunk in response:
             # Surface prefix-cache metrics if the server attached them.
             # edge-llm-chat-service places them on the final chunk envelope
@@ -282,7 +330,9 @@ class OpenAICompatBackend(LLMBackend):
                 pass
 
         try:
-            await asyncio.wait_for(_drain_warmup(), timeout=timeout_s or 20.0)
+            await asyncio.wait_for(
+                _drain_warmup(), timeout=_resolve_warmup_timeout_s(timeout_s)
+            )
             result["graph_warmed"] = True
         except Exception as exc:
             logger.warning(
