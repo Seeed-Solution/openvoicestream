@@ -21,6 +21,8 @@ RK_COMPOSE = REPO_ROOT / "deploy" / "docker-compose.minicpm5-rk.yml"
 
 PINNED_HF_REVISION = "8ad02b786ab81e33d465e1c80562640c55ab2877"
 PINNED_MODEL_MD5 = "992b33f05c29648987c63e9376c88047"
+PINNED_Q4_0_BF16_MD5 = "aff3ec50f4e512bd4f6e88e4a214e3e4"
+PINNED_Q4_0_F16_MD5 = "701dd383c95963dac593170e53d4374c"
 
 
 def test_minicpm5_preset_loads_cleanly_without_unknown_keys(monkeypatch):
@@ -58,17 +60,25 @@ def test_default_conversation_config_is_not_switched_to_minicpm5(monkeypatch):
         (
             "jetson",
             {},
-            ["-ngl 99", "--flash-attn on", "--jinja", "--reasoning off", "--min-p 0.0", "--host 127.0.0.1"],
+            ["-ngl 99", "--flash-attn on", "MiniCPM5-2B-Q4_K_M.gguf", "--jinja", "--reasoning off", "--min-p 0.0", "--host 127.0.0.1"],
         ),
         (
             "rk",
-            {"MINICPM5_CPU_AFFINITY": "4-7", "MINICPM5_THREADS": "4"},
-            ["-ngl 0", "-t 4", "--jinja", "--reasoning off", "--min-p 0.0", "--host 127.0.0.1"],
+            {"MINICPM5_CPU_AFFINITY": "0-7", "MINICPM5_THREADS": "4"},
+            ["-ngl 0", "-t 4", "MiniCPM5-2B-Q4_0.gguf", "--jinja", "--reasoning off", "--min-p 0.0", "--host 127.0.0.1"],
+        ),
+        (
+            "rk",
+            {"MINICPM5_QUANT": "Q4_K_M", "MINICPM5_THREADS": "4"},
+            ["-ngl 0", "-t 4", "MiniCPM5-2B-Q4_K_M.gguf", "--jinja", "--reasoning off", "--min-p 0.0"],
         ),
     ],
 )
 def test_launcher_script_dry_run_flags(platform, extra_env, expected_tokens):
     env = {**os.environ, "MINICPM5_DRY_RUN": "1", "MINICPM5_PLATFORM": platform, **extra_env}
+    for k in ("MINICPM5_QUANT", "MINICPM5_MODEL_FILE", "MINICPM5_MODEL_PATH"):
+        if k not in extra_env:
+            env.pop(k, None)
     proc = subprocess.run(
         ["bash", str(LAUNCHER_SCRIPT)],
         env=env,
@@ -81,6 +91,75 @@ def test_launcher_script_dry_run_flags(platform, extra_env, expected_tokens):
         assert token in out, f"missing {token!r} in {out!r}"
 
 
+def test_launcher_script_strict_md5_and_path_conflict_rejections(tmp_path):
+    # 1. Custom file/path with VERIFY_MD5=1 and no MD5 MUST fail.
+    env_custom = {
+        **os.environ,
+        "MINICPM5_PLATFORM": "rk",
+        "MINICPM5_MODEL_PATH": "/etc/hosts",
+        "MINICPM5_MODEL_FILE": "custom.gguf",
+        "MINICPM5_VERIFY_MD5": "1",
+        "MINICPM5_LLAMA_SERVER_BIN": "/bin/true",
+    }
+    env_custom.pop("MINICPM5_MODEL_MD5", None)
+    env_custom.pop("MINICPM5_QUANT", None)
+    p1 = subprocess.run(
+        ["bash", str(LAUNCHER_SCRIPT)], env=env_custom, capture_output=True, text=True, check=False
+    )
+    assert p1.returncode == 1 and "requires MINICPM5_MODEL_MD5" in p1.stderr
+
+    # 2. MINICPM5_QUANT conflicting with basename(MINICPM5_MODEL_PATH) MUST fail (Minor 1).
+    env_path_conflict = {
+        **os.environ,
+        "MINICPM5_DRY_RUN": "1",
+        "MINICPM5_PLATFORM": "rk",
+        "MINICPM5_QUANT": "Q4_0",
+        "MINICPM5_MODEL_PATH": "/opt/models/MiniCPM5-2B-Q4_K_M.gguf",
+    }
+    env_path_conflict.pop("MINICPM5_MODEL_FILE", None)
+    p2 = subprocess.run(
+        ["bash", str(LAUNCHER_SCRIPT)], env=env_path_conflict, capture_output=True, text=True, check=False
+    )
+    assert p2.returncode == 2 and "conflicts with MINICPM5_MODEL_PATH" in p2.stderr
+
+    # 3. Missing md5sum AND md5 in PATH with VERIFY_MD5=1 MUST fail (Minor 1).
+    dummy = tmp_path / "MiniCPM5-2B-Q4_0.gguf"
+    dummy.write_bytes(b"fake")
+    minimal_bin = tmp_path / "bin"
+    minimal_bin.mkdir()
+    for tool in ("basename", "dirname", "awk"):
+        for src_dir in ("/usr/bin", "/bin"):
+            cand = Path(src_dir) / tool
+            if cand.exists():
+                (minimal_bin / tool).symlink_to(cand)
+                break
+    env_nomd5 = {
+        "PATH": str(minimal_bin),
+        "MINICPM5_PLATFORM": "rk",
+        "MINICPM5_MODEL_PATH": str(dummy),
+        "MINICPM5_VERIFY_MD5": "1",
+        "MINICPM5_LLAMA_SERVER_BIN": "/bin/true",
+    }
+    p3 = subprocess.run(
+        ["/bin/bash", str(LAUNCHER_SCRIPT)], env=env_nomd5, capture_output=True, text=True, check=False
+    )
+    assert p3.returncode == 1 and "requires md5sum or md5" in p3.stderr
+
+    # 4. Upstream openbmb/MiniCPM5-2B-GGUF override + Q4_0 refuses guaranteed 404.
+    env_404 = {
+        **os.environ,
+        "MINICPM5_PLATFORM": "rk",
+        "MINICPM5_QUANT": "Q4_0",
+        "MINICPM5_HF_REPO": "openbmb/MiniCPM5-2B-GGUF",
+        "MINICPM5_MODEL_DIR": str(tmp_path / "empty"),
+        "MINICPM5_LLAMA_SERVER_BIN": "/bin/true",
+    }
+    p4 = subprocess.run(
+        ["bash", str(LAUNCHER_SCRIPT)], env=env_404, capture_output=True, text=True, check=False
+    )
+    assert p4.returncode == 1 and "does not publish MiniCPM5-2B-Q4_0.gguf" in p4.stderr
+
+
 @pytest.mark.parametrize("compose_path", [JETSON_COMPOSE, RK_COMPOSE])
 def test_minicpm5_sidecar_composes_pin_model_and_default_loopback(compose_path: Path):
     data = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
@@ -90,16 +169,27 @@ def test_minicpm5_sidecar_composes_pin_model_and_default_loopback(compose_path: 
     assert svc["network_mode"] == "host"
     assert svc["stop_grace_period"] == "15s"
     assert "healthcheck" in svc
-    assert PINNED_HF_REVISION in str(env["MINICPM5_HF_REVISION"])
-    assert PINNED_MODEL_MD5 in str(env["MINICPM5_MODEL_MD5"])
+    if compose_path == JETSON_COMPOSE:
+        assert PINNED_HF_REVISION in str(env["MINICPM5_HF_REVISION"])
+        assert PINNED_MODEL_MD5 in str(env["MINICPM5_MODEL_MD5"])
+    else:
+        assert env["MINICPM5_QUANT"] == "${MINICPM5_QUANT:-}"
+        assert env["MINICPM5_HF_REPO"] == "${MINICPM5_HF_REPO:-}"
+        launcher_text = LAUNCHER_SCRIPT.read_text(encoding="utf-8")
+        assert "harvestsu/seeed-local-voice-rk-artifacts" in launcher_text
+        assert "rk3588/minicpm5-2b" in launcher_text
+        assert PINNED_MODEL_MD5 in launcher_text
+        assert PINNED_Q4_0_BF16_MD5 in launcher_text
+        assert PINNED_Q4_0_F16_MD5 in launcher_text
     assert "127.0.0.1" in str(env["MINICPM5_HOST"])
     assert "0.0" in str(env["MINICPM5_MIN_P"])
 
 
-def test_rk_compose_pins_big_cores_and_reuses_rk_image():
+def test_rk_compose_uses_all_cores_with_4_threads_and_reuses_rk_image():
     data = yaml.safe_load(RK_COMPOSE.read_text(encoding="utf-8"))
     svc = data["services"]["minicpm5-llm"]
-    assert svc["cpuset"] == "${MINICPM5_CPUSET:-4-7}"
+    assert svc["cpuset"] == "${MINICPM5_CPUSET:-0-7}"
+    assert svc["environment"]["MINICPM5_THREADS"] == "${MINICPM5_THREADS:-4}"
     assert svc["environment"]["MINICPM5_PLATFORM"] == "rk"
     assert "openvoicestream:rk-slim" in svc["image"]
 
@@ -202,3 +292,176 @@ async def test_openai_compat_streams_minicpm5_tool_call_deltas(monkeypatch):
     assert "".join(d.arguments or "" for d in deltas) == '{"device":"客厅灯"}'
     assert events[-1].kind == "finish"
     assert events[-1].finish_reason == "tool_calls"
+
+
+@pytest.mark.asyncio
+async def test_openai_compat_shielded_close_survives_repeated_cancel_and_propagates(
+    monkeypatch,
+):
+    """Major 6: repeated CancelledError during suspended response.close()
+    still completes close() and propagates CancelledError outward."""
+    import asyncio
+    from contextlib import aclosing
+
+    close_entered, release_close = asyncio.Event(), asyncio.Event()
+    close_finished = False
+
+    class _SlowCloseStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="你好", tool_calls=None), finish_reason=None)]
+            )
+
+        async def close(self):
+            nonlocal close_finished
+            close_entered.set()
+            await release_close.wait()
+            close_finished = True
+
+    async def _fake_create(**kwargs):
+        return _SlowCloseStream()
+
+    backend = OpenAICompatBackend("http://127.0.0.1:8000/v1", "EMPTY", "MiniCPM5-2B")
+    monkeypatch.setattr(backend.client.chat.completions, "create", _fake_create)
+
+    async def _consume():
+        async with aclosing(backend.stream_events([{"role": "user", "content": "hi"}])) as s:
+            async for ev in s:
+                assert ev.kind == "text"
+                await asyncio.sleep(10)
+
+    task = asyncio.create_task(_consume())
+    await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.wait_for(close_entered.wait(), timeout=2.0)
+    task.cancel()
+    await asyncio.sleep(0.01)
+    assert not close_finished
+    task.cancel()
+    await asyncio.sleep(0.01)
+    release_close.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert close_finished is True
+
+
+@pytest.mark.asyncio
+async def test_abort_single_owner_bargein_turn_gen_and_error_reporting():
+    """Major 5: real ModeContext.run_default_dialogue_turn() + BaseApp single-owner
+    cancellation & _turn_gen guard across dashboard, barge-in, concurrent turn, and error."""
+    import asyncio
+    from unittest.mock import AsyncMock
+    from ovs_agent.app_base import BaseApp, ConvState
+    from ovs_agent.app_mode import ModeContext
+    from ovs_agent.event_bus import EventBus
+    from ovs_agent.llm.base import LLMEvent
+    from ovs_agent.plugins.debug_dashboard import DebugDashboardPlugin
+    from ovs_agent.session import Session
+
+    def _make_app_and_ctx(abort_fn):
+        app = BaseApp.__new__(BaseApp)
+        app._turn_gen = 1
+        app._abort_owned_tasks = set()
+        app._llm_turn_task = None
+        for attr in ("_thinking_watchdog_task", "_asr_watchdog_task", "_stall_watchdog_task",
+                     "_wake_command_timeout_task", "_bargein_eos_fallback_task", "_playback_drain_task"):
+            setattr(app, attr, None)
+        app._pending_asr_utterance_text = "stale"
+        app._state = ConvState.THINKING
+        app.config = SimpleNamespace(
+            pipeline_mode="always_on", system_prompt="sys", tools_enabled=False,
+            llm_enable_thinking=False, llm_first_token_timeout_s=5.0, llm_idle_timeout_s=5.0,
+        )
+        app.slv = SimpleNamespace(abort=abort_fn, send_text=AsyncMock(), flush_tts=AsyncMock())
+        app.audio = SimpleNamespace(stop_playback=AsyncMock())
+        app._set_state = lambda s: setattr(app, "_state", s)
+        app._broadcast = AsyncMock()
+        app._broadcast.__self__ = app  # mirror bound method for ModeContext ownership check
+
+        token_sent = asyncio.Event()
+
+        class _SlowLLM:
+            async def stream_events(self, messages, **kw):
+                yield LLMEvent(kind="text", text="半句")
+                token_sent.set()
+                await asyncio.sleep(10)
+
+        ctx = ModeContext(
+            session=Session(), llm=_SlowLLM(), slv=app.slv,
+            audio=app.audio, events=EventBus(), broadcast=app._broadcast, config=app.config,
+        )
+        return app, ctx, token_sent
+
+    # (a) THINKING dashboard abort: real ModeContext skips duplicate abort; single slv.abort()
+    calls_a: list[dict] = []
+    app_a, ctx_a, tok_a = _make_app_and_ctx(lambda **kw: (calls_a.append(kw), asyncio.sleep(0))[1])
+    app_a._llm_turn_task = asyncio.create_task(ctx_a.run_default_dialogue_turn("hi"))
+    await asyncio.wait_for(tok_a.wait(), timeout=2.0)
+    wd_a = asyncio.create_task(asyncio.sleep(20))
+    app_a._thinking_watchdog_task = wd_a
+    plugin = DebugDashboardPlugin.__new__(DebugDashboardPlugin)
+    plugin.app = app_a
+    resp = await plugin._api_abort(SimpleNamespace())
+    await asyncio.sleep(0)
+    assert resp.status == 200 and wd_a.cancelled() and app_a._state == ConvState.IDLE
+    assert calls_a == [{}]
+
+    # (b) Barge-in sends ONLY ONE slv.abort(keep_asr=True)
+    calls_b: list[dict] = []
+    app_b, ctx_b, tok_b = _make_app_and_ctx(lambda **kw: (calls_b.append(kw), asyncio.sleep(0))[1])
+    app_b._state = ConvState.SPEAKING
+    app_b._arm_bargein_eos_fallback = lambda: None
+    app_b._llm_turn_task = asyncio.create_task(ctx_b.run_default_dialogue_turn("hi"))
+    await asyncio.wait_for(tok_b.wait(), timeout=2.0)
+    await app_b._interrupt_current_turn_for_barge_in()
+    assert calls_b == [{"keep_asr": True}]
+
+    # (c) Concurrent new turn advancing _turn_gen during abort wait is NOT clobbered
+    new_wd = asyncio.create_task(asyncio.sleep(20))
+
+    async def _abort_c(**kw):
+        app_c._turn_gen += 1
+        app_c._state = ConvState.THINKING
+        app_c._thinking_watchdog_task = new_wd
+
+    app_c, _, _ = _make_app_and_ctx(_abort_c)
+    app_c._state = ConvState.SPEAKING
+    assert await app_c.abort_current_turn(reason="stale_dashboard") == []
+    assert app_c._state == ConvState.THINKING and not new_wd.cancelled()
+    new_wd.cancel()
+
+    # (d) slv.abort() failure is reported, never swallowed
+    async def _abort_fail(**kw):
+        raise RuntimeError("ws closed")
+
+    app_d, _, _ = _make_app_and_ctx(_abort_fail)
+    assert any("ws closed" in e for e in await app_d.abort_current_turn(reason="dashboard"))
+
+
+@pytest.mark.asyncio
+async def test_warmup_timeout_sanitizes_non_finite_values(monkeypatch):
+    """Minor 3: non-finite / non-positive OVS_LLM_WARMUP_TIMEOUT_S falls back to 45.0s."""
+    import asyncio
+
+    captured_timeouts: list[float] = []
+    orig_wait_for = asyncio.wait_for
+
+    async def _spy_wait_for(coro, timeout=None):
+        captured_timeouts.append(timeout)
+        return await orig_wait_for(coro, timeout=timeout)
+
+    async def _empty_stream(*args, **kwargs):
+        if False:
+            yield None
+
+    backend = OpenAICompatBackend("http://127.0.0.1:8000/v1", "EMPTY", "MiniCPM5-2B")
+    monkeypatch.setattr(backend, "_do_stream", _empty_stream)
+    monkeypatch.setattr(asyncio, "wait_for", _spy_wait_for)
+    for bad in ("inf", "nan", "-5", "0"):
+        monkeypatch.setenv("OVS_LLM_WARMUP_TIMEOUT_S", bad)
+        res = await backend.warmup(timeout_s=None)
+        assert res["graph_warmed"] is True
+    assert captured_timeouts == [45.0, 45.0, 45.0, 45.0]
