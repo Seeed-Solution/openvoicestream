@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from types import MappingProxyType
 from typing import Any
 
 from ovs_agent.app_mode import AppMode, LLMTimeoutError, ModeContext
 from ovs_agent.llm.noop import NoopLLM
 from ovs_agent.plugins.llm_availability import LLMUnavailable
 
+from .catalog import ActionSnapshot
 from .config import ShowroomConfig
 from .router import RouteKind, ShowroomRouter
 from .service import ShowroomService
@@ -40,12 +42,31 @@ class ShowroomMode(AppMode):
         config: ShowroomConfig,
         *,
         on_silent_turn: Any = None,
+        snapshot_provider: Any = None,
     ) -> None:
         self.router = router
         self.service = service
         self.config = config
         self._on_silent_turn = on_silent_turn
+        self._snapshot_provider = snapshot_provider
+        self._static_snapshot = ActionSnapshot(
+            source="yaml",
+            revision=None,
+            actions=MappingProxyType(dict(config.actions)),
+            router=router,
+            rejected=(),
+        )
         self._hint_spoken_this_wake: bool = False
+
+    def _current_snapshot(self) -> ActionSnapshot:
+        provider = self._snapshot_provider
+        if provider is not None:
+            current = getattr(provider, "current", None)
+            if callable(current):
+                return current()
+            if callable(provider):
+                return provider()
+        return self._static_snapshot
 
     def reset_wake_hint(self) -> None:
         """Reset per-wake hint budget (called on wake/sleep/mode enter)."""
@@ -97,7 +118,8 @@ class ShowroomMode(AppMode):
             await ctx.speak(self.config.replies.llm_unavailable)
 
     async def on_user_utterance(self, ctx: ModeContext, text: str) -> None:
-        decision = self.router.route(text)
+        snapshot = self._current_snapshot()
+        decision = snapshot.router.route(text)
         logger.info(
             "showroom route: kind=%s action=%s reason=%s norm=%r",
             decision.kind.value,
@@ -142,6 +164,7 @@ class ShowroomMode(AppMode):
                 source="voice_mode",
                 ctx=ctx,
                 speak=True,
+                snapshot=snapshot,
             )
             if not res.spoken_text:
                 self._restore_idle_if_silent()

@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .arm_client import ArmClient, ArmStopResponse, ArmTriggerResponse
+from .catalog import ActionSnapshot, build_yaml_snapshot
 from .config import ShowroomConfig, normalize_phrase
 
 logger = logging.getLogger(__name__)
@@ -76,11 +77,14 @@ class ShowroomService:
         echo_window_s: float = 15.0,
         active_run_unknown_failure_limit: int = 3,
         active_run_unknown_max_s: float = 120.0,
+        snapshot_provider: Any = None,
     ) -> None:
         self.config = config
         self.arm_client = arm_client
         self.app = app
         self.reachy = reachy
+        self._snapshot_provider = snapshot_provider
+        self._static_snapshot: ActionSnapshot = build_yaml_snapshot(config)
         self._uuid_factory = uuid_factory or (lambda: str(uuid.uuid4()))
         self._cleanup_timeout_s = cleanup_timeout_s
         self._reachy_stop_timeout_s = max(0.5, float(reachy_stop_timeout_s))
@@ -757,6 +761,16 @@ class ShowroomService:
 
         return resp, attempts, False, False, any_attempt_uncertain
 
+    def _current_snapshot(self) -> ActionSnapshot:
+        provider = self._snapshot_provider
+        if provider is not None:
+            current = getattr(provider, "current", None)
+            if callable(current):
+                return current()
+            if callable(provider):
+                return provider()
+        return self._static_snapshot
+
     async def trigger(
         self,
         action_key: str,
@@ -764,10 +778,12 @@ class ShowroomService:
         source: str = "voice",
         ctx: Any = None,
         speak: bool = True,
+        snapshot: ActionSnapshot | None = None,
     ) -> TriggerResult:
         """Trigger a configured arm action through the shared service."""
         request_id = self._uuid_factory()
-        action_cfg = self.config.actions.get(action_key)
+        snap = snapshot if snapshot is not None else self._current_snapshot()
+        action_cfg = snap.actions.get(action_key)
         if action_cfg is None:
             reply = self.config.replies.for_error_code("UNKNOWN_ACTION")
             if speak:
@@ -1029,6 +1045,13 @@ class ShowroomService:
 
     async def close(self) -> None:
         """Cancel and await any pending background/in-flight tasks on shutdown."""
+        provider = self._snapshot_provider
+        stop_provider = getattr(provider, "stop", None)
+        if callable(stop_provider):
+            try:
+                await stop_provider()
+            except Exception:
+                logger.debug("snapshot provider stop failed", exc_info=True)
         pending = list(self._inflight_triggers) + list(self._bg_tasks)
         for task in pending:
             if not task.done():

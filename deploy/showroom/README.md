@@ -1,4 +1,4 @@
-# 通用展厅 `showroom_director` 现场从零启动手册（契约 v1.5）
+# 通用展厅 `showroom_director` 现场从零启动手册（契约 v1.6）
 
 **首场正式部署方案**：**J4012 + 有线 Reachy Mini（形态 B2）+ 机械臂，仅动作模式（`dialogue_enabled: false`，不接任何 LLM）**。
 
@@ -165,6 +165,30 @@ docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/sho
 - 停止：`POST /api/showroom/stop`（全状态可用，先发机械臂停止，不等待 TTS/LLM/Reachy，不触发唤醒）
 - 鉴权沿用 `OVS_CONTROL_API_KEY`（`Authorization: Bearer <key>` 或 `X-OVS-Control-Token: <key>`）。
 - **如需在未来启用外部对话**：在 `.env` 中改设 `DIALOGUE_ENABLED=true`、`LLM_BACKEND=openai_compat`、`LLM_BASE_URL=http://<外部LLM地址>:1828/v1`（**严禁使用 `:8000`**）、`LLM_API_KEY` 与 `LLM_MODEL` 并重启 `director` 即可，无需改代码。
+
+### 3.1 新增动作（动作目录自动同步，契约 v1.6 §10）
+
+三份场景配置（`mode-a.yaml` / `mode-b1.yaml` / `mode-b2.yaml`）均已开启 `arm.catalog_sync: true`、`arm.catalog_poll_s: 10`，并保留 YAML 中的 `dance`、`lift` 作为备用口令（启动首次同步前、或目录项 `invocation: null` 时回退同名 YAML 项）。`catalog_sync` 默认关闭；关闭时行为与旧版一致，不会请求 `/api/catalog`。
+
+**新增或重录动作后怎么做（无需改 director 配置、无需重启）：**
+
+1. 在机械臂网页/接口完成录制，给动作设置唯一 `key`（`^[a-z][a-z0-9_-]{0,31}$`）与 `invocation`（`phrases`、可选 `objects`、`start` 开场白）；也可以在 `PATCH /api/actions/{id}` 时用 `take_over: true` 重录同名 `key`。
+2. 等待 `director` 下一轮轮询（最长 `catalog_poll_s` 秒，默认 10 秒）。同步成功后会一次性原子替换动作集与路由器，正在执行的动作不受影响，停止始终可用。
+3. 确认新动作已生效（把 `${OVS_CONTROL_API_KEY}` 换成现场密钥）：
+   ```bash
+   curl -fsS http://127.0.0.1:18000/api/showroom/actions \
+     -H "Authorization: Bearer ${OVS_CONTROL_API_KEY}"
+   ```
+   返回示例字段：`source`（`yaml` 或 `catalog`）、`revision`、`last_sync_ok`、`last_sync_age_s`、`active`（生效动作 `key`/`phrases`/`start`）、`rejected`（被拒动作 `key`/`reason`）。
+4. 注意：目录同步生效后，**不在机械臂目录中的 `key` 即使写在 YAML 里也不再可触发**；目录项被拒时也不会回退到 YAML 旧口令。目录项 `invocation: null` 时用 YAML 同名项，没有同名项则仅按钮可触发、不响应语音。
+5. 机械臂临时离线、401、超时、返回超 256 KB/超过 100 个动作或非 JSON/结构错误时，`director` 保留最后一份有效动作集并在恢复后自动继续，日志只在状态变化时记录，不含 token。
+
+**口令被拒时如何查看原因：**
+
+1. 调用上面的 `GET /api/showroom/actions`，查看 `rejected` 数组里对应 `key` 的 `reason`（例如「字长不足 2 字」「命中停止规则 STOP」「与其它动作口令重复」「开场白含动作口令/自触发」「与固定话术冲突」等）。
+2. 被拒的只是该动作，其它动作正常；两个目录动作互相冲突时两个都会被拒（与顺序无关），修正其中一个口令后下一轮轮询自动恢复。
+3. 若 `last_sync_ok` 为 `false` 且 `active` 仍是上一版，检查 `last_sync_age_s` 与 `director` 日志中的 `catalog sync failed (...)`（只记录错误类型/HTTP 状态，不打印 token），并确认 `REBOT_TRIGGER_TOKEN`、`REBOT_BASE_URL` 与机械臂 `/api/catalog` 可达。
+4. 停止规则不会为任何目录口令放宽：含停止词（如「停下」）、否定动作（如「不要跳舞」）、单字口令都会被拒；请修改机械臂里的口令或开场白后等待下一轮同步。
 
 ---
 

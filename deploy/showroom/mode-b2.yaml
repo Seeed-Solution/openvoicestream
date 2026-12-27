@@ -95,6 +95,8 @@ metadata:
       connect_timeout_s: 1.0
       request_timeout_s: 3.0
       azimuth_deg: "${ARM_AZIMUTH_DEG:-30}"
+      catalog_sync: true
+      catalog_poll_s: 10
     actions:
       dance:
         phrases: [跳个舞, 跳舞]

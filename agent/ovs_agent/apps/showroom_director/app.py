@@ -27,6 +27,7 @@ from ovs_agent.tools import ToolRegistry
 from ovs_agent.wake_sources.runtime_kws import RuntimeKwsSource
 
 from .arm_client import ArmClient
+from .catalog import CatalogSync
 from .config import (
     ShowroomConfig,
     parse_showroom_config,
@@ -78,14 +79,24 @@ class ShowroomStopBridgePlugin(Plugin):
         app: Any,
         service: ShowroomService,
         *,
-        router: ShowroomRouter,
+        router: ShowroomRouter | None = None,
         mode: ShowroomMode | None = None,
+        snapshot_provider: Any = None,
     ) -> None:
         super().__init__(app)
         self._service = service
         self._router = router
+        self._snapshot_provider = snapshot_provider
         self._mode = mode
         self._tasks: set[asyncio.Task[Any]] = set()
+
+    def _current_router(self) -> ShowroomRouter | None:
+        provider = self._snapshot_provider
+        if provider is not None:
+            current = getattr(provider, "current", None)
+            if callable(current):
+                return current().router
+        return self._router
 
     async def on_user_utterance(self, data: str) -> None:
         if not isinstance(data, str) or not data.strip():
@@ -94,12 +105,15 @@ class ShowroomStopBridgePlugin(Plugin):
         # Also inspect accumulated pending segments (e.g. "你不要" + "跳舞") so split
         # negations trigger stop immediately before client VAD EOS arrives (M1 #3).
         try:
+            router = self._current_router()
+            if router is None:
+                return
             candidate: str | None = None
-            if self._router.route(data).kind == RouteKind.STOP:
+            if router.route(data).kind == RouteKind.STOP:
                 candidate = data
             else:
                 pending = getattr(self.app, "_pending_asr_utterance_text", "")
-                if isinstance(pending, str) and pending.strip() and self._router.route(pending).kind == RouteKind.STOP:
+                if isinstance(pending, str) and pending.strip() and router.route(pending).kind == RouteKind.STOP:
                     candidate = pending
             if candidate is not None:
                 logger.info("showroom_stop_bridge fast-path stop on utterance: %r", candidate)
@@ -234,29 +248,43 @@ class ShowroomDirectorApp(MultiModeApp):
             )
             self.register(self.reachy_plugin)
 
+        wake_phrases = list(getattr(config, "wake_phrases", []) or [])
+        self.catalog_sync = CatalogSync(
+            self.showroom_config,
+            self.arm_client,
+            wake_phrases=wake_phrases,
+        )
+        # When constructed inside a running event loop (embedding/tests), start
+        # catalog polling right away so sync does not depend on app.run().
+        # The CLI constructs the app before asyncio.run(), so run() still starts it.
+        if self.showroom_config.arm.catalog_sync:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                self.catalog_sync.start()
         self.showroom_service = ShowroomService(
             self.showroom_config,
             self.arm_client,
             app=self,
             reachy=self.reachy_plugin,
-        )
-        self.showroom_router = ShowroomRouter(
-            self.showroom_config.actions,
-            stop_phrases=self.showroom_config.stop_phrases,
-            wake_phrases=list(getattr(config, "wake_phrases", []) or []),
+            snapshot_provider=self.catalog_sync,
         )
         self.showroom_mode = ShowroomMode(
-            self.showroom_router,
+            self.catalog_sync.current().router,
             self.showroom_service,
             self.showroom_config,
             on_silent_turn=self._restore_idle_after_silent_turn,
+            snapshot_provider=self.catalog_sync,
         )
         self.register(
             ShowroomStopBridgePlugin(
                 self,
                 self.showroom_service,
-                router=self.showroom_router,
+                router=self.catalog_sync.current().router,
                 mode=self.showroom_mode,
+                snapshot_provider=self.catalog_sync,
             )
         )
 
@@ -276,11 +304,18 @@ class ShowroomDirectorApp(MultiModeApp):
                 )
             )
 
+    @property
+    def showroom_router(self) -> Any:
+        sync = self.__dict__.get("catalog_sync")
+        if sync is not None:
+            return sync.current().router
+        return self.__dict__.get("_initial_showroom_router")
+
     def _is_stop_intent(self, text: str) -> bool:
         """Delegate stop-intent detection to ShowroomRouter so punctuated variants
         ("停…", "停、", "停~", "结束", "别跳了") bypass BaseApp's low-signal filter (P0 #1/#2).
         """
-        router = getattr(self, "showroom_router", None)
+        router = self.showroom_router
         if router is not None:
             return router.route(text).kind == RouteKind.STOP
         return super()._is_stop_intent(text)
@@ -292,7 +327,7 @@ class ShowroomDirectorApp(MultiModeApp):
         first 500 ms of playback) before BaseApp's barge-in length/delay gate, stop the
         arm immediately, and interrupt local playback without relying on server keep_asr.
         """
-        router = getattr(self, "showroom_router", None)
+        router = self.showroom_router
         service = getattr(self, "showroom_service", None)
         if router is None or service is None:
             return False
@@ -374,11 +409,17 @@ class ShowroomDirectorApp(MultiModeApp):
         web_app.router.add_get("/healthz", self._api_showroom_health)
         web_app.router.add_post("/api/showroom/action", self._api_showroom_action)
         web_app.router.add_post("/api/showroom/stop", self._api_showroom_stop)
+        web_app.router.add_get("/api/showroom/actions", self._api_showroom_actions)
 
     async def _api_showroom_health(self, request: Any) -> Any:  # noqa: ARG002
         from aiohttp import web
 
         return web.json_response({"ok": True, "app": "showroom_director"})
+
+    async def _api_showroom_actions(self, request: Any) -> Any:  # noqa: ARG002
+        from aiohttp import web
+
+        return web.json_response(self.catalog_sync.status())
 
     async def _api_showroom_action(self, request: Any) -> Any:
         from aiohttp import web
@@ -412,7 +453,8 @@ class ShowroomDirectorApp(MultiModeApp):
                 status=422,
             )
         action = action.strip()
-        if action not in self.showroom_config.actions:
+        snapshot = self.catalog_sync.current()
+        if action not in snapshot.actions:
             return web.json_response(
                 {
                     "ok": False,
@@ -444,7 +486,9 @@ class ShowroomDirectorApp(MultiModeApp):
                 except Exception:
                     pass
 
-        res = await self.showroom_service.trigger(action, source="button", speak=True)
+        res = await self.showroom_service.trigger(
+            action, source="button", speak=True, snapshot=snapshot
+        )
         http_status = 202 if res.started else (res.http_status or 503)
         if http_status in (401, 403):
             # Do not leak upstream auth internals to button callers either; return 502.
@@ -481,13 +525,20 @@ class ShowroomDirectorApp(MultiModeApp):
 
     async def run(self) -> None:
         validate_runtime_guards(self.config)
-        await super().run()
+        self.catalog_sync.start()
+        try:
+            await super().run()
+        finally:
+            await self.catalog_sync.stop()
 
     async def shutdown(self) -> None:
         try:
-            await super().shutdown()
+            await self.catalog_sync.stop()
         finally:
-            await self.showroom_service.close()
+            try:
+                await super().shutdown()
+            finally:
+                await self.showroom_service.close()
 
 
 App = ShowroomDirectorApp

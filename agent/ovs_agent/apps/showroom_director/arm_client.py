@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,6 +13,9 @@ import aiohttp
 from .config import ArmConfig
 
 logger = logging.getLogger(__name__)
+
+CATALOG_MAX_BYTES = 256 * 1024
+CATALOG_MAX_ACTIONS = 100
 
 
 @dataclass(frozen=True)
@@ -74,6 +79,16 @@ class ArmStopResponse:
     ok: bool
     http_status: int | None = None
     data: dict[str, Any] | None = None
+    error_kind: str | None = None
+    error_detail: str | None = None
+
+
+@dataclass(frozen=True)
+class ArmCatalogResponse:
+    ok: bool
+    not_modified: bool = False
+    http_status: int | None = None
+    data: Any = None
     error_kind: str | None = None
     error_detail: str | None = None
 
@@ -346,5 +361,109 @@ class ArmClient:
             logger.debug("arm get_run failed for run_id=%s", run_id, exc_info=True)
             return None
 
+    async def get_catalog(
+        self,
+        *,
+        etag: str | None = None,
+        timeout_s: float | None = None,
+    ) -> ArmCatalogResponse:
+        """GET /api/catalog (contract §10.2) with strict size/timeout bounds.
 
-__all__ = ["ArmClient", "ArmStopResponse", "ArmTriggerResponse"]
+        Never logs or embeds the Bearer token; oversized bodies are rejected
+        without buffering the whole response.
+        """
+        eff_timeout = float(timeout_s if timeout_s is not None else self._config.request_timeout_s)
+        if not math.isfinite(eff_timeout) or eff_timeout <= 0:
+            eff_timeout = self._config.request_timeout_s
+        url = f"{self._config.base_url}/api/catalog"
+        timeout = aiohttp.ClientTimeout(
+            total=eff_timeout,
+            sock_connect=min(self._config.connect_timeout_s, eff_timeout),
+        )
+        headers = self._headers()
+        if etag:
+            headers["If-None-Match"] = etag if etag.startswith('"') else f'"{etag}"'
+        session = self._ensure_session()
+        try:
+            async with session.get(url, headers=headers, timeout=timeout) as resp:
+                status = resp.status
+                if status == 304:
+                    return ArmCatalogResponse(
+                        ok=True, not_modified=True, http_status=304
+                    )
+                if status != 200:
+                    resp.close()
+                    return ArmCatalogResponse(
+                        ok=False,
+                        http_status=status,
+                        error_kind="http_error",
+                        error_detail=f"HTTP {status}",
+                    )
+                content_length = resp.content_length
+                if content_length is not None and content_length > CATALOG_MAX_BYTES:
+                    resp.close()
+                    return ArmCatalogResponse(
+                        ok=False,
+                        http_status=status,
+                        error_kind="too_large",
+                        error_detail=f"Content-Length {content_length} exceeds {CATALOG_MAX_BYTES}",
+                    )
+                buf = bytearray()
+                async for chunk in resp.content.iter_chunked(16384):
+                    if len(buf) + len(chunk) > CATALOG_MAX_BYTES:
+                        resp.close()
+                        return ArmCatalogResponse(
+                            ok=False,
+                            http_status=status,
+                            error_kind="too_large",
+                            error_detail=f"body exceeds {CATALOG_MAX_BYTES} bytes",
+                        )
+                    buf.extend(chunk)
+        except aiohttp.ConnectionTimeoutError as exc:
+            return ArmCatalogResponse(
+                ok=False, error_kind="connect_timeout", error_detail=type(exc).__name__
+            )
+        except aiohttp.ClientConnectorError as exc:
+            return ArmCatalogResponse(
+                ok=False, error_kind="connect_refused", error_detail=type(exc).__name__
+            )
+        except (asyncio.TimeoutError, aiohttp.ServerTimeoutError) as exc:
+            return ArmCatalogResponse(
+                ok=False, error_kind="timeout", error_detail=type(exc).__name__
+            )
+        except (
+            aiohttp.ServerDisconnectedError,
+            aiohttp.ClientError,
+            OSError,
+        ) as exc:
+            return ArmCatalogResponse(
+                ok=False, error_kind="disconnected", error_detail=type(exc).__name__
+            )
+
+        if not buf:
+            return ArmCatalogResponse(
+                ok=False,
+                http_status=status,
+                error_kind="invalid_json",
+                error_detail="empty body",
+            )
+        try:
+            parsed = json.loads(buf.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return ArmCatalogResponse(
+                ok=False,
+                http_status=status,
+                error_kind="invalid_json",
+                error_detail="body is not valid JSON",
+            )
+        return ArmCatalogResponse(ok=True, http_status=status, data=parsed)
+
+
+__all__ = [
+    "ArmCatalogResponse",
+    "ArmClient",
+    "ArmStopResponse",
+    "ArmTriggerResponse",
+    "CATALOG_MAX_ACTIONS",
+    "CATALOG_MAX_BYTES",
+]

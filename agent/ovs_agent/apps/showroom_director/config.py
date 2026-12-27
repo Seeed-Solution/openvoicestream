@@ -79,6 +79,8 @@ _ARM_KEYS = frozenset(
         "request_timeout_s",
         "stop_timeout_s",
         "azimuth_deg",
+        "catalog_sync",
+        "catalog_poll_s",
     }
 )
 _ACTION_ITEM_KEYS = frozenset({"phrases", "objects", "start"})
@@ -199,6 +201,8 @@ class ArmConfig:
     request_timeout_s: float = 3.0
     stop_timeout_s: float = 2.0
     azimuth_deg: float = 0.0
+    catalog_sync: bool = False
+    catalog_poll_s: float = 10.0
 
 
 @dataclass(frozen=True)
@@ -333,6 +337,102 @@ def validate_dashboard_bind_security(*, env: Mapping[str, str] | None = None) ->
             )
 
 
+def parse_action_config(
+    raw_key: Any,
+    raw_item: Any,
+    *,
+    path: str = "metadata.showroom.actions",
+) -> ActionConfig:
+    """Strictly validate and parse a single action entry.
+
+    Shared by the YAML config path (raises ValueError at startup) and the arm
+    catalog sync path (catches ValueError and rejects just that action).
+    """
+    if not isinstance(raw_key, str) or not ACTION_KEY_RE.match(raw_key):
+        raise ValueError(
+            f"invalid action key {raw_key!r}: must match {ACTION_KEY_RE.pattern}"
+        )
+    if not isinstance(raw_item, Mapping):
+        raise ValueError(f"{path}.{raw_key} must be a mapping")
+    _reject_unknown_keys(raw_item, _ACTION_ITEM_KEYS, f"{path}.{raw_key}")
+
+    raw_phrases = raw_item.get("phrases")
+    if not isinstance(raw_phrases, list) or not raw_phrases:
+        raise ValueError(f"{path}.{raw_key}.phrases must be a non-empty list")
+    clean_phrases: list[str] = []
+    seen_local: dict[str, str] = {}
+    for idx, p in enumerate(raw_phrases):
+        if not isinstance(p, str):
+            raise ValueError(f"{path}.{raw_key}.phrases[{idx}] must be a string")
+        norm = normalize_phrase(p)
+        if not norm:
+            raise ValueError(
+                f"{path}.{raw_key}.phrases[{idx}] is empty after normalization: {p!r}"
+            )
+        if norm in seen_local:
+            raise ValueError(
+                f"duplicate action phrase {p!r} (normalized {norm!r}) in actions {raw_key!r} and {raw_key!r}"
+            )
+        seen_local[norm] = raw_key
+        clean_phrases.append(p.strip())
+
+    raw_objects = raw_item.get("objects", [])
+    if raw_objects is None:
+        raw_objects = []
+    if not isinstance(raw_objects, list):
+        raise ValueError(f"{path}.{raw_key}.objects must be a list")
+    clean_objects: list[str] = []
+    seen_objs: set[str] = set()
+    for idx, obj in enumerate(raw_objects):
+        if not isinstance(obj, str):
+            raise ValueError(f"{path}.{raw_key}.objects[{idx}] must be a string")
+        norm_obj = normalize_phrase(obj)
+        if not norm_obj:
+            raise ValueError(
+                f"{path}.{raw_key}.objects[{idx}] is empty after normalization: {obj!r}"
+            )
+        if norm_obj not in seen_objs:
+            seen_objs.add(norm_obj)
+            clean_objects.append(obj.strip())
+
+    start_text = raw_item.get("start")
+    if not isinstance(start_text, str) or not start_text.strip():
+        raise ValueError(f"{path}.{raw_key}.start must be a non-empty string")
+    return ActionConfig(
+        key=raw_key,
+        phrases=tuple(clean_phrases),
+        start=start_text.strip(),
+        objects=tuple(clean_objects),
+    )
+
+
+def spoken_text_entries(
+    actions: Mapping[str, ActionConfig],
+    replies_cfg: RepliesConfig,
+    *,
+    path: str = "metadata.showroom.actions",
+) -> list[tuple[str, str]]:
+    """All fixed spoken texts (action start lines + every reply, incl. defaults)."""
+    entries: list[tuple[str, str]] = [
+        (f"{path}.{a_key}.start", a_cfg.start) for a_key, a_cfg in actions.items()
+    ]
+    for reply_field in dataclass_fields(RepliesConfig):
+        entries.append(
+            (f"metadata.showroom.replies.{reply_field.name}", getattr(replies_cfg, reply_field.name))
+        )
+    return entries
+
+
+def iter_spoken_fragments(text: str) -> list[tuple[str, str]]:
+    """All non-empty prefixes (incl. full text) and suffixes (excl. full text)."""
+    text_len = len(text)
+    return [
+        ("prefix", text[:i]) for i in range(1, text_len + 1)
+    ] + [
+        ("suffix", text[i:]) for i in range(1, text_len)
+    ]
+
+
 def parse_showroom_config(
     raw_showroom: Any,
     *,
@@ -394,6 +494,15 @@ def parse_showroom_config(
     if azimuth_deg < -180.0 or azimuth_deg > 180.0:
         raise ValueError("metadata.showroom.arm.azimuth_deg must be within [-180, 180]")
 
+    catalog_sync = _parse_bool(
+        raw_arm.get("catalog_sync", False), "metadata.showroom.arm.catalog_sync"
+    )
+    catalog_poll_s = _parse_finite_float(
+        raw_arm.get("catalog_poll_s", 10.0), "metadata.showroom.arm.catalog_poll_s"
+    )
+    if catalog_poll_s < 5.0 or catalog_poll_s > 300.0:
+        raise ValueError("metadata.showroom.arm.catalog_poll_s must be within [5, 300]")
+
     arm_cfg = ArmConfig(
         base_url=base_url,
         token_env=token_env,
@@ -402,6 +511,8 @@ def parse_showroom_config(
         request_timeout_s=request_timeout_s,
         stop_timeout_s=stop_timeout_s,
         azimuth_deg=azimuth_deg,
+        catalog_sync=catalog_sync,
+        catalog_poll_s=catalog_poll_s,
     )
 
     # ── actions ──
@@ -413,74 +524,16 @@ def parse_showroom_config(
     seen_phrases: dict[str, str] = {}  # normalized_phrase -> action_key
 
     for raw_key, raw_item in raw_actions.items():
-        if not isinstance(raw_key, str) or not ACTION_KEY_RE.match(raw_key):
-            raise ValueError(
-                f"invalid action key {raw_key!r}: must match {ACTION_KEY_RE.pattern}"
-            )
-        if not isinstance(raw_item, Mapping):
-            raise ValueError(f"metadata.showroom.actions.{raw_key} must be a mapping")
-        _reject_unknown_keys(
-            raw_item, _ACTION_ITEM_KEYS, f"metadata.showroom.actions.{raw_key}"
-        )
-
-        raw_phrases = raw_item.get("phrases")
-        if not isinstance(raw_phrases, list) or not raw_phrases:
-            raise ValueError(
-                f"metadata.showroom.actions.{raw_key}.phrases must be a non-empty list"
-            )
-        clean_phrases: list[str] = []
-        for idx, p in enumerate(raw_phrases):
-            if not isinstance(p, str):
-                raise ValueError(
-                    f"metadata.showroom.actions.{raw_key}.phrases[{idx}] must be a string"
-                )
-            norm = normalize_phrase(p)
-            if not norm:
-                raise ValueError(
-                    f"metadata.showroom.actions.{raw_key}.phrases[{idx}] is empty after normalization: {p!r}"
-                )
+        action_cfg = parse_action_config(raw_key, raw_item)
+        for raw_p in action_cfg.phrases:
+            norm = normalize_phrase(raw_p)
             if norm in seen_phrases:
                 prev_key = seen_phrases[norm]
                 raise ValueError(
-                    f"duplicate action phrase {p!r} (normalized {norm!r}) in actions {prev_key!r} and {raw_key!r}"
+                    f"duplicate action phrase {raw_p!r} (normalized {norm!r}) in actions {prev_key!r} and {raw_key!r}"
                 )
             seen_phrases[norm] = raw_key
-            clean_phrases.append(p.strip())
-
-        raw_objects = raw_item.get("objects", [])
-        if raw_objects is None:
-            raw_objects = []
-        if not isinstance(raw_objects, list):
-            raise ValueError(
-                f"metadata.showroom.actions.{raw_key}.objects must be a list"
-            )
-        clean_objects: list[str] = []
-        seen_objs: set[str] = set()
-        for idx, obj in enumerate(raw_objects):
-            if not isinstance(obj, str):
-                raise ValueError(
-                    f"metadata.showroom.actions.{raw_key}.objects[{idx}] must be a string"
-                )
-            norm_obj = normalize_phrase(obj)
-            if not norm_obj:
-                raise ValueError(
-                    f"metadata.showroom.actions.{raw_key}.objects[{idx}] is empty after normalization: {obj!r}"
-                )
-            if norm_obj not in seen_objs:
-                seen_objs.add(norm_obj)
-                clean_objects.append(obj.strip())
-
-        start_text = raw_item.get("start")
-        if not isinstance(start_text, str) or not start_text.strip():
-            raise ValueError(
-                f"metadata.showroom.actions.{raw_key}.start must be a non-empty string"
-            )
-        actions[raw_key] = ActionConfig(
-            key=raw_key,
-            phrases=tuple(clean_phrases),
-            start=start_text.strip(),
-            objects=tuple(clean_objects),
-        )
+        actions[raw_key] = action_cfg
 
     # ── stop_phrases ──
     raw_stop_phrases = raw_showroom.get("stop_phrases")
@@ -532,14 +585,7 @@ def parse_showroom_config(
         for a_key, a_cfg in actions.items()
         for raw_p in a_cfg.phrases
     ]
-    spoken_entries: list[tuple[str, str]] = [
-        (f"metadata.showroom.actions.{a_key}.start", a_cfg.start)
-        for a_key, a_cfg in actions.items()
-    ]
-    for reply_field in dataclass_fields(RepliesConfig):
-        spoken_entries.append(
-            (f"metadata.showroom.replies.{reply_field.name}", getattr(replies_cfg, reply_field.name))
-        )
+    spoken_entries = spoken_text_entries(actions, replies_cfg)
     for field_path, spoken_text in spoken_entries:
         norm_spoken = normalize_phrase(spoken_text)
         for a_key, raw_p, norm_p in action_phrase_norms:
@@ -557,13 +603,7 @@ def parse_showroom_config(
         wake_phrases=wake_phrases,
     )
     for field_path, spoken_text in spoken_entries:
-        text_len = len(spoken_text)
-        slices: list[tuple[str, str]] = [
-            ("prefix", spoken_text[:i]) for i in range(1, text_len + 1)
-        ] + [
-            ("suffix", spoken_text[i:]) for i in range(1, text_len)
-        ]
-        for slice_kind, fragment in slices:
+        for slice_kind, fragment in iter_spoken_fragments(spoken_text):
             decision = validation_router.route(fragment)
             if decision.kind in (RouteKind.STOP, RouteKind.ACTION):
                 raise ValueError(
@@ -634,9 +674,12 @@ __all__ = [
     "RepliesConfig",
     "ShowroomConfig",
     "is_loopback_host",
+    "iter_spoken_fragments",
     "normalize_phrase",
+    "parse_action_config",
     "parse_control_api_keys",
     "parse_showroom_config",
+    "spoken_text_entries",
     "validate_dashboard_bind_security",
     "validate_runtime_guards",
 ]
