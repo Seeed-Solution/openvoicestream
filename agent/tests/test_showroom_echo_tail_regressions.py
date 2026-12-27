@@ -458,3 +458,274 @@ async def test_echo_tail_default_off_other_apps_unchanged() -> None:
         await app._llm_turn_task
 
     assert dispatched == ["你好呀"]
+
+
+# ── 6. 跨 1.0 s 回声收尾窗口的访客否定句（RK3576 D1 漏停阻断项）────────────────
+
+
+def _make_bilingual_showroom_app(
+    monkeypatch: pytest.MonkeyPatch,
+    arm_base_url: str,
+) -> ShowroomDirectorApp:
+    monkeypatch.setenv("REBOT_TRIGGER_TOKEN", TEST_TOKEN)
+    monkeypatch.setenv("REBOT_BASE_URL", arm_base_url)
+    monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+    monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
+    monkeypatch.setenv("OVS_CONTROL_API_KEY", TEST_CONTROL_KEY)
+    monkeypatch.setenv("WAKEWORD_BACKEND", "disabled")
+    cfg = load_config(DEPLOY_DIR / "mode-b2.yaml")
+    cfg.metadata["showroom"]["reachy"]["enabled"] = False
+    cfg.metadata["showroom"]["actions"] = {
+        "dance": {
+            "phrases": ["跳舞", "跳个舞", "dance", "dance for me"],
+            "start": "Watch me go.",
+        }
+    }
+    return ShowroomDirectorApp(cfg)
+
+
+async def _open_echo_tail_and_start_user_turn(
+    app: ShowroomDirectorApp,
+    vad: _AlwaysSpeechVAD,
+    audio: FakeAudio,
+    *,
+    echo_prefix: str = "",
+) -> None:
+    """Open the 1.0 s echo-tail window after a head-500ms echo segment, then start a new visitor turn."""
+    app._state = ConvState.SPEAKING
+    audio.is_playing = True
+    app._speaking_since_ts = time.monotonic() - 0.1
+    app._vad_state = "idle"
+    app._vad_speech_ms = 0
+    app._vad_silence_ms = 0
+    app._vad_echo_segment = False
+    app._eos_sent_this_turn = False
+
+    await _drive_vad_speech(app, vad, 250)
+    if echo_prefix:
+        await app._dispatch_one(ASRFinal(text=echo_prefix))
+    await _drive_vad_silence_to_end(app, vad)
+
+    # Playback finishes -> IDLE, echo-tail window still active -> visitor starts speaking.
+    app._state = ConvState.IDLE
+    audio.is_playing = False
+    await _drive_vad_speech(app, vad, 250)
+    assert app._state == ConvState.LISTENING
+
+
+@pytest.mark.parametrize(
+    "first_seg,second_seg,standalone_cmd",
+    [
+        ("你不要", "跳舞", "跳舞"),
+        ("don't", "dance", "dance"),
+    ],
+)
+@pytest.mark.parametrize("boundary", ["before_expiry", "after_expiry"])
+@pytest.mark.parametrize("second_path", ["final", "partial"])
+@pytest.mark.asyncio
+async def test_echo_tail_cross_boundary_negation_stops_and_never_leaks(
+    monkeypatch: pytest.MonkeyPatch,
+    first_seg: str,
+    second_seg: str,
+    standalone_cmd: str,
+    boundary: str,
+    second_path: str,
+) -> None:
+    """D1 回归：窗口内访客起句说出否定前半段，后半段在边界前/后到达（final 或 partial）均必停、0 触发，且不串到下一句正常命令。"""
+    async with FakeArmServer() as arm:
+        app = _make_bilingual_showroom_app(monkeypatch, arm.base_url)
+        app.slv = OldServerFakeSLV()
+        audio = FakeAudio()
+        vad = _AlwaysSpeechVAD()
+        app.audio = audio
+        app._client_vad = vad
+        await app.modes.start("showroom")
+        try:
+            await _open_echo_tail_and_start_user_turn(app, vad, audio, echo_prefix="")
+
+            # First mid-utterance final arrives inside the 1.0 s echo-tail window.
+            await app._dispatch_one(ASRFinal(text=first_seg))
+            if app._llm_turn_task is not None:
+                await app._llm_turn_task
+            assert len(arm.triggers) == 0
+
+            if boundary == "after_expiry":
+                # Force the bounded 1.0 s echo-tail window to have expired (no slow sleep per matrix cell).
+                app._echo_tail_until = time.monotonic() - 0.05
+
+            if second_path == "partial":
+                await app._dispatch_one(ASRPartial(text=second_seg))
+                t = app.showroom_service._last_early_stop_task
+                assert t is not None, (
+                    f"Partial {second_seg!r} after {first_seg!r} ({boundary}) did not dispatch stop!"
+                )
+                await asyncio.wait_for(t, timeout=1.0)
+                # End turn cleanly so subsequent standalone command starts fresh.
+                await _drive_vad_silence_to_end(app, vad)
+                await app._dispatch_one(ASRFinal(text=second_seg))
+                if app._llm_turn_task is not None:
+                    await app._llm_turn_task
+            else:
+                await app._dispatch_one(ASRFinal(text=second_seg))
+                t = app.showroom_service._last_early_stop_task
+                if t is not None:
+                    await asyncio.wait_for(t, timeout=1.0)
+                if app._llm_turn_task is not None:
+                    await app._llm_turn_task
+                await _drive_vad_silence_to_end(app, vad)
+                await app._dispatch_one(ASRFinal(text=""))
+                if app._llm_turn_task is not None:
+                    await app._llm_turn_task
+
+            assert len(arm.triggers) == 0, (
+                f"False ACTION! ({first_seg!r} | {second_seg!r}, {boundary}, {second_path})"
+            )
+            assert len(arm.stops) >= 1, (
+                f"Missed STOP! ({first_seg!r} | {second_seg!r}, {boundary}, {second_path})"
+            )
+
+            # Next normal standalone command must NOT be polluted by the old negation prefix.
+            app._echo_tail_until = time.monotonic() - 0.05
+            app._state = ConvState.IDLE
+            audio.is_playing = False
+            app._eos_sent_this_turn = True
+            await app._dispatch_one(ASRFinal(text=standalone_cmd))
+            if app._llm_turn_task is not None:
+                await app._llm_turn_task
+            assert len(arm.triggers) == 1, (
+                f"Standalone {standalone_cmd!r} failed to trigger after previous negation turn!"
+            )
+            assert arm.triggers[0]["action"] == "dance"
+        finally:
+            await app.showroom_service.close()
+
+
+@pytest.mark.parametrize(
+    "segs,expect_stop,standalone_cmd",
+    [
+        (("你不要", "继续", "跳舞"), True, "跳舞"),
+        (("你不要", "现在", "跳舞"), False, "跳舞"),
+        (("I don't", "even", "dance"), True, "dance"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_echo_tail_three_segment_split_across_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    segs: tuple[str, str, str],
+    expect_stop: bool,
+    standalone_cmd: str,
+) -> None:
+    """D1 三段切分：第一段在窗口内，窗口过期后到达第二、三段仍合并判停或拦截（0 误触发），且不污染后续正常命令。"""
+    async with FakeArmServer() as arm:
+        app = _make_bilingual_showroom_app(monkeypatch, arm.base_url)
+        app.slv = OldServerFakeSLV()
+        audio = FakeAudio()
+        vad = _AlwaysSpeechVAD()
+        app.audio = audio
+        app._client_vad = vad
+        await app.modes.start("showroom")
+        try:
+            await _open_echo_tail_and_start_user_turn(app, vad, audio, echo_prefix="她在")
+
+            # Seg 1 inside window
+            await app._dispatch_one(ASRFinal(text=segs[0]))
+            assert len(arm.triggers) == 0
+
+            # Window expires before seg 2 and seg 3 arrive
+            app._echo_tail_until = time.monotonic() - 0.05
+            await app._dispatch_one(ASRFinal(text=segs[1]))
+            assert len(arm.triggers) == 0
+
+            # Seg 3 arrives post-EOS
+            await _drive_vad_silence_to_end(app, vad)
+            await app._dispatch_one(ASRFinal(text=segs[2]))
+            t = app.showroom_service._last_early_stop_task
+            if t is not None:
+                await asyncio.wait_for(t, timeout=1.0)
+            if app._llm_turn_task is not None:
+                await app._llm_turn_task
+
+            assert len(arm.triggers) == 0, f"False ACTION on 3-segment split {segs!r}"
+            if expect_stop:
+                assert len(arm.stops) >= 1, f"Missed STOP on 3-segment split {segs!r}"
+
+            # Subsequent standalone command triggers cleanly once.
+            app._state = ConvState.IDLE
+            audio.is_playing = False
+            app._eos_sent_this_turn = True
+            await app._dispatch_one(ASRFinal(text=standalone_cmd))
+            if app._llm_turn_task is not None:
+                await app._llm_turn_task
+            assert len(arm.triggers) == 1
+        finally:
+            await app.showroom_service.close()
+
+
+@pytest.mark.asyncio
+async def test_echo_tail_post_eos_second_half_after_expiry_stops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D1 变体：窗口内 ASRFinal('你不要') 后 VAD 结束发 EOS，越过窗口后 post-EOS ASRFinal('跳舞') 仍必停。"""
+    async with FakeArmServer() as arm:
+        app = _make_bilingual_showroom_app(monkeypatch, arm.base_url)
+        app.slv = OldServerFakeSLV()
+        audio = FakeAudio()
+        vad = _AlwaysSpeechVAD()
+        app.audio = audio
+        app._client_vad = vad
+        await app.modes.start("showroom")
+        try:
+            await _open_echo_tail_and_start_user_turn(app, vad, audio)
+            await app._dispatch_one(ASRFinal(text="你不要"))
+            await _drive_vad_silence_to_end(app, vad)
+            assert app._state == ConvState.THINKING
+
+            app._echo_tail_until = time.monotonic() - 0.05
+            await app._dispatch_one(ASRFinal(text="跳舞"))
+            t = app.showroom_service._last_early_stop_task
+            if t is not None:
+                await asyncio.wait_for(t, timeout=1.0)
+            if app._llm_turn_task is not None:
+                await app._llm_turn_task
+
+            assert len(arm.triggers) == 0
+            assert len(arm.stops) >= 1
+        finally:
+            await app.showroom_service.close()
+
+
+@pytest.mark.asyncio
+async def test_echo_tail_pure_residue_does_not_trigger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """窗口内纯回声残留（'她在' + 晚到 '跳舞'）不触发动作，结束后下一句 'dance' 正常触发。"""
+    async with FakeArmServer() as arm:
+        app = _make_bilingual_showroom_app(monkeypatch, arm.base_url)
+        app.slv = OldServerFakeSLV()
+        audio = FakeAudio()
+        vad = _AlwaysSpeechVAD()
+        app.audio = audio
+        app._client_vad = vad
+        await app.modes.start("showroom")
+        try:
+            await _open_echo_tail_and_start_user_turn(app, vad, audio, echo_prefix="她在")
+            await app._dispatch_one(ASRFinal(text="跳舞"))
+            assert app._pending_asr_utterance_text == ""
+            await _drive_vad_silence_to_end(app, vad)
+            await app._dispatch_one(ASRFinal(text=""))
+            if app._llm_turn_task is not None:
+                await app._llm_turn_task
+            assert len(arm.triggers) == 0
+            assert len(arm.stops) == 0
+
+            # Clean next command after window expires
+            app._echo_tail_until = time.monotonic() - 0.05
+            app._state = ConvState.IDLE
+            audio.is_playing = False
+            app._eos_sent_this_turn = True
+            await app._dispatch_one(ASRFinal(text="dance"))
+            if app._llm_turn_task is not None:
+                await app._llm_turn_task
+            assert len(arm.triggers) == 1
+        finally:
+            await app.showroom_service.close()

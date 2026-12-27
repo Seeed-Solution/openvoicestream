@@ -532,6 +532,15 @@ class ShowroomDirectorApp(MultiModeApp):
             return router.route(text).kind == RouteKind.STOP
         return super()._is_stop_intent(text)
 
+    def _should_use_inflight_prefix_candidate(self, full_text: str, candidate: str) -> bool:
+        """Preserve STOP and BLOCKED negations split across the echo-tail window
+        without ever promoting an echo-window fragment into an ACTION.
+        """
+        router = self.showroom_router
+        if router is not None:
+            return router.route(candidate).kind in (RouteKind.STOP, RouteKind.BLOCKED)
+        return super()._should_use_inflight_prefix_candidate(full_text, candidate)
+
     async def _on_raw_asr_partial(
         self, text: str, detected_language: str | None = None
     ) -> bool:
@@ -552,6 +561,9 @@ class ShowroomDirectorApp(MultiModeApp):
                 tp = getattr(self, "_echo_tail_prefix", "")
                 if isinstance(tp, str) and tp:
                     prefix_parts.append(tp)
+            inflight_stop = getattr(self, "_in_flight_stop_prefix", "")
+            if isinstance(inflight_stop, str) and inflight_stop:
+                prefix_parts.append(inflight_stop)
             pending = getattr(self, "_pending_asr_utterance_text", "")
             if isinstance(pending, str) and pending:
                 prefix_parts.append(pending)

@@ -967,6 +967,7 @@ class BaseApp:
         self._clear_pending_asr_utterance()
         if self._speaking_echo_tail_window_s() > 0.0:
             self._clear_echo_tail()
+            self._clear_in_flight_stop_prefix()
         drain_task = getattr(self, "_playback_drain_task", None)
         if drain_task is not None and not drain_task.done():
             drain_task.cancel()
@@ -1235,6 +1236,27 @@ class BaseApp:
         self._echo_tail_active = False
         self._echo_tail_until = 0.0
         self._echo_tail_prefix = ""
+
+    def _clear_in_flight_stop_prefix(self) -> None:
+        self._in_flight_stop_prefix = ""
+
+    def _is_user_utterance_in_progress(self) -> bool:
+        """True when FSM/VAD indicates the visitor has started a turn."""
+        state = getattr(self, "_state", ConvState.IDLE)
+        if state in (ConvState.LISTENING, ConvState.BARGED_IN, ConvState.THINKING):
+            return True
+        return (
+            state == ConvState.SPEAKING
+            and getattr(self, "_vad_state", "idle") == "speech"
+            and not getattr(self, "_vad_echo_segment", False)
+        )
+
+    def _should_use_inflight_prefix_candidate(self, full_text: str, candidate: str) -> bool:
+        """Optional subclass hook deciding whether to replace a post-echo-tail
+        utterance with the combined candidate (e.g. to preserve STOP/BLOCKED
+        negation without ever promoting echo residue into an ACTION).
+        """
+        return self._is_stop_intent(candidate)
 
     def _is_echo_tail_active(self) -> bool:
         if not getattr(self, "_echo_tail_active", False):
@@ -2994,6 +3016,7 @@ class BaseApp:
             self._clear_pending_asr_utterance()
         if self._speaking_echo_tail_window_s() > 0.0:
             self._clear_echo_tail()
+            self._clear_in_flight_stop_prefix()
         self._set_state(ConvState.IDLE)
         self._reset_sleep_timer()
 
@@ -3036,6 +3059,7 @@ class BaseApp:
         self._clear_pending_asr_utterance()
         if self._speaking_echo_tail_window_s() > 0.0:
             self._clear_echo_tail()
+            self._clear_in_flight_stop_prefix()
         logger.warning(
             "asr_final not received within %.1fs after asr_eos; "
             "assuming empty/dropped final — resetting to IDLE", timeout,
@@ -3141,6 +3165,8 @@ class BaseApp:
                             self._state.value,
                         )
                     else:
+                        if self._speaking_echo_tail_window_s() > 0.0:
+                            self._clear_in_flight_stop_prefix()
                         self._set_state(ConvState.LISTENING)
             else:
                 self._vad_speech_ms = 0
@@ -3650,6 +3676,8 @@ class BaseApp:
                     cur_state in (ConvState.LISTENING, ConvState.BARGED_IN)
                     and not getattr(self, "_pending_asr_utterance_text", "")
                 ):
+                    if self._speaking_echo_tail_window_s() > 0.0:
+                        self._clear_in_flight_stop_prefix()
                     self._set_state(ConvState.IDLE)
                     # noise final → don't extend the hot-mic window (see
                     # _ensure_sleep_timer): ambient room speech must not keep the
@@ -3666,6 +3694,8 @@ class BaseApp:
                         "empty asr_final after pending EOS while THINKING; "
                         "resetting to IDLE (race #2)"
                     )
+                    if self._speaking_echo_tail_window_s() > 0.0:
+                        self._clear_in_flight_stop_prefix()
                     if self._wake_command_single_turn_enabled():
                         if not await self._speak_wake_command_no_final_feedback():
                             await self._return_to_sleep_after_command_turn()
@@ -3697,12 +3727,32 @@ class BaseApp:
                     getattr(self, "_echo_tail_prefix", ""), pending_now
                 )
                 combined_echo = _join_asr_segment_text(tail_prefix, _final_text)
-                if self._is_stop_intent(combined_echo) or self._is_stop_intent(_final_text):
+                inflight_now = getattr(self, "_in_flight_stop_prefix", "")
+                combined_inflight = _join_asr_segment_text(inflight_now, _final_text)
+                if (
+                    self._is_stop_intent(combined_inflight)
+                    or self._is_stop_intent(combined_echo)
+                    or self._is_stop_intent(_final_text)
+                ):
                     self._clear_echo_tail()
-                    _final_text = combined_echo
+                    self._clear_in_flight_stop_prefix()
+                    if self._is_stop_intent(combined_inflight):
+                        _final_text = combined_inflight
+                    elif self._is_stop_intent(combined_echo):
+                        _final_text = combined_echo
                     _echo_tail_stop = True
                 else:
                     self._echo_tail_prefix = combined_echo
+                    if not _had_pending_eos and self._is_user_utterance_in_progress():
+                        # Carry visitor-turn segments as a stop-only prefix
+                        # beyond the bounded echo-tail clock so split negations
+                        # (e.g. "你不要" | "跳舞", "don't" | "dance") never lose
+                        # their negation when the echo window expires, while
+                        # _pending_asr_utterance_text stays empty so echo residue
+                        # can never trigger an action.
+                        self._in_flight_stop_prefix = combined_inflight
+                    elif _had_pending_eos:
+                        self._clear_in_flight_stop_prefix()
                     logger.info(
                         "echo-tail window suppressed late non-stop final %r "
                         "(combined=%r, had_pending_eos=%s)",
@@ -3726,25 +3776,46 @@ class BaseApp:
                     and getattr(self, "_vad_state", "idle") == "speech"
                 )
             )
+            inflight_stop = getattr(self, "_in_flight_stop_prefix", "")
             if (
                 not _echo_tail_stop
                 and bool(getattr(self.config, "client_vad_drive_eos", False))
                 and not _had_pending_eos
                 and _state_allows_segment_accum
             ):
-                self._accumulate_asr_segment(_final_text)
-                self._cancel_wake_command_timeout()
-                logger.info(
-                    "asr_final segment accumulated (pending=%r)",
-                    getattr(self, "_pending_asr_utterance_text", ""),
-                )
-                await self._broadcast("on_user_utterance", evt.text)
-                return
+                if inflight_stop:
+                    pending_before = getattr(self, "_pending_asr_utterance_text", "")
+                    combined_mid = _join_asr_segment_text(
+                        inflight_stop,
+                        _join_asr_segment_text(pending_before, _final_text),
+                    )
+                    if self._is_stop_intent(combined_mid) or self._is_stop_intent(_final_text):
+                        self._clear_pending_asr_utterance()
+                        self._clear_in_flight_stop_prefix()
+                        _final_text = (
+                            combined_mid if self._is_stop_intent(combined_mid) else _final_text
+                        )
+                        _echo_tail_stop = True
+                if not _echo_tail_stop:
+                    self._accumulate_asr_segment(_final_text)
+                    self._cancel_wake_command_timeout()
+                    logger.info(
+                        "asr_final segment accumulated (pending=%r)",
+                        getattr(self, "_pending_asr_utterance_text", ""),
+                    )
+                    await self._broadcast("on_user_utterance", evt.text)
+                    return
             # Utterance end (post-EOS final, or server-VAD mode where
             # every final ends a turn): join any accumulated segments.
             full_text = _join_asr_segment_text(
                 self._take_pending_asr_utterance(), _final_text
             )
+            inflight_stop = getattr(self, "_in_flight_stop_prefix", "")
+            self._clear_in_flight_stop_prefix()
+            if inflight_stop and full_text:
+                stop_candidate = _join_asr_segment_text(inflight_stop, full_text)
+                if self._should_use_inflight_prefix_candidate(full_text, stop_candidate):
+                    full_text = stop_candidate
             if full_text != (evt.text or ""):
                 logger.info("asr utterance assembled from segments: %r", full_text)
             self._last_user_utterance_text = full_text
