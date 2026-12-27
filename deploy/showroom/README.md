@@ -180,7 +180,7 @@ docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/sho
      -H "Authorization: Bearer ${OVS_CONTROL_API_KEY}"
    ```
    返回示例字段：`source`（`yaml` 或 `catalog`）、`revision`、`last_sync_ok`、`last_sync_age_s`、`active`（生效动作 `key`/`phrases`/`start`）、`rejected`（被拒动作 `key`/`reason`）。
-4. 注意：目录同步生效后，**不在机械臂目录中的 `key` 即使写在 YAML 里也不再可触发**；目录项被拒时也不会回退到 YAML 旧口令。目录项 `invocation: null` 时用 YAML 同名项，没有同名项则仅按钮可触发、不响应语音。
+4. 注意：目录同步生效后，**不在机械臂目录中的 `key` 即使写在 YAML 里也不再可触发**；目录项被拒时也不会回退到 YAML 旧口令。目录项 `invocation: null` 时用 YAML 同名项，没有同名项则仅按钮可触发、不响应语音。 已删除、改名或被拒的旧口令不再触发动作，但本进程仍保留「否定 + 旧口令 = 停止」判断（如动作执行中删除后说「不要挥手」仍会立即停止）。
 5. 机械臂临时离线、401、超时、返回超 256 KB/超过 100 个动作或非 JSON/结构错误时，`director` 保留最后一份有效动作集并在恢复后自动继续，日志只在状态变化时记录，不含 token。
 
 **口令被拒时如何查看原因：**

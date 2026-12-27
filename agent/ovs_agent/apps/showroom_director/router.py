@@ -465,6 +465,7 @@ class ShowroomRouter:
         actions: Mapping[str, ActionConfig],
         stop_phrases: Iterable[str] = (),
         wake_phrases: Iterable[str] = (),
+        negated_stop_phrases: Iterable[str] = (),
     ) -> None:
         self._actions: dict[str, tuple[tuple[str, str], ...]] = {}
         self._action_objects: dict[str, tuple[str, ...]] = {}
@@ -500,10 +501,18 @@ class ShowroomRouter:
             )
             self._single_action_regexes[key] = re.compile(pattern)
 
-        # Dynamic negation + any configured action phrase -> STOP.
-        if all_norm_phrases:
+        # Dynamic negation + any configured action phrase -> STOP. Historical
+        # (seen-but-no-longer-active) phrases only participate here so a
+        # deleted/rejected action can never lose its negated stop command.
+        all_neg_phrases = list(all_norm_phrases)
+        for p in negated_stop_phrases:
+            norm = normalize_phrase(p)
+            if norm and len(norm) >= 2:
+                all_neg_phrases.append(norm)
+        if all_neg_phrases:
+            all_neg_phrases = list(dict.fromkeys(all_neg_phrases))
             self._neg_action_re: re.Pattern[str] | None = re.compile(
-                rf"(?:{_alt(_NEG_ACTION_PREFIX_ALTS)}){_NEG_ACTION_FILLER}(?:{_alt(all_norm_phrases)})"
+                rf"(?:{_alt(_NEG_ACTION_PREFIX_ALTS)}){_NEG_ACTION_FILLER}(?:{_alt(all_neg_phrases)})"
             )
         else:
             self._neg_action_re = None
