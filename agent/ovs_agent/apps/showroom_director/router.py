@@ -376,7 +376,6 @@ _MULTI_ACTION_CONNECTORS = (
     "或者",
     "还是",
     "以及",
-    "再",
     "并",
     "和",
     "又",
@@ -532,7 +531,7 @@ class ShowroomRouter:
                 rf"(?:{_MULTI_OPENER_ALT})*"
                 rf"(?:{_BENEFICIARY_ALT})*"
                 rf"(?:{any_clause})"
-                rf"(?:(?:{_CONNECTOR_ALT})?(?:{_MULTI_OPENER_ALT})*(?:{_BENEFICIARY_ALT})*(?:{any_clause}))+"
+                rf"(?:(?:{_CONNECTOR_ALT})?(?:{_MULTI_OPENER_ALT})*(?:{_BENEFICIARY_ALT})*(?:{any_clause})){{1,5}}"
                 rf"(?:{_SOFT_SUFFIX_ALT})*"
                 rf"(?:{_POLITE_SUFFIX_ALT}|{_Q_TAIL_ALT})?"
                 rf"(?:{_SOFT_SUFFIX_ALT})*$"

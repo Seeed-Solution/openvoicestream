@@ -336,12 +336,20 @@ class DebugDashboardPlugin(Plugin):
         await self._site.start()
         logger.info("debug_dashboard listening on http://%s:%d", bind_host, self._port)
         if bind_host != "127.0.0.1":
-            logger.warning(
-                "debug_dashboard bound to %s — /api/control/inject_user_text "
-                "and other control endpoints are UNAUTHENTICATED. Restrict "
-                "access via firewall / SSH tunnel.",
-                bind_host,
-            )
+            auth_all = getattr(self.app, "dashboard_auth_all_routes", False) is True
+            if auth_all and self._get_control_api_keys():
+                logger.info(
+                    "debug_dashboard bound to %s with authentication enforced "
+                    "on all non-exempt routes.",
+                    bind_host,
+                )
+            else:
+                logger.warning(
+                    "debug_dashboard bound to %s — /api/control/inject_user_text "
+                    "and other control endpoints are UNAUTHENTICATED. Restrict "
+                    "access via firewall / SSH tunnel.",
+                    bind_host,
+                )
 
         self._stats_task = asyncio.create_task(self._stats_loop(), name="dashboard-stats")
 

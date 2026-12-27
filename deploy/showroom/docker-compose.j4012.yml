@@ -17,6 +17,8 @@
 #   cp deploy/showroom/.env.example deploy/showroom/.env
 #   docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env up -d
 
+name: showroom
+
 services:
   profile-init:
     image: ${SPEECH_IMAGE:-sensecraft-missionpack.seeed.cn/solution/seeed-local-voice:jetson-jp62-trt103-edgellm-v091-vox080a0-7330af9}

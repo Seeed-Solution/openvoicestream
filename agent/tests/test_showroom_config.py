@@ -202,11 +202,18 @@ def test_B20_yaml_validation_all_failure_paths() -> None:
         lambda r: r["actions"]["lift"].__setitem__("objects", ["   "]), match="empty"
     )
 
-    # 7. Duplicate phrases within action and across actions
-    _mutate_and_expect_error(
-        lambda r: r["actions"]["dance"].__setitem__("phrases", ["跳个舞", "跳个舞！"]),
-        match="duplicate action phrase",
-    )
+    # 7. Duplicate phrases within same action silently dedupe (keep first);
+    #    duplicates across actions are still rejected.
+    raw_dedup = _valid_raw_showroom()
+    raw_dedup["actions"]["dance"]["phrases"] = ["跳个舞", "跳個舞", "跳个舞~", "跳个舞！"]
+    parsed_dedup = parse_showroom_config(raw_dedup, env={"REBOT_TRIGGER_TOKEN": "tok-123"})
+    assert parsed_dedup.actions["dance"].phrases == ("跳个舞",)
+
+    raw_ascii_dedup = _valid_raw_showroom()
+    raw_ascii_dedup["actions"]["lift"]["phrases"] = ["举起来", "举+起=来$|^<>"]
+    parsed_ascii = parse_showroom_config(raw_ascii_dedup, env={"REBOT_TRIGGER_TOKEN": "tok-123"})
+    assert parsed_ascii.actions["lift"].phrases == ("举起来",)
+
     _mutate_and_expect_error(
         lambda r: r["actions"]["lift"]["phrases"].append("跳舞"),
         match="duplicate action phrase",

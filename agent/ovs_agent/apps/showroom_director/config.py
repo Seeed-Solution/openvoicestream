@@ -370,9 +370,7 @@ def parse_action_config(
                 f"{path}.{raw_key}.phrases[{idx}] is empty after normalization: {p!r}"
             )
         if norm in seen_local:
-            raise ValueError(
-                f"duplicate action phrase {p!r} (normalized {norm!r}) in actions {raw_key!r} and {raw_key!r}"
-            )
+            continue
         seen_local[norm] = raw_key
         clean_phrases.append(p.strip())
 

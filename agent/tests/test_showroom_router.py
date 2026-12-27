@@ -382,3 +382,29 @@ def test_B01_bare_wake_word_returns_empty() -> None:
     for text in ("你好小智", "你好小智！", "小智", "   "):
         decision = router.route(text)
         assert decision.kind == RouteKind.EMPTY, f"{text!r} -> {decision}"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "再跳舞" * 17 + "举起来不",
+        "再跳舞" * 60 + "举起来不",
+        "然后跳舞" * 60 + "举起来不",
+        "帮我跳舞" * 60 + "举起来不",
+        "来跳舞" * 60 + "不",
+        "跳舞" * 60 + "不",
+        "再" * 60 + "跳舞不",
+        "再帮我" * 60 + "跳舞举起来不",
+        "跳舞然后举起来" * 60 + "不",
+    ],
+)
+def test_multi_action_regex_no_catastrophic_backtracking(text: str) -> None:
+    """Regression: _multi_action_re must not backtrack exponentially on repeated inputs."""
+    import time
+
+    router = make_test_router()
+    t0 = time.perf_counter()
+    decision = router.route(text)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert decision.kind != RouteKind.ACTION, f"{text!r} -> {decision}"
+    assert elapsed_ms < 5.0, f"{text[:20]!r}... took {elapsed_ms:.2f} ms (>= 5 ms)"
