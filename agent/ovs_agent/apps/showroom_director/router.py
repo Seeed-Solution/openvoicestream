@@ -221,7 +221,6 @@ _EN_CONNECTORS = (
     "or",
 )
 _EN_NEG_MAX_GAP = 6
-_EN_SENTENCE_SPLIT_RE = re.compile(r"[.!?;。！？；]+")
 _EN_VOWEL_GROUP_RE = re.compile(r"[aeiouy]+")
 _EN_VOWELS = frozenset("aeiou")
 _EN_NEG_EXACT = frozenset({
@@ -635,13 +634,13 @@ class ShowroomRouter:
                 en_clause = rf"(?:(?:{_EN_VERB_ALT})\s+)?(?:{en_phrase_alt})"
                 self._en_clause_patterns[key] = en_clause
                 self._en_action_regexes[key] = re.compile(
-                    rf"^(?:(?:{_EN_OPENER_ALT})\s+){{0,3}}"
-                    rf"(?:(?:{_EN_MODAL_ALT})\s+)?"
-                    rf"(?:(?:please|kindly)\s+){{0,2}}"
+                    rf"^(?P<en_lead>(?:(?:{_EN_OPENER_ALT})\s+){{0,3}})"
+                    rf"(?:(?P<en_modal>{_EN_MODAL_ALT})\s+)?"
+                    rf"(?P<en_mid>(?:(?:please|kindly)\s+){{0,2}})"
                     rf"(?:{en_clause})"
                     rf"(?:\s+(?:for me|for us))?"
                     rf"(?:\s+(?:now|right now|again|once|once more))?"
-                    rf"(?:\s+please)?"
+                    rf"(?P<en_tail_polite>\s+please)?"
                     rf"(?:\s+(?:now|right now))?$"
                 )
 
@@ -791,36 +790,32 @@ class ShowroomRouter:
         return s
 
     def _match_en_neg_stop(self, raw_remainder: str, eff_en: str) -> str | None:
+        del raw_remainder
         if not self._en_neg_phrase_tokens:
             return None
         if self._en_neg_unspaced_re is not None:
             m_u = self._en_neg_unspaced_re.search(eff_en)
             if m_u is not None:
                 return m_u.group(0)
-        # Check sentence by sentence so a negation in sentence 1 cannot capture
-        # an unrelated action command in sentence 2 (e.g. "No thanks. Dance!").
-        sentences = _EN_SENTENCE_SPLIT_RE.split(raw_remainder) if raw_remainder else [eff_en]
-        for sent in sentences:
-            sent_en = _normalize_en_surface(sent)
-            if not sent_en:
+        # Scan across the whole normalized utterance (do NOT split on sentence
+        # punctuation, so ASR-fragmented "Don't. Dance." / "Do not. Dance." still STOP).
+        tokens = eff_en.split()
+        n = len(tokens)
+        for i, tok in enumerate(tokens):
+            if not _is_en_neg_token(tok):
                 continue
-            tokens = sent_en.split()
-            n = len(tokens)
-            for i, tok in enumerate(tokens):
-                if not _is_en_neg_token(tok):
-                    continue
-                upper = min(n, i + 1 + _EN_NEG_MAX_GAP + 1)
-                for j in range(i + 1, upper):
-                    cands = self._en_neg_phrase_tokens.get(tokens[j])
-                    if cands:
-                        for phrase_toks in cands:
-                            plen = len(phrase_toks)
-                            if j + plen <= n and tuple(tokens[j : j + plen]) == phrase_toks:
-                                return " ".join(tokens[i : j + plen])
-                    if self._en_neg_cjk_phrases:
-                        for cjk_p in self._en_neg_cjk_phrases:
-                            if cjk_p in tokens[j]:
-                                return f"{tok} {cjk_p}"
+            upper = min(n, i + 1 + _EN_NEG_MAX_GAP + 1)
+            for j in range(i + 1, upper):
+                cands = self._en_neg_phrase_tokens.get(tokens[j])
+                if cands:
+                    for phrase_toks in cands:
+                        plen = len(phrase_toks)
+                        if j + plen <= n and tuple(tokens[j : j + plen]) == phrase_toks:
+                            return " ".join(tokens[i : j + plen])
+                if self._en_neg_cjk_phrases:
+                    for cjk_p in self._en_neg_cjk_phrases:
+                        if cjk_p in tokens[j]:
+                            return f"{tok} {cjk_p}"
         return None
 
     def _match_stop(self, norm: str, raw_remainder: str = "", en_text: str = "") -> str | None:
@@ -971,16 +966,34 @@ class ShowroomRouter:
         action_key, matched_phrase = mentioned_actions[0]
         if has_ascii:
             en_re = self._en_action_regexes.get(action_key)
-            if en_re is not None and en_re.match(en_text) is not None:
-                return RouteDecision(
-                    kind=RouteKind.ACTION,
-                    raw_text=raw_text,
-                    normalized=norm,
-                    action_key=action_key,
-                    action_keys=(action_key,),
-                    matched_phrase=matched_phrase,
-                    reason="action_whitelist_matched",
-                )
+            if en_re is not None:
+                m_en = en_re.match(en_text)
+                if m_en is not None:
+                    has_en_polite_or_modal = bool(
+                        m_en.group("en_modal")
+                        or m_en.group("en_tail_polite")
+                        or "please" in (m_en.group("en_lead") or "")
+                        or "kindly" in (m_en.group("en_lead") or "")
+                        or "please" in (m_en.group("en_mid") or "")
+                        or "kindly" in (m_en.group("en_mid") or "")
+                    )
+                    if has_question_mark and not has_en_polite_or_modal:
+                        return RouteDecision(
+                            kind=RouteKind.BLOCKED,
+                            raw_text=raw_text,
+                            normalized=norm,
+                            action_keys=(action_key,),
+                            reason="not_command:bare_question",
+                        )
+                    return RouteDecision(
+                        kind=RouteKind.ACTION,
+                        raw_text=raw_text,
+                        normalized=norm,
+                        action_key=action_key,
+                        action_keys=(action_key,),
+                        matched_phrase=matched_phrase,
+                        reason="action_whitelist_matched",
+                    )
         m = self._single_action_regexes[action_key].match(norm)
         if m is not None:
             has_uncond_modal = bool(m.group("uncond_modal"))

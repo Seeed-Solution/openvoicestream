@@ -135,7 +135,14 @@ DEFAULT_REPLIES: dict[str, str] = {
     "stop_failed": "机械臂没有响应，请马上按下现场红色紧急按钮。",
 }
 
-DEFAULT_REPLIES_ZH: dict[str, str] = dict(DEFAULT_REPLIES)
+DEFAULT_REPLIES_ZH: dict[str, str] = {
+    "ARM_BUSY": "机械臂正在忙，请稍等一下。",
+    "ARM_IN_TELEOP": "机械臂正在遥操作模式中，请先切回待机。",
+    "ARM_OFFLINE": "机械臂目前离线，暂时无法演示。",
+    "ARM_ESTOP": "机械臂已锁定，请工作人员现场确认安全后再解除。",
+    "unknown": "机械臂暂时没有开始动作，请稍后再试。",
+    **DEFAULT_REPLIES,
+}
 
 DEFAULT_REPLIES_EN: dict[str, str] = {
     "ARM_BUSY": "The arm is busy right now. Please try again shortly.",
@@ -310,19 +317,16 @@ class ShowroomConfig:
     dialogue_enabled: bool = False
     primary_language: str = "en"
     replies_zh: RepliesConfig | None = None
+    replies_en: RepliesConfig | None = None
 
     def replies_for_utterance(self, utterance: str | None = None) -> RepliesConfig:
-        """Select English or Chinese reply bundle from the utterance (or primary_language)."""
+        """Select pre-built English or Chinese reply bundle from the utterance (or primary_language)."""
         lang = detect_reply_language(utterance, fallback=self.primary_language)
         if lang == "zh":
-            if self.replies_zh is not None:
-                return self.replies_zh
-            if self.replies._has_cjk():
-                return self.replies
-            return RepliesConfig(**DEFAULT_REPLIES_ZH)
+            return self.replies_zh if self.replies_zh is not None else self.replies
         # lang == "en"
-        if self.replies_zh is None and self.replies._has_cjk() and utterance and utterance.strip():
-            return RepliesConfig(**DEFAULT_REPLIES_EN)
+        if utterance and utterance.strip():
+            return self.replies_en if self.replies_en is not None else self.replies
         return self.replies
 
     def reply_text(self, key: str, *, utterance: str | None = None) -> str:
@@ -475,10 +479,11 @@ def spoken_text_entries(
     actions: Mapping[str, ActionConfig],
     replies_cfg: RepliesConfig,
     replies_zh_cfg: RepliesConfig | None = None,
+    replies_en_cfg: RepliesConfig | None = None,
     *,
     path: str = "metadata.showroom.actions",
 ) -> list[tuple[str, str]]:
-    """All fixed spoken texts (action start lines + every reply in EN/ZH, incl. defaults)."""
+    """All fixed spoken texts (action start lines + every actually-spoken EN/ZH reply)."""
     entries: list[tuple[str, str]] = [
         (f"{path}.{a_key}.start", a_cfg.start) for a_key, a_cfg in actions.items()
     ]
@@ -486,10 +491,15 @@ def spoken_text_entries(
         entries.append(
             (f"metadata.showroom.replies.{reply_field.name}", getattr(replies_cfg, reply_field.name))
         )
-    if replies_zh_cfg is not None:
+    if replies_zh_cfg is not None and replies_zh_cfg is not replies_cfg:
         for reply_field in dataclass_fields(RepliesConfig):
             entries.append(
                 (f"metadata.showroom.replies_zh.{reply_field.name}", getattr(replies_zh_cfg, reply_field.name))
+            )
+    if replies_en_cfg is not None and replies_en_cfg is not replies_cfg:
+        for reply_field in dataclass_fields(RepliesConfig):
+            entries.append(
+                (f"metadata.showroom.replies_en.{reply_field.name}", getattr(replies_en_cfg, reply_field.name))
             )
     return entries
 
@@ -662,22 +672,25 @@ def parse_showroom_config(
     )
     replies_defaults = DEFAULT_REPLIES_ZH if has_zh_in_replies else DEFAULT_REPLIES_EN
     replies_cfg = _parse_replies_block(raw_replies, "metadata.showroom.replies", replies_defaults)
-    replies_zh_cfg: RepliesConfig | None = None
     if raw_replies_zh is not None:
         replies_zh_cfg = _parse_replies_block(
             raw_replies_zh, "metadata.showroom.replies_zh", DEFAULT_REPLIES_ZH
         )
+    elif has_zh_in_replies:
+        replies_zh_cfg = replies_cfg
+    else:
+        replies_zh_cfg = RepliesConfig(**DEFAULT_REPLIES_ZH)
+    replies_en_cfg = RepliesConfig(**DEFAULT_REPLIES_EN) if has_zh_in_replies else replies_cfg
 
     # ── anti-self-trigger validation (contract v1.4+ §8.2 / B08b + echo safety) ──
-    # No spoken fixed text (action start lines, action_only_hint, or any reply
-    # including defaults in both EN and ZH) may contain any configured action phrase
-    # OR have ANY prefix or suffix that routes to STOP or ACTION.
+    # Unconditionally validate BOTH resolved EN and ZH reply bundles (plus
+    # action start lines) so neither language can self-trigger STOP or ACTION.
     action_phrase_norms: list[tuple[str, str, str]] = [
         (a_key, raw_p, normalize_phrase(raw_p))
         for a_key, a_cfg in actions.items()
         for raw_p in a_cfg.phrases
     ]
-    spoken_entries = spoken_text_entries(actions, replies_cfg, replies_zh_cfg)
+    spoken_entries = spoken_text_entries(actions, replies_cfg, replies_zh_cfg, replies_en_cfg)
     for field_path, spoken_text in spoken_entries:
         norm_spoken = normalize_phrase(spoken_text)
         for a_key, raw_p, norm_p in action_phrase_norms:
@@ -756,6 +769,7 @@ def parse_showroom_config(
         dialogue_enabled=dialogue_enabled,
         primary_language=primary_language,
         replies_zh=replies_zh_cfg,
+        replies_en=replies_en_cfg,
     )
 
 

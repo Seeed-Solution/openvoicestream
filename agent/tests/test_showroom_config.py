@@ -666,3 +666,268 @@ def test_B40_compose_files_valid_j4012_and_rk3576(monkeypatch: pytest.MonkeyPatc
         assert director["environment"]["LLM_BASE_URL"] == ""
         config_mount = next(v for v in director["volumes"] if v["target"] == "/opt/voice/config")
         assert Path(config_mount["source"]).resolve() == DEPLOY_DIR.resolve()
+
+
+@pytest.mark.asyncio
+async def test_on_raw_asr_partial_joins_english_and_chinese_segments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 3: real _on_raw_asr_partial joins English with a space and Chinese without."""
+    monkeypatch.setenv("REBOT_TRIGGER_TOKEN", "test-trigger-tok")
+    monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+    monkeypatch.setenv("OVS_CONTROL_API_KEY", "test-control-api-key")
+    monkeypatch.delenv("OVS_DEBUG_DASHBOARD_BIND", raising=False)
+
+    raw = _valid_raw_showroom()
+    raw["actions"] = {
+        "dance": {"phrases": ["dance", "跳舞"], "start": "Watch me go."},
+    }
+    raw["replies"] = {
+        "ARM_BUSY": "The arm is busy right now.",
+        "ARM_IN_TELEOP": "The arm is in teleoperation mode.",
+        "ARM_OFFLINE": "The arm is offline.",
+        "ARM_ESTOP": "The arm is locked.",
+        "unknown": "Could not start the motion.",
+    }
+    cfg = Config(
+        server_loop=False,
+        tools_enabled=False,
+        pipeline_mode="always_on",
+        default_mode="showroom",
+        metadata={"dashboard_port": 18000, "showroom": raw},
+    )
+    app = ShowroomDirectorApp(cfg)
+    dispatched: list[tuple[str, str]] = []
+
+    class _SpyService:
+        def dispatch_early_stop(self, text: str, source: str = "") -> Any:
+            import asyncio
+
+            dispatched.append((text, source))
+            return asyncio.create_task(asyncio.sleep(0))
+
+        def is_stop_failed_alert_playing(self) -> bool:
+            return False
+
+        def cancel_dialogue_best_effort(self) -> None:
+            pass
+
+    app.showroom_service = _SpyService()
+    app._llm_turn_task = None
+    try:
+        cases = [
+            ("do not", "dance", "do not dance"),
+            ("please", "stop", "stop"),
+            ("hold", "on", "hold on"),
+            ("no", "more", "no more"),
+            ("不要", "跳舞", "不要跳舞"),
+        ]
+        for pending, partial, expected_joined in cases:
+            dispatched.clear()
+            app._pending_asr_utterance_text = pending
+            handled = await app._on_raw_asr_partial(partial)
+            assert handled is True, f"pending={pending!r}, partial={partial!r} missed STOP"
+            assert dispatched == [(expected_joined, "partial_stop")]
+    finally:
+        await app.catalog_sync.stop()
+
+
+def test_default_replies_zh_complete_and_eager_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 4: DEFAULT_REPLIES_ZH has all 15 keys; EN-only YAML serves full ZH bundle & validates both."""
+    from dataclasses import fields as dataclass_fields
+
+    from ovs_agent.apps.showroom_director.catalog import build_catalog_snapshot
+    from ovs_agent.apps.showroom_director.config import (
+        DEFAULT_REPLIES_ZH,
+        RepliesConfig,
+    )
+
+    expected_keys = {f.name for f in dataclass_fields(RepliesConfig)}
+    assert expected_keys == set(DEFAULT_REPLIES_ZH.keys())
+    assert len(expected_keys) == 15
+
+    # English-only replies YAML: Chinese utterances get all 15 keys without TypeError.
+    monkeypatch.setenv("REBOT_TRIGGER_TOKEN", "test-trigger-tok")
+    en_required_replies = {
+        "ARM_BUSY": "Busy right now.",
+        "ARM_IN_TELEOP": "In teleoperation mode.",
+        "ARM_OFFLINE": "Arm is offline.",
+        "ARM_ESTOP": "Arm is locked.",
+        "unknown": "Could not start.",
+    }
+    raw = {
+        "arm": {"base_url": "http://127.0.0.1:5000", "token_env": "REBOT_TRIGGER_TOKEN"},
+        "actions": {"dance": {"phrases": ["dance", "跳舞"], "start": "Watch me go."}},
+        "stop_phrases": [],
+        "replies": en_required_replies,
+    }
+    sc = parse_showroom_config(raw, wake_phrases=("HELLO ROBOT", "你好小智"))
+    assert sc.replies_zh is not None
+    assert sc.replies_en is not None
+    for key in ("ARM_BUSY", "ARM_IN_TELEOP", "ARM_OFFLINE", "ARM_ESTOP", "unknown", "stop_failed"):
+        zh_text = sc.reply_text(key, utterance="停下")
+        assert isinstance(zh_text, str) and zh_text.strip()
+        assert any("\u4e00" <= ch <= "\u9fff" for ch in zh_text), f"{key}={zh_text!r} not Chinese"
+    assert sc.reply_text("ARM_BUSY", utterance="please dance") == "Busy right now."
+    # Eagerly built: same object identity across calls (no runtime construction).
+    assert sc.replies_for_utterance("停下") is sc.replies_zh
+    assert sc.replies_for_utterance("please dance") is sc.replies_en
+
+    # Startup validation rejects action phrase colliding with eager EN or ZH defaults.
+    raw_zh_collision = {
+        "arm": {"base_url": "http://127.0.0.1:5000", "token_env": "REBOT_TRIGGER_TOKEN"},
+        "actions": {"demo": {"phrases": ["机械臂正在忙"], "start": "Watch me go."}},
+        "stop_phrases": [],
+        "replies": en_required_replies,
+    }
+    with pytest.raises(ValueError, match="replies_zh\\.ARM_BUSY"):
+        parse_showroom_config(raw_zh_collision, wake_phrases=("HELLO ROBOT",))
+
+    # Catalog self-trigger check also rejects action phrase colliding with eager replies_zh.
+    snap = build_catalog_snapshot(
+        sc,
+        {
+            "revision": "rev-1",
+            "actions": [
+                {
+                    "key": "busy_act",
+                    "invocation": {"phrases": ["机械臂正在忙"], "start": "Watch me go.", "objects": []},
+                }
+            ],
+        },
+        wake_phrases=("HELLO ROBOT", "你好小智"),
+    )
+    assert "busy_act" not in snap.actions
+    assert "replies_zh.ARM_BUSY" in dict(snap.rejected).get("busy_act", "")
+
+    # Chinese-only replies YAML still eagerly builds & validates DEFAULT_REPLIES_EN.
+    zh_required_replies = {
+        "ARM_BUSY": "机械臂正忙。",
+        "ARM_IN_TELEOP": "机械臂正在遥操作。",
+        "ARM_OFFLINE": "机械臂离线。",
+        "ARM_ESTOP": "机械臂已锁定。",
+        "unknown": "暂时无法启动。",
+    }
+    raw_en_collision = {
+        "arm": {"base_url": "http://127.0.0.1:5000", "token_env": "REBOT_TRIGGER_TOKEN"},
+        "actions": {"demo": {"phrases": ["the arm is busy right now"], "start": "好，开始。"}},
+        "stop_phrases": [],
+        "replies": zh_required_replies,
+    }
+    with pytest.raises(ValueError, match="replies_en\\.ARM_BUSY"):
+        parse_showroom_config(raw_en_collision, wake_phrases=("HELLO ROBOT", "你好小智"))
+
+
+def test_showroom_kws_fallback_bad_env_good_and_missing_assets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Item 5: bad persisted falls back untouched; bad .env exits naming word; missing assets raise RuntimeError."""
+    import json
+    import logging
+
+    from ovs_agent.apps.showroom_director import app as app_mod
+    from ovs_agent.kws.compiler import CompiledKeywords
+
+    monkeypatch.setenv("REBOT_TRIGGER_TOKEN", "test-trigger-tok")
+    monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+    monkeypatch.setenv("OVS_CONTROL_API_KEY", "test-control-api-key")
+    monkeypatch.delenv("OVS_DEBUG_DASHBOARD_BIND", raising=False)
+
+    def _make_kws_cfg(state_path: Path, phrases: list[str]) -> Config:
+        raw = _valid_raw_showroom()
+        raw["actions"] = {"dance": {"phrases": ["dance", "跳舞"], "start": "Watch me go."}}
+        raw["replies"] = {
+            "ARM_BUSY": "Busy right now.",
+            "ARM_IN_TELEOP": "In teleoperation mode.",
+            "ARM_OFFLINE": "Arm is offline.",
+            "ARM_ESTOP": "Arm is locked.",
+            "unknown": "Could not start.",
+        }
+        return Config(
+            server_loop=False,
+            tools_enabled=False,
+            pipeline_mode="wake_word",
+            wake_sources=[],
+            wake_phrases=[],
+            default_mode="showroom",
+            metadata={
+                "dashboard_port": 18000,
+                "showroom": raw,
+                "wakeword": {
+                    "backend": "sherpa_onnx",
+                    "phrases": phrases,
+                    "state_path": str(state_path),
+                    "model": {
+                        "tokens": "/fake/tokens.txt",
+                        "encoder": "/fake/enc.onnx",
+                        "decoder": "/fake/dec.onnx",
+                        "joiner": "/fake/join.onnx",
+                    },
+                    "compiler": {"tokens": "/fake/tokens.txt", "lexicon": "/fake/en.phone"},
+                },
+            },
+        )
+
+    class _FakeCompiler:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def compile(self, phrases: list[str] | tuple[str, ...]) -> CompiledKeywords:
+            bad = [p for p in phrases if "REACHY" in p.upper()]
+            if bad:
+                raise ValueError(f"wake phrase compiler produced no supported tokens for {bad[0]!r}")
+            return CompiledKeywords(tuple(phrases), "\n".join(f"tok @{p}" for p in phrases) + "\n")
+
+    class _FakeBackend:
+        def __init__(self, config: dict[str, Any]) -> None:
+            self.config = config
+
+        def create_stream(self, compiled: CompiledKeywords) -> object:
+            return ("stream", compiled.phrases)
+
+    monkeypatch.setattr(app_mod, "PhraseCompiler", _FakeCompiler)
+    monkeypatch.setattr(app_mod, "_validate_showroom_kws_assets", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "ovs_agent.wake_sources.runtime_kws.SherpaKwsBackend",
+        _FakeBackend,
+    )
+
+    # 1) Bad persisted wakeword.json -> WARNING + fallback to YAML phrases + file untouched + router matches fallback.
+    state_file = tmp_path / "wakeword.json"
+    original_content = json.dumps({"phrases": ["HEY REACHY"]}, ensure_ascii=False)
+    state_file.write_text(original_content, encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="ovs_agent.apps.showroom_director.app"):
+        app_fb = ShowroomDirectorApp(_make_kws_cfg(state_file, ["HELLO ROBOT", "你好小智"]))
+    assert state_file.read_text(encoding="utf-8") == original_content
+    assert "HEY REACHY" in caplog.text
+    assert app_fb.config.wake_phrases == ["HELLO ROBOT", "你好小智"]
+    kws_plugin = next(p for p in app_fb.plugins if isinstance(p, app_mod.ShowroomDirectorKwsSource))
+    assert kws_plugin.phrases == ("HELLO ROBOT", "你好小智")
+    assert kws_plugin.status()["available"] is True
+    assert "HEY REACHY" not in app_fb.config.wake_phrases
+    # Router received effective fallback wake phrases (strips "HELLO ROBOT" prefix, NOT "HEY REACHY").
+    assert app_fb.showroom_router.route("HELLO ROBOT dance").kind.value == "action"
+    assert app_fb.showroom_router.route("HEY REACHY dance").kind.value != "action"
+
+    # 2) Bad .env/YAML phrase -> raises ValueError naming the offending word (no fake-alive).
+    missing_state = tmp_path / "no-state.json"
+    with pytest.raises(ValueError, match="HEY REACHY"):
+        ShowroomDirectorApp(_make_kws_cfg(missing_state, ["HEY REACHY", "你好小智"]))
+
+    # 3) Good phrases -> constructs cleanly and registers available KWS plugin.
+    app_ok = ShowroomDirectorApp(_make_kws_cfg(missing_state, ["HELLO ROBOT", "你好小智"]))
+    kws_ok = next(p for p in app_ok.plugins if isinstance(p, app_mod.ShowroomDirectorKwsSource))
+    assert kws_ok.phrases == ("HELLO ROBOT", "你好小智")
+    assert kws_ok.status()["available"] is True
+
+    # 4) Missing model/dependency -> raises RuntimeError distinct from ValueError.
+    def _missing_assets(*a: Any, **k: Any) -> None:
+        raise RuntimeError("runtime KWS model asset missing: encoder='/fake/enc.onnx'")
+
+    monkeypatch.setattr(app_mod, "_validate_showroom_kws_assets", _missing_assets)
+    with pytest.raises(RuntimeError, match="model asset missing"):
+        ShowroomDirectorApp(_make_kws_cfg(missing_state, ["HELLO ROBOT", "你好小智"]))

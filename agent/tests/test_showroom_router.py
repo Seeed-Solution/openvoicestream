@@ -608,3 +608,36 @@ def test_english_broad_negation_and_ing_forms_stop_without_loosening_action() ->
     for key, text in DEFAULT_REPLIES_EN.items():
         decision = router.route(text)
         assert decision.kind not in (RouteKind.STOP, RouteKind.ACTION), f"{key}={text!r} -> {decision}"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Cross-punctuation negation must NOT split and lose STOP.
+        ("Don't. Dance.", RouteKind.STOP),
+        ("Don't! Dance!", RouteKind.STOP),
+        ("Do not. Dance.", RouteKind.STOP),
+        ("No. Dance.", RouteKind.STOP),
+        # Bare questions without polite/modal cues must stay BLOCKED.
+        ("Dance?", RouteKind.BLOCKED),
+        ("Lift it up?", RouteKind.BLOCKED),
+        ("Dance for me?", RouteKind.BLOCKED),
+        ("Start the dance?", RouteKind.BLOCKED),
+        ("Robot, dance?", RouteKind.BLOCKED),
+        ("Ok, 跳舞？", RouteKind.BLOCKED),
+        # Polite / modal questions remain valid ACTION requests.
+        ("Can you dance?", RouteKind.ACTION),
+        ("Dance, please?", RouteKind.ACTION),
+        ("Can you 跳舞?", RouteKind.ACTION),
+        # Intentional: bare "Robot" without a question mark is accepted as a
+        # natural command (and handles trailing wake-word bleed from ASR).
+        ("Robot dance", RouteKind.ACTION),
+        ("Robot, dance", RouteKind.ACTION),
+    ],
+)
+def test_cross_punctuation_negation_bare_questions_and_robot_address(
+    text: str, expected: RouteKind
+) -> None:
+    router = _make_bilingual_router()
+    decision = router.route(text)
+    assert decision.kind == expected, f"{text!r} -> {decision}"

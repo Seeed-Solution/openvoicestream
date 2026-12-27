@@ -22,7 +22,7 @@
 > 仅动作模式与路由/防自触发规则：
 > - **零 LLM 请求**：`dialogue_enabled: false` 时强制使用 `NoopLLM` 并关闭 `LLMAvailabilityPlugin`，启动时和运行期均对 `:1828` 零连接、零 warmup、零可用性探测。
 > - **动作路由（白名单整句匹配，中英双语）**：规整并剥唤醒词后，中文整句须完整匹配 `[礼貌/祈使前缀]* + [可选对象] + 配置短语 + [语气/礼貌后缀]*`；英文整句支持 `please`、`can you` / `could you` / `would you` / `will you`、`for me` / `for us`、`now`、`please` 结尾等礼貌框架（如 `dance`、`Dance for me!`、`please dance`、`can you dance`、`Can you dance for me please?`、`lift it up`），叙述/第三人称/能力询问（`she can dance`、`she is dancing`、`I like to dance`、`do you know how to dance`、`is it dancing`）不触发。
-> - **停止路由（宽松安全匹配 + 快速通道，中英双语）**：剔除已知非停止复合词（如「停车/停电/停留/停顿/不停/别停/不要停/暂停营业」）后，中文剩余文本只要含「停」（含「停不下来」「停不下」）即判停；同时覆盖「别转了/关掉/不许动/放下来/别跳/不要跳/不要举/别动…」、否定+动作短语（「不要跳舞」「别举起来」「不要 dance」）；英文覆盖整词边界 `stop`/`halt`/`freeze`/`cancel`/`quit`/`abort`/`enough`/`wait`/`hold on`/`no more`（`nonstop`/`stopwatch`/`waiter` 不误停）及否定+动作短语（`not`/`cannot`/所有 `n't` 缩写含弯引号与 `do n't` 分词/`never`/`no` 在同句 6 个词内跟活跃或历史动作词或其规则 `-ing` 形式，如 `I don't want you to dance`、`You shouldn't dance`、`don't be dancing`、`don't 跳舞`；`don't stop` 保持判停；`-ing` 绝不用于触发动作）；`on_user_utterance` 广播阶段即对停止词异步下发机械臂停止（仅在途合并、首次失败自动重试、绝不吞掉后续停止），即使 `slv.abort` 挂起也在 0.5 s 内直达机械臂。
+> - **停止路由（宽松安全匹配 + 快速通道，中英双语）**：剔除已知非停止复合词（如「停车/停电/停留/停顿/不停/别停/不要停/暂停营业」）后，中文剩余文本只要含「停」（含「停不下来」「停不下」）即判停；同时覆盖「别转了/关掉/不许动/放下来/别跳/不要跳/不要举/别动…」、否定+动作短语（「不要跳舞」「别举起来」「不要 dance」）；英文覆盖整词边界 `stop`/`halt`/`freeze`/`cancel`/`quit`/`abort`/`enough`/`wait`/`hold on`/`no more`（`nonstop`/`stopwatch`/`waiter` 不误停）及否定+动作短语（`not`/`cannot`/所有 `n't` 缩写含弯引号与 `do n't` 分词/`never`/`no` 在 6 个词内跟活跃或历史动作词或其规则 `-ing` 形式，跨句末标点也拦截，如 `I don't want you to dance`、`You shouldn't dance`、`Don't. Dance.`、`don't be dancing`、`don't 跳舞`；`don't stop` 保持判停；`-ing` 绝不用于触发动作）；`on_user_utterance` 广播阶段即对停止词异步下发机械臂停止（仅在途合并、首次失败自动重试、绝不吞掉后续停止），即使 `slv.abort` 挂起也在 0.5 s 内直达机械臂。
 > - **防自触发校验**：所有固定话术（开始语、提示语及中英两套 `replies` / `replies_zh`）启动时均对其全部前缀与后缀执行路由校验，凡命中 `ACTION` 或 `STOP`（含自定义停止词/动作短语）直接拒绝启动，防止扬声器播报被麦克风收回后自触发动作或自触发喊停。
 > - **仅动作提示节流**：疑问/叙述或未命中话语不进对话，按本句语言（含汉字用中文，否则英文）播报 `action_only_hint`，**每次唤醒最多提示一次**，同一唤醒周期内后续未命中保持安静。
 
@@ -55,7 +55,7 @@ cp deploy/showroom/.env.example deploy/showroom/.env
 - `DIALOGUE_ENABLED=false`、`LLM_BACKEND=noop`、`LLM_BASE_URL=`（默认仅动作模式，零 LLM）
 - **语言配置（默认英文为主、中英自动识别）**：
   - `LANGUAGE=en`：仅用于 `speech` 前置的 `profile-init` 解析语音 profile（在 J4012 上 `en` 与 `zh` 均映射到 `jetson-edgellm-v091-matcha`，即 Qwen3-ASR + `matcha-icefall-zh-en`；注意 `orin_nx_v091` 英文状态仍为 `untested`，无真机英文 WER 数据）。
-  - `ASR_LANGUAGE=auto`、`TTS_LANGUAGE=auto`：默认每句自动识别/合成中英文；如需现场退回固定单语，在 `.env` 单独改为 `en` 或 `zh` 并重建 `director` 容器即可（无需改 YAML 或重新构建镜像）。
+  - `ASR_LANGUAGE=auto`、`TTS_LANGUAGE=auto`：默认每句自动识别/合成中英文；如需现场退回固定单语，在 `.env` 单独改为 `en` 或 `zh` 并重建 `director` 容器即可（无需改 YAML 或重新构建镜像）。现场若固定 `ASR_LANGUAGE`，建议 `TTS_LANGUAGE` 保持 `auto`，否则中文开场白会用英文前端合成。
   - `SHOWROOM_PRIMARY_LANGUAGE=en`：无对应用户话语的播报（如按钮错误、后台 `stop_failed` 告警）使用的默认语言（`en` 或 `zh`）。
 - **双唤醒词配置（默认英文 `HELLO ROBOT` + 中文 `你好小智`）**：
   - `WAKEWORD_PHRASE=HELLO ROBOT`、`WAKEWORD_PHRASE_2=你好小智`（留空 `WAKEWORD_PHRASE_2=` 可停用第二个唤醒词；英文填 `Hello Robot` 也会自动转大写查词典并保留显示标签）。
