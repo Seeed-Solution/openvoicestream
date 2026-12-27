@@ -2,6 +2,14 @@
 
 **首场正式部署方案**：**J4012 + 有线 Reachy Mini（形态 B2）+ 机械臂，仅动作模式（`dialogue_enabled: false`，不接任何 LLM）**。
 
+## 展厅三步部署（推荐，手工步骤见下文备用）
+
+1. **机械臂端**：在 `rebot-teleop-interact` 仓运行 `deploy/showroom.sh setup` 与 `deploy/showroom.sh up`（生成 `600` 权限 `.env.showroom`，清场并确认物理急停触手可及）。
+2. **语音端**：在本仓运行 `deploy/showroom/showroom.sh setup --arm-env <机械臂 .env.showroom>`（自动识别 J4012 / RK3576，拒绝 RK3588 与未知芯片；支持 `--reachy` / `--no-reachy`）与 `deploy/showroom/showroom.sh up`（不碰 `reachy-mini-daemon`，`mode-b2.yaml` 下请另行启动 `reachy-mini-daemon --no-media`）。
+3. **录制与联调**：在机械臂网页 `:5000` 录制动作、填好 `key` 和中英口令，约 10 秒后用 `deploy/showroom/showroom.sh status` 确认健康并测试触发与停止（语音停止不能替代物理急停）。
+
+常用子命令：`deploy/showroom/showroom.sh setup | up | down | status | logs`（支持 `--target auto|j4012|rk3576`、`--build`；`down` 不带 `-v`，保留已下载模型与唤醒词状态）。
+
 > **声卡接法（形态 B2）**：麦克风和喇叭只能由一个程序使用，二选一：
 > - **接法一（首场默认）：用 Reachy 自带的麦克风和喇叭。** `reachy-mini-daemon` 必须加 `--no-media`，把声卡让给 `director`。代价：没有人脸追踪，唤醒时不会转向说话的人，情绪动作不出声；看向机械臂和回正不受影响。
 > - **接法二：用独立的 USB 麦克风和喇叭。** daemon 不加 `--no-media`，保留人脸追踪，`director` 固定到独立声卡。
