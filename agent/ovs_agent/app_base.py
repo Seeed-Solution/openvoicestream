@@ -942,7 +942,7 @@ class BaseApp:
             )
             logger.info("sleep tone: %d→%dHz %dms", int(hz_start), int(hz_end), int(ms))
 
-    async def sleep(self) -> None:
+    async def sleep(self, *, already_aborted: bool = False) -> None:
         """Forcibly transition to SLEEPING — cancel LLM turn, abort SLV,
         drop playback. Idempotent if already SLEEPING."""
         if getattr(self, "_state", ConvState.IDLE) == ConvState.SLEEPING:
@@ -952,20 +952,13 @@ class BaseApp:
             await self._broadcast("on_sleep", None)
         except Exception:
             logger.exception("on_sleep broadcast failed")
-        if self._llm_turn_task is not None and not self._llm_turn_task.done():
-            self._llm_turn_task.cancel()
-            try:
-                await self._llm_turn_task
-            except (asyncio.CancelledError, Exception):
-                pass
-        try:
-            await self.slv.abort()
-        except Exception:
-            pass
-        try:
-            await self.audio.stop_playback()
-        except Exception:
-            pass
+        if not already_aborted:
+            await self.abort_current_turn(
+                keep_asr=False,
+                reason="sleep",
+                stop_playback=True,
+                reset_turn_state=False,
+            )
         self._cancel_wake_command_timeout()
         self._clear_pending_asr_utterance()
         drain_task = getattr(self, "_playback_drain_task", None)
@@ -3720,8 +3713,11 @@ class BaseApp:
             # Client-loop only: in server-loop the server owns the response
             # (interrupt_response=True) and no reply text is sent from here,
             # so the deferred re-arm below would never fire.
+            is_exit = self._is_exit_intent(full_text)
+            is_stop = self._is_stop_intent(full_text)
             if (
-                getattr(self.audio, "is_playing", False)
+                not (is_exit or is_stop)
+                and getattr(self.audio, "is_playing", False)
                 and self._barge_in_enabled()
                 and not self._server_loop_enabled()
             ):
@@ -3773,8 +3769,6 @@ class BaseApp:
             await self._broadcast("on_user_utterance", full_text)
             # (reconnect already happened above, before the empty-text guard)
             # Exit-intent ("退下", "退出", "再见", "bye") and Stop-intent ("停下", "stop", etc.)
-            is_exit = self._is_exit_intent(full_text)
-            is_stop = self._is_stop_intent(full_text)
             if is_exit or is_stop:
                 self._awaiting_new_reply = False
                 should_sleep = is_exit or bool(getattr(getattr(self, "config", None), "stop_to_sleep", False))
@@ -3784,6 +3778,9 @@ class BaseApp:
                     full_text,
                     should_sleep,
                 )
+                drain_task = getattr(self, "_playback_drain_task", None)
+                if drain_task is not None and not drain_task.done():
+                    drain_task.cancel()
                 await self.abort_current_turn(
                     keep_asr=False,
                     reason="exit_intent" if is_exit else "stop_intent",
@@ -3815,7 +3812,7 @@ class BaseApp:
                         except Exception:
                             self._sleep_after_assistant_turn = False
                             logger.exception("exit reply failed")
-                    await self.sleep()
+                    await self.sleep(already_aborted=True)
                     return
 
                 self._set_state(ConvState.IDLE)

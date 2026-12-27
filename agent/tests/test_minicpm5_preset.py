@@ -549,22 +549,31 @@ async def test_abort_single_owner_bargein_turn_gen_and_error_reporting():
     await app_s._dispatch_one(ASRFinal(text="停下", session_complete=False))
     assert calls_s == [{}]
 
-    # (e) SLVClient._send_lock contention across gen 1 -> gen 2: zero stale frames & gen 2 untouched
+    # (e) SLVClient._send_lock contention across gen 1 -> gen 2 (deterministic Event handshake):
+    # zero stale frames sent & gen 2 _llm_turn_task untouched!
     sent_frames: list[str] = []
+    lock_wait_entered = asyncio.Event()
 
     class _FakeWS:
         async def send(self, data):
             sent_frames.append(data)
 
+    class _SignallingLock(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                lock_wait_entered.set()
+            return await super().acquire()
+
     app_g, _, _ = _make_app_and_ctx(AsyncMock())
     slv_g = SLVClient("ws://127.0.0.1:1/v2v/stream", {})
     slv_g._ws = _FakeWS()
+    slv_g._send_lock = _SignallingLock()
     app_g.slv = slv_g
     gen2_llm = asyncio.create_task(asyncio.sleep(10))
     async with slv_g._send_lock:
         t_gen1_abort = asyncio.create_task(app_g.abort_current_turn(reason="gen1_stale"))
-        await asyncio.sleep(0.01)
-        # Advance to gen 2 while gen 1 is blocked waiting for slv._send_lock!
+        await asyncio.wait_for(lock_wait_entered.wait(), timeout=2.0)
+        # Advance to gen 2 only after gen 1 is deterministically queued on _send_lock!
         app_g._turn_gen = 2
         app_g._llm_turn_task = gen2_llm
         app_g._state = ConvState.THINKING
@@ -577,6 +586,62 @@ async def test_abort_single_owner_bargein_turn_gen_and_error_reporting():
     app_d.slv = SLVClient("ws://127.0.0.1:1/v2v/stream", {})
     errs_d = await app_d.abort_current_turn(reason="dashboard")
     assert any("disconnected" in e for e in errs_d), errs_d
+
+    # (g) Default no-farewell exit_intent -> sleep (while playing!) emits ONLY 1 slv.abort()
+    calls_e: list[dict] = []
+    app_e, ctx_e, tok_e = _make_app_and_ctx(lambda **kw: (calls_e.append(kw), asyncio.sleep(0))[1])
+    app_e.audio.is_playing = True
+    app_e._sleep_task = None
+    app_e._barge_in_enabled = lambda: True
+    app_e._server_loop_enabled = lambda: False
+    app_e._is_exit_intent = lambda t: t == "退下"
+    app_e._is_stop_intent = lambda _t: False
+    app_e._get_exit_reply_text = lambda: ""
+    app_e._pending_asr_utterance_text = ""
+    app_e._llm_turn_task = asyncio.create_task(ctx_e.run_default_dialogue_turn("hi"))
+    await asyncio.wait_for(tok_e.wait(), timeout=2.0)
+    await app_e._dispatch_one(ASRFinal(text="退下", session_complete=False))
+    assert calls_e == [{}] and app_e._state == ConvState.SLEEPING
+
+    # (h) Major 2: partial text + RuntimeError("boom") + outer barge-in during response.close()
+    # emits ONLY ONE slv.abort(keep_asr=True) (no keep_asr=False race from except Exception)
+    calls_m2: list[dict] = []
+    m2_close_entered, m2_close_release = asyncio.Event(), asyncio.Event()
+
+    class _PartialThenBoomStream:
+        def __init__(self):
+            self._step = 0
+        def __aiter__(self):
+            return self
+        async def __anext__(self):
+            if self._step == 0:
+                self._step = 1
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content="半句", tool_calls=None), finish_reason=None)]
+                )
+            raise RuntimeError("boom")
+        async def close(self):
+            m2_close_entered.set()
+            await m2_close_release.wait()
+
+    app_m2, _, _ = _make_app_and_ctx(lambda **kw: (calls_m2.append(kw), asyncio.sleep(0))[1])
+    app_m2._state = ConvState.SPEAKING
+    app_m2._arm_bargein_eos_fallback = lambda: None
+    llm_m2 = OpenAICompatBackend("http://127.0.0.1:8000/v1", "EMPTY", "MiniCPM5-2B")
+    async def _create_m2(**kw):
+        return _PartialThenBoomStream()
+    llm_m2.client.chat.completions.create = _create_m2
+    ctx_m2 = ModeContext(
+        session=Session(), llm=llm_m2, slv=app_m2.slv,
+        audio=app_m2.audio, events=EventBus(), broadcast=app_m2._broadcast, config=app_m2.config,
+    )
+    app_m2._llm_turn_task = asyncio.create_task(ctx_m2.run_default_dialogue_turn("hi"))
+    await asyncio.wait_for(m2_close_entered.wait(), timeout=2.0)
+    barge_task = asyncio.create_task(app_m2._interrupt_current_turn_for_barge_in())
+    await asyncio.sleep(0.01)
+    m2_close_release.set()
+    await barge_task
+    assert calls_m2 == [{"keep_asr": True}]
 
 
 @pytest.mark.asyncio
