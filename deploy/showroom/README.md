@@ -2,7 +2,9 @@
 
 **首场正式部署方案**：**J4012 + 有线 Reachy Mini（形态 B2）+ 机械臂，仅动作模式（`dialogue_enabled: false`，不接任何 LLM）**。
 
-> **重要声卡约束（形态 B2）**：`reachy-mini-daemon` 的人脸追踪依赖其媒体管道（**不能**加 `--no-media`），会占用 Reachy 自带的摄像头与 USB 声卡。因此 `director` **必须使用独立的 USB 麦克风与扬声器**（如 reSpeaker XVF3800 麦阵 + 独立喇叭），并通过 `.env` 的 `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE` 固定设备。
+> **声卡接法（形态 B2）**：麦克风和喇叭只能由一个程序使用，二选一：
+> - **接法一（首场默认）：用 Reachy 自带的麦克风和喇叭。** `reachy-mini-daemon` 必须加 `--no-media`，把声卡让给 `director`。代价：没有人脸追踪，唤醒时不会转向说话的人，情绪动作不出声；看向机械臂和回正不受影响。
+> - **接法二：用独立的 USB 麦克风和喇叭。** daemon 不加 `--no-media`，保留人脸追踪，`director` 固定到独立声卡。
 >
 > RK3576（8 GB）备选模板与形态 A / B1 切换见文档后半部分（§4、§5）。
 
@@ -33,13 +35,12 @@
 1. **物理急停就位**：独立硬件急停开关接在机械臂 24 V 供电回路且触手可及；清空机械臂下方与运动包络内的所有杂物（断 24 V 时重力关节下坠，回零与过渡段无碰撞检测）。
 2. **连接机械臂从臂**：USB 串口接入 J4012，记录稳定路径 `/dev/serial/by-id/...`（不要用会漂移的 `/dev/ttyUSB*`）。
 3. **连接有线 Reachy Mini**：USB 接入 J4012，确认 USB 权限 udev 规则（`1a86:55d3` 与 `38fb:1001`，见官方 `pollen-robotics/reachy_mini` `docs/source/SDK/installation.md`）。
-4. **连接独立 USB 麦克风与扬声器（如 XVF3800）并在宿主机列出 ALSA 设备**：
+4. **在宿主机列出声卡**（接法一找 `Reachy Mini Audio`；接法二先接好独立 USB 麦克风与扬声器）：
    ```bash
    arecord -l
    aplay -l
    ```
-   > **为什么必须在 `.env` 中固定独立声卡，不能依赖 `auto`？**
-   > `reachy-mini-daemon` 开启人脸追踪时必须启用媒体管道（不能加 `--no-media`），会独占 Reachy Mini 自带的摄像头与 USB 声卡。若 `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE` 留在 `auto`，PortAudio 可能选中 Reachy 的声卡，导致 `Device or resource busy`、录音/播报打开失败或与 daemon 冲突。
+   > 录音和播放要选同一块声卡，它的回声消除才有参考信号。两项都要在 `.env` 中写明，不要长期使用 `auto`，以免选错设备或报 `Device or resource busy`。
 
 ### 第 2 步：创建并填写 `deploy/showroom/.env`（须在第一条 `docker compose` 命令之前完成）
 
@@ -55,9 +56,9 @@ cp deploy/showroom/.env.example deploy/showroom/.env
 - `OVS_AUTO_DOWNLOAD_ARTIFACTS=1`（**首次启动必须联网**以填充全新 `showroom-speech-models` 卷；离线预置见第 6 步）
 - `SLEEP_TIMEOUT_S=90`（建议设 `90`–`120` 秒，须长于最长动作总时长；详见 §6 安全须知）
 - `ARM_AZIMUTH_DEG=<Reachy 看向机械臂的方位角，度；正左负右：正值为 Reachy 左侧/逆时针，负值为 Reachy 右侧/顺时针，0 为正前方>`
-- `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE`：先按第 1 步记下设备名填入，待第 3 步构建完成后可在容器内用 `sounddevice` 进一步核实并固定。**格式注意**：优先填无空格的稳定子串（如 `AUDIO_INPUT_DEVICE=XVF3800`、`AUDIO_OUTPUT_DEVICE=XVF3800`）；若设备名含空格或括号，**务必加双引号**（如 `AUDIO_INPUT_DEVICE="reSpeaker XVF3800"`），否则第 7 步执行 `source deploy/showroom/.env` 会因 bash 语法报错。
+- `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE`：先按第 1 步记下设备名填入，待第 3 步构建完成后可在容器内用 `sounddevice` 进一步核实并固定。**格式注意**：设备名含空格或括号时**务必加双引号**（接法一两项都填 `"Reachy Mini Audio"`；接法二如 `XVF3800`），否则第 7 步执行 `source deploy/showroom/.env` 会因 bash 语法报错。
 
-### 第 3 步：在 J4012 上本地构建 `director` 镜像并核实 PortAudio 独立声卡名
+### 第 3 步：在 J4012 上本地构建 `director` 镜像并核实 PortAudio 声卡名
 
 仓库已发布镜像 `sensecraft-missionpack.seeed.cn/solution/ovs-agent:voiceagent-20260921-bargein.4` **不含** `showroom_director` 与按钮路由扩展点，且不存在预推送的 `ovs-agent:showroom-director` 远端镜像。`docker-compose.j4012.yml` 已为 `director` 配置好本地 `build:`（context 为仓库根目录，Dockerfile 为 `deploy/docker/Dockerfile.rk.agent`，纯 Debian arm64 + Python + PortAudio + torch-free `silero-vad` + `sherpa-onnx` KWS + `alsa-utils`，不含任何 RKNN/CUDA 依赖；注意 `agent/Dockerfile` 未安装 `silero-vad`，无法满足 `client_vad_backend: silero`）。
 
@@ -75,7 +76,7 @@ docker save ovs-agent:showroom-director | gzip -1 > ovs-agent-showroom-director.
 # 在目标 J4012 导入：
 gunzip -c ovs-agent-showroom-director.tar.gz | docker load
 ```
-构建完成后，列出容器内 PortAudio 识别到的完整设备名并核实回填至 `deploy/showroom/.env` 的 `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE`（如无空格子串 `XVF3800` 或带双引号的完整设备名 `"reSpeaker XVF3800"`，**勿选 Reachy 声卡**）：
+构建完成后，列出容器内 PortAudio 识别到的完整设备名并核实回填至 `deploy/showroom/.env` 的 `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE`（接法一应看到 `Reachy Mini Audio`，此时 daemon 不能占用声卡；接法二**勿选 Reachy 声卡**）：
 ```bash
 docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env \
   run --rm --no-deps director \
@@ -99,9 +100,10 @@ docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/sho
 
 ### 第 5 步：启动宿主机有线 `reachy-mini-daemon`（`:8000`）并唤醒电机（启动 `director` 前必做）
 
-1. **固定 Reachy 串口并在单独终端前台运行（避免误打开其它机械臂串口）**：启动前拔掉无关的 CH343 串口设备，确认 Reachy 的稳定串口路径 `/dev/serial/by-id/<reachy>`，并显式传入 `--serialport`（**不要依赖默认 `auto`**，默认会按 `1a86:55d3` 自动扫描，可能误打开其它 CH343 机械臂串口；同时**保持媒体管道开启，严禁加 `--no-media`**，且确认 `:8000` 未被占用）。**注意：`reachy-mini-daemon` 默认在前台阻塞运行，请保持该终端打开（或使用 `tmux`/systemd 托管），以下第 2、3 小步的 `curl` 命令请在另一个新终端执行**：
+1. **固定 Reachy 串口并在单独终端前台运行（避免误打开其它机械臂串口）**：启动前拔掉无关的 CH343 串口设备，确认 Reachy 的稳定串口路径 `/dev/serial/by-id/<reachy>`，并显式传入 `--serialport`（**不要依赖默认 `auto`**，默认会按 `1a86:55d3` 自动扫描，可能误打开其它 CH343 机械臂串口；接法一**必须加 `--no-media`**，接法二不加；并确认 `:8000` 未被占用）。**注意：`reachy-mini-daemon` 默认在前台阻塞运行，请保持该终端打开（或使用 `tmux`/systemd 托管），以下第 2、3 小步的 `curl` 命令请在另一个新终端执行**：
    ```bash
-   reachy-mini-daemon --serialport /dev/serial/by-id/<reachy>
+   # 接法一（用 Reachy 自带声卡）；接法二去掉 --no-media
+   reachy-mini-daemon --serialport /dev/serial/by-id/<reachy> --no-media
    ```
 2. **按官方顺序确认运行并唤醒电机**：
    1. 轮询 `GET /api/daemon/status` 直到 `"state": "running"`：

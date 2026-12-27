@@ -1,9 +1,10 @@
 # Showroom Mode B2 (First-Field Default): Wired Reachy Mini connected via USB
 # to the main control box (J4012 or RK3576) + Arm (:5000).
-# IMPORTANT (contract v1.4+ §8.5): reachy-mini-daemon face tracking requires its
-# media pipeline (cannot use --no-media) and occupies Reachy's built-in camera
-# and USB audio card. Director MUST use an independent USB mic/speaker (e.g.
-# XVF3800) pinned via AUDIO_INPUT_DEVICE / AUDIO_OUTPUT_DEVICE in .env.
+# Audio default: Reachy Mini's built-in mic array + speaker. Start
+# reachy-mini-daemon with --no-media so it releases the USB audio card; this
+# turns off face tracking and turning toward the speaker's voice.
+# Alternative: keep daemon media on and use an independent USB mic/speaker.
+# Pin AUDIO_INPUT_DEVICE / AUDIO_OUTPUT_DEVICE in .env either way.
 slv_url: "${OVS_SLV_URL:-ws://127.0.0.1:8621/v2v/stream}"
 
 slv_config:
@@ -40,13 +41,13 @@ llm_availability_enabled: false
 
 system_prompt: "${SYSTEM_PROMPT:-你是展厅语音助手。回答简短自然，一两句话即可，不要使用列表或Markdown。不要宣称你已经触发了机械臂动作。}"
 
-# Mode B2 audio separation: reachy-mini-daemon occupies Reachy's built-in USB
-# audio card when media/face-tracking is active. Pin director to an independent
-# USB mic/speaker (e.g. XVF3800) via AUDIO_INPUT_DEVICE / AUDIO_OUTPUT_DEVICE
-# in .env; leaving `auto` risks selecting Reachy's occupied audio device.
+# Mode B2 audio: input and output should be the same card so its echo
+# cancellation has a reference. See the header for the two supported wirings.
 audio_input_device: "${AUDIO_INPUT_DEVICE:-auto}"
 audio_output_device: "${AUDIO_OUTPUT_DEVICE:-auto}"
 mic_channels: auto
+# 1.0 = use the matched audio profile (no boost for unknown cards).
+mic_makeup_gain: "${MIC_MAKEUP_GAIN:-1.0}"
 mic_channel_select: auto
 audio_input_sample_rate: 16000
 audio_output_sample_rate: 24000
