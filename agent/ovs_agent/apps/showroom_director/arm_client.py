@@ -449,7 +449,7 @@ class ArmClient:
             )
         try:
             parsed = json.loads(buf.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             return ArmCatalogResponse(
                 ok=False,
                 http_status=status,

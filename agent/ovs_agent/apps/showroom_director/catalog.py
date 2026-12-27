@@ -16,12 +16,12 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict, defaultdict
-from contextvars import ContextVar
 from dataclasses import dataclass
 import logging
 import time
 from types import MappingProxyType
 from typing import Any, Iterable, Mapping
+import unicodedata
 
 from .arm_client import ArmClient, CATALOG_MAX_ACTIONS
 from .config import (
@@ -40,13 +40,11 @@ logger = logging.getLogger(__name__)
 MAX_NEGATED_STOP_PHRASES = 2000
 MAX_VALIDATION_ROUNDS = 64
 MAX_VALIDATION_SECONDS = 4.0
-
-# Seen-phrase history passed into worker-thread builds without changing the
-# long-standing build_catalog_snapshot(config, raw_data, *, wake_phrases)
-# call signature (contextvars are copied into asyncio.to_thread workers).
-_PENDING_SEEN_PHRASES: ContextVar[tuple[str, ...] | None] = ContextVar(
-    "showroom_catalog_seen_phrases", default=None
-)
+CATALOG_MAX_PHRASES = 10
+CATALOG_MAX_OBJECTS = 20
+CATALOG_MAX_PHRASE_CHARS = 32
+CATALOG_MAX_START_CHARS = 60
+CATALOG_MAX_REVISION_CHARS = 128
 
 
 class CatalogInvalidResponse(ValueError):
@@ -84,15 +82,97 @@ def _normalized_phrase_list(*sources: Iterable[Any] | None) -> list[str]:
     return list(ordered.keys())
 
 
+def _has_control_chars(text: str) -> bool:
+    return any(unicodedata.category(ch) == "Cc" for ch in text)
+
+
 def _catalog_item_phrases(items: Iterable[tuple[str, Any]]) -> list[str]:
-    """Extract phrase strings from raw catalog invocations (even if rejected)."""
+    """Extract only contract-compliant catalog phrases for stop history.
+
+    Historical stop phrases accept at most 10 compliant phrases per action
+    (1..32 chars after stripping, no control characters); rejected actions
+    therefore cannot grow the history beyond the cap.
+    """
     phrases: list[str] = []
     for _key, invocation in items:
-        if isinstance(invocation, Mapping):
-            raw_phrases = invocation.get("phrases")
-            if isinstance(raw_phrases, list):
-                phrases.extend(p for p in raw_phrases if isinstance(p, str))
+        if not isinstance(invocation, Mapping):
+            continue
+        raw_phrases = invocation.get("phrases")
+        if not isinstance(raw_phrases, list):
+            continue
+        taken = 0
+        for raw in raw_phrases:
+            if taken >= CATALOG_MAX_PHRASES:
+                break
+            if not isinstance(raw, str) or _has_control_chars(raw):
+                continue
+            stripped = raw.strip()
+            if not (1 <= len(stripped) <= CATALOG_MAX_PHRASE_CHARS):
+                continue
+            phrases.append(stripped)
+            taken += 1
     return phrases
+
+
+def _validate_catalog_invocation_limits(invocation: Mapping[str, Any]) -> None:
+    """Contract §10.1 field limits (catalog only; YAML parsing is unchanged)."""
+    raw_phrases = invocation.get("phrases")
+    if not isinstance(raw_phrases, list) or not raw_phrases:
+        raise ValueError("catalog.actions.phrases must be a non-empty list")
+    if len(raw_phrases) > CATALOG_MAX_PHRASES:
+        raise ValueError(
+            f"catalog.actions.phrases has too many items "
+            f"({len(raw_phrases)} > {CATALOG_MAX_PHRASES})"
+        )
+    for idx, raw in enumerate(raw_phrases):
+        if not isinstance(raw, str):
+            raise ValueError(f"catalog.actions.phrases[{idx}] must be a string")
+        if _has_control_chars(raw):
+            raise ValueError(
+                f"catalog.actions.phrases[{idx}] must not contain control characters"
+            )
+        stripped = raw.strip()
+        if not (1 <= len(stripped) <= CATALOG_MAX_PHRASE_CHARS):
+            raise ValueError(
+                f"catalog.actions.phrases[{idx}] length must be 1.."
+                f"{CATALOG_MAX_PHRASE_CHARS} after stripping; got {len(stripped)}"
+            )
+
+    raw_objects = invocation.get("objects", [])
+    if raw_objects is None:
+        raw_objects = []
+    if not isinstance(raw_objects, list):
+        raise ValueError("catalog.actions.objects must be a list")
+    if len(raw_objects) > CATALOG_MAX_OBJECTS:
+        raise ValueError(
+            f"catalog.actions.objects has too many items "
+            f"({len(raw_objects)} > {CATALOG_MAX_OBJECTS})"
+        )
+    for idx, raw in enumerate(raw_objects):
+        if not isinstance(raw, str):
+            raise ValueError(f"catalog.actions.objects[{idx}] must be a string")
+        if _has_control_chars(raw):
+            raise ValueError(
+                f"catalog.actions.objects[{idx}] must not contain control characters"
+            )
+        stripped = raw.strip()
+        if not (1 <= len(stripped) <= CATALOG_MAX_PHRASE_CHARS):
+            raise ValueError(
+                f"catalog.actions.objects[{idx}] length must be 1.."
+                f"{CATALOG_MAX_PHRASE_CHARS} after stripping; got {len(stripped)}"
+            )
+
+    raw_start = invocation.get("start")
+    if not isinstance(raw_start, str):
+        raise ValueError("catalog.actions.start must be a non-empty string")
+    if _has_control_chars(raw_start):
+        raise ValueError("catalog.actions.start must not contain control characters")
+    stripped_start = raw_start.strip()
+    if not (1 <= len(stripped_start) <= CATALOG_MAX_START_CHARS):
+        raise ValueError(
+            f"catalog.actions.start length must be 1..{CATALOG_MAX_START_CHARS} "
+            f"after stripping; got {len(stripped_start)}"
+        )
 
 
 def build_yaml_snapshot(
@@ -124,7 +204,13 @@ def _parse_catalog_envelope(data: Any) -> tuple[str, list[tuple[str, Any]]]:
     if not isinstance(data, dict):
         raise CatalogInvalidResponse("response must be a JSON object")
     revision = data.get("revision")
-    if not isinstance(revision, str) or not revision.strip():
+    if (
+        not isinstance(revision, str)
+        or not revision.strip()
+        or len(revision) > CATALOG_MAX_REVISION_CHARS
+        or '"' in revision
+        or _has_control_chars(revision)
+    ):
         raise CatalogInvalidResponse("missing or invalid revision")
     raw_actions = data.get("actions")
     if not isinstance(raw_actions, list):
@@ -374,6 +460,7 @@ def _compute_spoken_rejections(
                         f"from action {other_key!r} (self-trigger risk)"
                     )
         for slice_kind, fragment in iter_spoken_fragments(cfg.start):
+            _check_budget(deadline)
             decision = router.route(fragment)
             if decision.kind in (RouteKind.STOP, RouteKind.ACTION):
                 reasons[key].append(
@@ -395,6 +482,7 @@ def _compute_spoken_rejections(
         if not relevant_present:
             continue
         for slice_kind, fragment in iter_spoken_fragments(spoken_text):
+            _check_budget(deadline)
             decision = router.route(fragment)
             if decision.kind == RouteKind.ACTION and decision.action_key:
                 if decision.action_key in candidates:
@@ -456,6 +544,7 @@ def build_catalog_snapshot(
             rejected[key] = "invocation must be an object or null"
             continue
         try:
+            _validate_catalog_invocation_limits(invocation)
             candidates[key] = parse_action_config(key, invocation, path="catalog.actions")
         except ValueError as exc:
             rejected[key] = str(exc)
@@ -465,10 +554,8 @@ def build_catalog_snapshot(
     yaml_phrases = [p for cfg in config.actions.values() for p in cfg.phrases]
     catalog_phrases = _catalog_item_phrases(items)
     candidate_phrases = [p for cfg in candidates.values() for p in cfg.phrases]
-    context_seen = _PENDING_SEEN_PHRASES.get() or ()
     neg_stop_phrases = _normalized_phrase_list(
         seen_phrases,
-        context_seen,
         yaml_phrases,
         catalog_phrases,
         candidate_phrases,
@@ -537,6 +624,7 @@ def build_catalog_snapshot(
     warnings: list[str] = []
     for field_path, spoken_text in spoken_text_entries(accepted, config.replies):
         for slice_kind, fragment in iter_spoken_fragments(spoken_text):
+            _check_budget(deadline)
             decision = router.route(fragment)
             if decision.kind == RouteKind.STOP:
                 kind = (
@@ -559,6 +647,17 @@ def build_catalog_snapshot(
         rejected=tuple(sorted(rejected.items())),
         warnings=tuple(warnings),
     )
+
+
+def _task_is_cancelling(task: Any) -> bool:
+    """Task.cancelling() exists on Python >=3.11; tolerate 3.10."""
+    cancelling = getattr(task, "cancelling", None)
+    if callable(cancelling):
+        try:
+            return bool(cancelling())
+        except Exception:
+            return False
+    return bool(getattr(task, "_must_cancel", False))
 
 
 class CatalogSync:
@@ -627,6 +726,9 @@ class CatalogSync:
                     excess -= 1
             for phrase in evict:
                 del merged[phrase]
+        # Hard cap guarantee even if protected phrases alone exceed the limit.
+        while len(merged) > MAX_NEGATED_STOP_PHRASES:
+            del merged[next(iter(merged))]
         return merged
 
     def status(self) -> dict[str, Any]:
@@ -647,6 +749,7 @@ class CatalogSync:
             "rejected": [
                 {"key": key, "reason": reason} for key, reason in snap.rejected
             ],
+            "warnings": list(snap.warnings),
         }
 
     # ── sync ────────────────────────────────────────────────────────
@@ -748,28 +851,25 @@ class CatalogSync:
                 merged_seen = self._merge_seen_phrases(
                     catalog_phrases, protected=catalog_phrases
                 )
-                seen_token = _PENDING_SEEN_PHRASES.set(tuple(merged_seen.keys()))
                 try:
-                    try:
-                        new_snapshot = await asyncio.to_thread(
-                            build_catalog_snapshot,
-                            self.config,
-                            resp.data,
-                            wake_phrases=self._wake_phrases,
-                        )
-                    except CatalogValidationBudgetExceeded as exc:
-                        return self._record_failure(
-                            "validation_budget", str(exc), resp.http_status
-                        )
-                    except CatalogInvalidResponse as exc:
-                        return self._record_failure(
-                            "invalid_response", str(exc), resp.http_status
-                        )
-                finally:
-                    _PENDING_SEEN_PHRASES.reset(seen_token)
+                    new_snapshot = await asyncio.to_thread(
+                        build_catalog_snapshot,
+                        self.config,
+                        resp.data,
+                        wake_phrases=self._wake_phrases,
+                        seen_phrases=list(merged_seen.keys()),
+                    )
+                except CatalogValidationBudgetExceeded as exc:
+                    return self._record_failure(
+                        "validation_budget", str(exc), resp.http_status
+                    )
+                except CatalogInvalidResponse as exc:
+                    return self._record_failure(
+                        "invalid_response", str(exc), resp.http_status
+                    )
                 # A build that finished after cancellation/stop must NOT apply.
                 current_task = asyncio.current_task()
-                if current_task is not None and current_task.cancelling():
+                if current_task is not None and _task_is_cancelling(current_task):
                     raise asyncio.CancelledError
                 stop_event = self._stop_event
                 if stop_event is not None and stop_event.is_set():

@@ -475,10 +475,16 @@ class ShowroomRouter:
         all_norm_phrases: list[str] = []
         for key, cfg in actions.items():
             pairs = tuple((p, normalize_phrase(p)) for p in cfg.phrases if normalize_phrase(p))
-            objs = tuple(normalize_phrase(o) for o in getattr(cfg, "objects", ()) if normalize_phrase(o))
             self._actions[key] = pairs
-            self._action_objects[key] = objs
             norm_phrases = [np for _, np in pairs]
+            if not norm_phrases:
+                # Button-only action (or phrases that normalize away): never
+                # compile empty-matching action regexes, but keep it in the
+                # action map for button triggering.
+                self._action_objects[key] = ()
+                continue
+            objs = tuple(normalize_phrase(o) for o in getattr(cfg, "objects", ()) if normalize_phrase(o))
+            self._action_objects[key] = objs
             all_norm_phrases.extend(norm_phrases)
 
             clause = _build_action_clause_pattern(norm_phrases, objs)

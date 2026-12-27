@@ -117,8 +117,13 @@ class FakeCatalogArmServer:
         return web.json_response({"state": "standby"}, status=200)
 
 
-def _invocation(phrases: list[str], start: str = "好的，请欣赏。") -> dict[str, Any]:
-    return {"phrases": phrases, "objects": [], "start": start}
+def _invocation(
+    phrases: list[str],
+    start: str = "好的，请欣赏。",
+    *,
+    objects: list[str] | None = None,
+) -> dict[str, Any]:
+    return {"phrases": phrases, "objects": list(objects) if objects is not None else [], "start": start}
 
 
 def _catalog(revision: str, *entries: tuple[str, Any]) -> dict[str, Any]:
@@ -602,6 +607,14 @@ async def test_catalog_bad_data_keeps_last_valid_stop_immediate_and_logs_quiet(
                         {"code": "UNAUTHORIZED", "message": "no"}, status=401
                     ),
                 ),
+                (
+                    "deep_json",
+                    lambda r: web.Response(
+                        status=200,
+                        text="[" * 5000 + "]" * 5000,
+                        content_type="application/json",
+                    ),
+                ),
                 ("timeout", _timeout_handler),
                 ("disconnect", _disconnect_handler),
             ]
@@ -932,6 +945,7 @@ async def test_catalog_status_endpoint_auth_and_fields(
                     assert body["last_sync_age_s"] is None
                     assert [a["key"] for a in body["active"]] == ["dance", "lift"]
                     assert body["rejected"] == []
+                    assert body["warnings"] == []
 
                 arm.catalog_payload = _catalog(
                     "rev-http",
@@ -951,6 +965,7 @@ async def test_catalog_status_endpoint_auth_and_fields(
                     assert body["active"][0]["start"] == "好的，请欣赏。"
                     rejected = {item["key"]: item["reason"] for item in body["rejected"]}
                     assert "bad" in rejected and "STOP" in rejected["bad"]
+                    assert body["warnings"] == []
         finally:
             await dashboard.stop()
             await app.catalog_sync.stop()
@@ -1558,6 +1573,9 @@ async def test_catalog_history_fixed_reply_scenario_B_keeps_dance(
             assert len(spoken_warnings) == 1
             assert "请不要靠近机械臂" in spoken_warnings[0].getMessage()
             assert "不要靠近机械臂" in spoken_warnings[0].getMessage()
+            status_warnings = app.catalog_sync.status()["warnings"]
+            assert len(status_warnings) == 1
+            assert "请不要靠近机械臂" in status_warnings[0]
 
             records.clear()
             arm.catalog_payload = _catalog("b3", dance)
@@ -1749,4 +1767,330 @@ async def test_catalog_own_phrase_stop_via_history_rejects_only_itself(
             assert [list(r.actions) for r in results] == [["wave"], ["wave"]]
             assert dict(results[0].rejected) == dict(results[1].rejected)
         finally:
+            await app.showroom_service.close()
+
+# ── Review fixes: button-only router, contract limits, warnings field ────
+
+
+@pytest.mark.asyncio
+async def test_catalog_button_only_actions_do_not_slow_routing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with FakeCatalogArmServer() as arm:
+        app = await _make_app(monkeypatch, arm.base_url, catalog_sync=True)
+        dashboard = next(p for p in app.plugins if isinstance(p, DebugDashboardPlugin))
+        dashboard._port = 0
+        await dashboard.start()
+        dash_port = dashboard._site._server.sockets[0].getsockname()[1]
+        base = f"http://127.0.0.1:{dash_port}"
+        try:
+            arm.catalog_payload = _catalog(
+                "btn",
+                ("dance", None),
+                ("lift", None),
+                ("ghost_a", None),
+                ("ghost_b", None),
+                ("ghost_c", None),
+            )
+            assert await app.catalog_sync.sync_once() is True
+            assert list(app.catalog_sync.current().actions) == [
+                "dance",
+                "ghost_a",
+                "ghost_b",
+                "ghost_c",
+                "lift",
+            ]
+            active_by_key = {
+                a["key"]: a for a in app.catalog_sync.status()["active"]
+            }
+            for ghost in ("ghost_a", "ghost_b", "ghost_c"):
+                assert active_by_key[ghost]["phrases"] == []
+
+            router = app.showroom_router
+            for word in ("来", "嗯", "请", "给我"):
+                text = word * 60 + "跳舞举起来不"
+                t0 = time.perf_counter()
+                decision = router.route(text)
+                elapsed = time.perf_counter() - t0
+                assert elapsed < 0.05, (word, elapsed)
+                assert decision.kind != ShowroomRouteKind.ACTION
+
+            # Button endpoint still triggers the phrase-less action.
+            async with aiohttp.ClientSession() as http:
+                async with http.post(
+                    f"{base}/api/showroom/action",
+                    json={"action": "ghost_a"},
+                    headers={"Authorization": f"Bearer {CONTROL_KEY}"},
+                ) as r:
+                    assert r.status == 202
+                    body = await r.json()
+                    assert body["started"] is True
+                    assert body["action"] == "ghost_a"
+            assert arm.triggers[-1]["action"] == "ghost_a"
+        finally:
+            await dashboard.stop()
+            await app.showroom_service.close()
+
+
+def test_router_skips_empty_normalized_phrases_and_objects() -> None:
+    from ovs_agent.apps.showroom_director.config import ActionConfig
+    from ovs_agent.apps.showroom_director.router import ShowroomRouter
+
+    router = ShowroomRouter(
+        {
+            "dance": ActionConfig(key="dance", phrases=("跳个舞", "跳舞"), start="好。"),
+            "lift": ActionConfig(key="lift", phrases=("举起来", "抬起来"), start="好。"),
+            "ghost": ActionConfig(key="ghost", phrases=(), start="", objects=()),
+            "emptyish": ActionConfig(
+                key="emptyish",
+                phrases=("", "。", "  "),
+                start="",
+                objects=("", " ", "！"),
+            ),
+        }
+    )
+    for word in ("来", "嗯", "请", "给我"):
+        text = word * 60 + "跳舞举起来不"
+        t0 = time.perf_counter()
+        decision = router.route(text)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.05, (word, elapsed)
+        assert decision.kind != ShowroomRouteKind.ACTION
+    assert router.route("跳个舞").action_key == "dance"
+    assert router.route("举起来").action_key == "lift"
+    assert router.route("").kind == ShowroomRouteKind.EMPTY
+
+
+@pytest.mark.asyncio
+async def test_catalog_bad_revision_rejected_then_server_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with FakeCatalogArmServer() as arm:
+        app = await _make_app(monkeypatch, arm.base_url, catalog_sync=True)
+        try:
+            # First sync with a malformed revision: keep YAML snapshot.
+            arm.catalog_payload = _catalog(
+                "bad\nrev", ("wave", _invocation(["挥挥手"], "好的，请欣赏。"))
+            )
+            assert await app.catalog_sync.sync_once() is False
+            assert app.catalog_sync.status()["source"] == "yaml"
+            assert app.catalog_sync.status()["revision"] is None
+
+            # Good revision applies.
+            arm.catalog_payload = _catalog(
+                "good-1", ("wave", _invocation(["挥挥手"], "好的，请欣赏。"))
+            )
+            assert await app.catalog_sync.sync_once() is True
+            assert app.catalog_sync.status()["revision"] == "good-1"
+            old_snapshot = app.catalog_sync.current()
+
+            for bad_revision in ('bad"rev', "r" * 129, "rev\x00x", "rev\tx"):
+                arm.catalog_payload = _catalog(
+                    bad_revision,
+                    ("wave", _invocation(["挥挥手"], "不应生效。")),
+                )
+                assert await app.catalog_sync.sync_once() is False, bad_revision
+                assert app.catalog_sync.current() is old_snapshot
+                assert app.catalog_sync.status()["revision"] == "good-1"
+                assert app.catalog_sync.status()["last_sync_ok"] is False
+
+            # Server recovers -> automatic sync succeeds with safe ETag usage.
+            arm.catalog_payload = _catalog(
+                "good-2", ("wave", _invocation(["挥挥手"], "新开场。"))
+            )
+            assert await app.catalog_sync.sync_once() is True
+            assert app.catalog_sync.status()["revision"] == "good-2"
+            assert app.catalog_sync.status()["last_sync_ok"] is True
+            assert app.catalog_sync.current().actions["wave"].start == "新开场。"
+            assert arm.catalog_headers[-1].get("If-None-Match") == '"good-1"'
+        finally:
+            await app.showroom_service.close()
+
+
+def test_catalog_field_limits_reject_only_bad_actions_and_keep_yaml() -> None:
+    from ovs_agent.apps.showroom_director.config import parse_showroom_config
+
+    def _base() -> dict[str, Any]:
+        return {
+            "arm": {
+                "base_url": "http://127.0.0.1:5000",
+                "token_env": "REBOT_TRIGGER_TOKEN",
+                "catalog_sync": True,
+            },
+            "actions": {"dance": {"phrases": ["跳个舞"], "start": "好，看我跳。"}},
+            "stop_phrases": ["别跳了"],
+            "replies": {
+                "ARM_BUSY": "机械臂正忙。",
+                "ARM_IN_TELEOP": "机械臂正在遥操作。",
+                "ARM_OFFLINE": "机械臂离线。",
+                "ARM_ESTOP": "机械臂已锁定。",
+                "unknown": "机械臂暂时没有开始。",
+            },
+            "reachy": {"enabled": False},
+        }
+
+    config = parse_showroom_config(_base(), env={"REBOT_TRIGGER_TOKEN": "tok"})
+    good = ("wave", _invocation(["挥挥手"], "好的，请欣赏。"))
+    bad_entries = [
+        (
+            "too_many_phrases",
+            _invocation([f"动作{i}号" for i in range(11)], "好的。"),
+        ),
+        ("phrase_too_long", _invocation(["长" * 33], "好的。")),
+        ("phrase_control", _invocation(["挥\n手"], "好的。")),
+        (
+            "too_many_objects",
+            _invocation(["点点头"], "好的。", objects=[f"对象{i}" for i in range(21)]),
+        ),
+        (
+            "object_too_long",
+            _invocation(["点点头"], "好的。", objects=["物" * 33]),
+        ),
+        (
+            "object_control",
+            _invocation(["点点头"], "好的。", objects=["物\t件"]),
+        ),
+        ("start_too_long", _invocation(["点点脚"], "好" * 61)),
+        ("start_control", _invocation(["点点脚"], "好的\n。")),
+        ("huge_start", _invocation(["点点手"], "好" * 5000)),
+    ]
+    payload = {
+        "revision": "r-limits",
+        "actions": [
+            {"key": k, "invocation": inv}
+            for k, inv in [good, *bad_entries]
+        ],
+    }
+    t0 = time.perf_counter()
+    snap = catalog_module.build_catalog_snapshot(config, payload)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5
+    assert list(snap.actions) == ["wave"]
+    rejected = dict(snap.rejected)
+    assert "too many items" in rejected["too_many_phrases"]
+    assert "1..32" in rejected["phrase_too_long"]
+    assert "control" in rejected["phrase_control"]
+    assert "too many items" in rejected["too_many_objects"]
+    assert "1..32" in rejected["object_too_long"]
+    assert "control" in rejected["object_control"]
+    assert "1..60" in rejected["start_too_long"]
+    assert "control" in rejected["start_control"]
+    assert "1..60" in rejected["huge_start"]
+    assert set(rejected) == {key for key, _ in bad_entries}
+
+    # YAML behavior is unchanged: no catalog-only length/count limits.
+    yaml_raw = _base()
+    yaml_raw["actions"]["longyaml"] = {
+        "phrases": ["长" * 33],
+        "start": "好" * 61,
+    }
+    parsed_yaml = parse_showroom_config(
+        yaml_raw, env={"REBOT_TRIGGER_TOKEN": "tok"}
+    )
+    assert parsed_yaml.actions["longyaml"].start == "好" * 61
+
+
+@pytest.mark.asyncio
+async def test_catalog_history_only_compliant_max_10_per_action_and_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections import OrderedDict as _OrderedDict
+
+    async with FakeCatalogArmServer() as arm:
+        app = await _make_app(monkeypatch, arm.base_url, catalog_sync=True)
+        try:
+            sync = app.catalog_sync
+            # Pre-fill history to the 2000 cap (keeping the YAML phrases), then
+            # ingest a rejected action carrying 2600 compliant phrases.
+            initial = list(sync._seen_phrases)
+            filler = [f"历史{i:04d}" for i in range(2000 - len(initial))]
+            sync._seen_phrases = _OrderedDict(
+                (p, None) for p in [*initial, *filler]
+            )
+            huge_phrases = [f"口令{i:04d}" for i in range(2600)]
+            arm.catalog_payload = _catalog(
+                "huge",
+                ("wave", _invocation(["挥挥手"], "好的，请欣赏。")),
+                ("too_many", _invocation(huge_phrases, "好的。")),
+            )
+            assert await sync.sync_once() is True
+            snap = sync.current()
+            assert list(snap.actions) == ["wave"]
+            assert "too_many" in dict(snap.rejected)
+
+            history = sync._seen_phrases
+            assert len(history) <= catalog_module.MAX_NEGATED_STOP_PHRASES
+            assert len(history) == catalog_module.MAX_NEGATED_STOP_PHRASES
+            # Only the first 10 compliant phrases enter history.
+            assert "口令0000" in history
+            assert "口令0009" in history
+            assert "口令0010" not in history
+            assert "口令2599" not in history
+            assert app.showroom_router.route("不要口令0000").kind == ShowroomRouteKind.STOP
+            assert app.showroom_router.route("不要口令0010").kind != ShowroomRouteKind.STOP
+            # Oldest unprotected history evicted; YAML preserved.
+            assert "历史0000" not in history
+            assert "跳个舞" in history
+        finally:
+            await app.showroom_service.close()
+
+
+def test_iter_spoken_fragments_is_generator_and_router_compat_helper() -> None:
+    import types
+
+    from ovs_agent.apps.showroom_director.config import iter_spoken_fragments
+
+    gen = iter_spoken_fragments("ab")
+    assert isinstance(gen, types.GeneratorType)
+    assert list(gen) == [
+        ("prefix", "a"),
+        ("prefix", "ab"),
+        ("suffix", "b"),
+    ]
+
+    class _LegacyTask:
+        _must_cancel = True
+
+    assert catalog_module._task_is_cancelling(_LegacyTask()) is True
+
+@pytest.mark.asyncio
+async def test_catalog_deep_json_recursion_classified_invalid_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with FakeCatalogArmServer() as arm:
+        app = await _make_app(monkeypatch, arm.base_url, catalog_sync=True)
+        records: list[logging.LogRecord] = []
+
+        class _Collect(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                records.append(record)
+
+        pkg_logger = logging.getLogger("ovs_agent.apps.showroom_director")
+        handler = _Collect()
+        old_level = pkg_logger.level
+        pkg_logger.addHandler(handler)
+        pkg_logger.setLevel(logging.INFO)
+        try:
+            arm.catalog_handler = lambda r: web.Response(
+                status=200,
+                text="[" * 5000 + "]" * 5000,
+                content_type="application/json",
+            )
+            records.clear()
+            assert await app.catalog_sync.sync_once() is False
+            messages = [r.getMessage() for r in records]
+            assert any("invalid_json" in m for m in messages)
+            assert not any("internal_error" in m for m in messages)
+            assert app.catalog_sync.status()["source"] == "yaml"
+            assert app.catalog_sync.status()["revision"] is None
+
+            arm.catalog_handler = None
+            arm.catalog_payload = _catalog(
+                "after-deep", ("wave", _invocation(["挥挥手"], "好的，请欣赏。"))
+            )
+            assert await app.catalog_sync.sync_once() is True
+            assert app.catalog_sync.status()["revision"] == "after-deep"
+        finally:
+            pkg_logger.removeHandler(handler)
+            pkg_logger.setLevel(old_level)
             await app.showroom_service.close()

@@ -254,16 +254,6 @@ class ShowroomDirectorApp(MultiModeApp):
             self.arm_client,
             wake_phrases=wake_phrases,
         )
-        # When constructed inside a running event loop (embedding/tests), start
-        # catalog polling right away so sync does not depend on app.run().
-        # The CLI constructs the app before asyncio.run(), so run() still starts it.
-        if self.showroom_config.arm.catalog_sync:
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
-                pass
-            else:
-                self.catalog_sync.start()
         self.showroom_service = ShowroomService(
             self.showroom_config,
             self.arm_client,
@@ -303,6 +293,19 @@ class ShowroomDirectorApp(MultiModeApp):
                     cooldown_s=float(wake.get("cooldown_s", 2.0)),
                 )
             )
+
+        # Start catalog polling only after every construction step succeeded
+        # (avoids leaking a task when construction fails partway).
+        # When constructed inside a running event loop (embedding/tests), start
+        # polling right away; the CLI constructs the app before asyncio.run(),
+        # so run() still starts it later.
+        if self.showroom_config.arm.catalog_sync:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                self.catalog_sync.start()
 
     @property
     def showroom_router(self) -> Any:

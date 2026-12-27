@@ -6,7 +6,7 @@ import math
 import os
 import re
 from dataclasses import dataclass, field, fields as dataclass_fields
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 from urllib.parse import urlsplit
 
 ACTION_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
@@ -423,14 +423,13 @@ def spoken_text_entries(
     return entries
 
 
-def iter_spoken_fragments(text: str) -> list[tuple[str, str]]:
-    """All non-empty prefixes (incl. full text) and suffixes (excl. full text)."""
+def iter_spoken_fragments(text: str) -> Iterator[tuple[str, str]]:
+    """Yield all non-empty prefixes (incl. full text) then suffixes (excl. full)."""
     text_len = len(text)
-    return [
-        ("prefix", text[:i]) for i in range(1, text_len + 1)
-    ] + [
-        ("suffix", text[i:]) for i in range(1, text_len)
-    ]
+    for i in range(1, text_len + 1):
+        yield ("prefix", text[:i])
+    for i in range(1, text_len):
+        yield ("suffix", text[i:])
 
 
 def parse_showroom_config(
