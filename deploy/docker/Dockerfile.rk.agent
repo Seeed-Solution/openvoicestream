@@ -133,7 +133,7 @@ RUN python3 -c "\
 from pathlib import Path; \
 from ovs_agent.kws import PhraseCompiler, SherpaKwsBackend; \
 p = Path('/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20'); \
-c = PhraseCompiler(tokens=str(p/'tokens.txt'), lexicon=str(p/'en.phone')).compile(['你好小智', 'Hey Seeed']); \
+c = PhraseCompiler(tokens=str(p/'tokens.txt'), lexicon=str(p/'en.phone')).compile(['HELLO ROBOT', '你好小智']); \
 b = SherpaKwsBackend({'tokens': str(p/'tokens.txt'), 'encoder': str(p/'encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx'), 'decoder': str(p/'decoder-epoch-13-avg-2-chunk-8-left-64.onnx'), 'joiner': str(p/'joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx'), 'num_threads': 1}); \
 s = b.create_stream(c); \
 assert s is not None; \
