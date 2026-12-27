@@ -64,6 +64,12 @@ async def _close_response_shielded(
                 await asyncio.shield(close_task)
             except asyncio.CancelledError:
                 cancelled = True
+        if not close_task.cancelled():
+            close_exc = close_task.exception()
+            if close_exc is not None:
+                logger.debug(
+                    "LLM stream response.close() failed: %r", close_exc
+                )
     except Exception:  # pragma: no cover - best effort
         logger.debug("LLM stream response.close() failed", exc_info=True)
     if cancelled and not preserve_active_exc:
