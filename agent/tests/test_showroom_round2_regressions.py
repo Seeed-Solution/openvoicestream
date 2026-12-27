@@ -515,7 +515,7 @@ async def test_M2_6_stop_failed_alert_single_complete_under_real_playback_timing
         arm.stop_handler = _always_fail
         app = _make_mode_b2_app(monkeypatch, arm.base_url)
 
-        alert_text = app.showroom_config.replies.stop_failed
+        alert_text = app.showroom_config.reply_text("stop_failed", utterance="停下")
         events: list[tuple[str, float]] = []
         alert_started_at: float | None = None
         alert_aborted_after_start = False
@@ -601,7 +601,7 @@ async def test_M2_6_stop_failed_alert_hung_abort_fallback_within_3s_and_late_fin
 
         arm.stop_handler = _always_fail
         app = _make_mode_b2_app(monkeypatch, arm.base_url)
-        alert_text = app.showroom_config.replies.stop_failed
+        alert_text = app.showroom_config.reply_text("stop_failed", utterance="停下")
         alert_spoken_ev = asyncio.Event()
         alert_aborted = False
 
@@ -783,7 +783,7 @@ async def test_M3_8_normal_command_does_not_cut_off_playing_stop_failed_alert(
 
         arm.stop_handler = _fail_stop
         app = _make_mode_b2_app(monkeypatch, arm.base_url)
-        alert_text = app.showroom_config.replies.stop_failed
+        alert_text = app.showroom_config.reply_text("stop_failed", utterance="停下")
         alert_aborted = False
 
         async def _abort_hook() -> None:

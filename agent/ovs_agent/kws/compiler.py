@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import tempfile
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
+
+_ASCII_LOWER_RE = re.compile(r"[a-z]+")
 
 
 @dataclass(frozen=True)
@@ -60,20 +63,11 @@ class PhraseCompiler:
 
     def compile(self, phrases: Sequence[str]) -> CompiledKeywords:
         normalised = self.normalise(phrases)
+        compiled_lines: list[str] = []
         with tempfile.TemporaryDirectory(prefix="ovs-kws-") as tmp:
             os.chmod(tmp, 0o700)
             raw_path = Path(tmp) / "keywords.raw.txt"
             out_path = Path(tmp) / "keywords.txt"
-            # Preserve a display label after @.  text2token compiles only the
-            # phrase side and sherpa returns the label on a match.
-            raw_path.write_text(
-                # sherpa requires the @ display label to be one token; the
-                # phrase being compiled may still contain normal word spaces.
-                "".join(f"{phrase} @{phrase.replace(' ', '_')}\n" for phrase in normalised),
-                encoding="utf-8",
-            )
-            os.chmod(raw_path, 0o600)
-            out_path.touch(mode=0o600)
             argv = [
                 self.cli,
                 "text2token",
@@ -86,22 +80,42 @@ class PhraseCompiler:
                 str(raw_path),
                 str(out_path),
             ]
-            try:
-                proc = subprocess.run(
-                    argv,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=self.timeout_s,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise TimeoutError(
-                    f"wake phrase compilation timed out after {self.timeout_s:.1f}s"
-                ) from exc
-            if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout or "unknown error").strip()
-                raise ValueError(f"wake phrase compilation failed: {detail}")
-            keywords = out_path.read_text(encoding="utf-8").strip()
-            if not keywords:
-                raise ValueError("wake phrase compiler produced no supported tokens")
-            return CompiledKeywords(normalised, keywords + "\n")
+            # Compile one phrase at a time so:
+            #  1) a single bad phrase can never be silently dropped or shift
+            #     another phrase's @label (sherpa-onnx-cli drops failed lines),
+            #  2) error messages identify the exact offending phrase.
+            # Uppercase ASCII runs for lexicon lookup (en.phone is uppercase)
+            # while preserving the caller's display label after @.
+            for phrase in normalised:
+                lookup = _ASCII_LOWER_RE.sub(lambda m: m.group(0).upper(), phrase)
+                label = phrase.replace(" ", "_")
+                raw_path.write_text(f"{lookup} @{label}\n", encoding="utf-8")
+                os.chmod(raw_path, 0o600)
+                if out_path.exists():
+                    out_path.unlink()
+                out_path.touch(mode=0o600)
+                try:
+                    proc = subprocess.run(
+                        argv,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=self.timeout_s,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise TimeoutError(
+                        f"wake phrase compilation timed out after {self.timeout_s:.1f}s "
+                        f"for {phrase!r}"
+                    ) from exc
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or "unknown error").strip()
+                    raise ValueError(
+                        f"wake phrase compilation failed for {phrase!r}: {detail}"
+                    )
+                line = out_path.read_text(encoding="utf-8").strip()
+                if not line:
+                    raise ValueError(
+                        f"wake phrase compiler produced no supported tokens for {phrase!r}"
+                    )
+                compiled_lines.append(line)
+        return CompiledKeywords(normalised, "\n".join(compiled_lines) + "\n")

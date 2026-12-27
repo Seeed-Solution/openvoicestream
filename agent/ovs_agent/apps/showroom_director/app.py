@@ -184,9 +184,14 @@ class ShowroomDirectorApp(MultiModeApp):
         phrases = wake.get("phrases") or []
         if isinstance(phrases, str):
             phrases = [phrases]
-        phrases = _load_persisted_phrases(wake, list(phrases)) if kws_enabled else list(phrases)
+        phrases = [str(p).strip() for p in phrases if str(p).strip()]
+        phrases = _load_persisted_phrases(wake, phrases) if kws_enabled else phrases
         if kws_enabled:
-            existing = list(getattr(config, "wake_phrases", []) or [])
+            existing = [
+                str(p).strip()
+                for p in (getattr(config, "wake_phrases", []) or [])
+                if str(p).strip()
+            ]
             config.wake_phrases = list(dict.fromkeys([*phrases, *existing]))
 
         self.showroom_config: ShowroomConfig = parse_showroom_config(

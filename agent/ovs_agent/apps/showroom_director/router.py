@@ -159,8 +159,94 @@ _STOP_SUBSTRINGS = (
 
 # English word-boundary stop check runs on pre-normalized lowercase text BEFORE
 # spaces/punctuation are stripped so "please stop" matches while "nonstop" /
-# "stopwatch" do NOT.
-_EN_STOP_WORD_RE = re.compile(r"(?<![a-z0-9])(?:stop|halt)(?![a-z0-9])")
+# "stopwatch" / "waiter" do NOT.
+_EN_STOP_WORD_RE = re.compile(
+    r"(?<![a-z0-9])(?:stop|halt|freeze|cancel|quit|abort|enough|wait|hold\s+on|no\s+more)(?![a-z0-9])"
+)
+
+_CURLY_APOSTROPHE_TRANS = str.maketrans({
+    "\u2019": "'",
+    "\u2018": "'",
+    "\u02bc": "'",
+    "\uff07": "'",
+})
+_EN_PUNCT_TO_SPACE_RE = re.compile(r"[^a-z0-9'\u4e00-\u9fff]+")
+_MULTI_SPACE_RE = re.compile(r"\s+")
+_HAS_ASCII_LETTER_RE = re.compile(r"[a-z]")
+
+_EN_OPENERS = (
+    "go ahead and",
+    "go ahead",
+    "please",
+    "kindly",
+    "okay",
+    "ok",
+    "alright",
+    "now",
+    "hey",
+)
+_EN_MODALS = (
+    "could you please",
+    "would you please",
+    "can you please",
+    "will you please",
+    "could you",
+    "would you",
+    "can you",
+    "will you",
+)
+_EN_VERBS = (
+    "perform a",
+    "perform the",
+    "perform",
+    "show me a",
+    "show me the",
+    "show us a",
+    "show us the",
+    "show me",
+    "show us",
+    "do a",
+    "do the",
+    "do",
+    "start a",
+    "start the",
+    "start",
+)
+_EN_CONNECTORS = (
+    "and then",
+    "after that",
+    "and",
+    "then",
+    "plus",
+    "or",
+)
+_EN_NEG_PREFIX_PATTERN = (
+    r"(?:(?:can|could|would|will|do)\s+you(?:\s+please)?\s+not"
+    r"|do\s+not|don'?t|dont|never|please\s+not|just\s+not)"
+)
+_EN_NEG_FILLER = (
+    r"(?:please|ever|really|even|you|it|the|my|our|this|that|arm|robot|do|start|try|go|keep|be|to|a|an)"
+)
+
+
+def _normalize_en_surface(text: str) -> str:
+    """Lowercase, fold curly apostrophes to ASCII ', turn punctuation into single spaces."""
+    if not text:
+        return ""
+    s = text.strip().lower().translate(_CURLY_APOSTROPHE_TRANS)
+    s = _EN_PUNCT_TO_SPACE_RE.sub(" ", s)
+    s = _MULTI_SPACE_RE.sub(" ", s).strip()
+    return s
+
+
+def _en_phrase_to_pattern(en_phrase: str) -> str:
+    parts = [re.escape(tok) for tok in en_phrase.split() if tok]
+    if not parts:
+        return ""
+    body = r"\s+".join(parts)
+    prefix = r"(?<![a-z0-9])" if parts[0][0].isalnum() and parts[0][0].isascii() else ""
+    suffix = r"(?![a-z0-9])" if parts[-1][-1].isalnum() and parts[-1][-1].isascii() else ""
+    return f"{prefix}{body}{suffix}"
 
 # Negation markers that, when followed by a configured action phrase, route to STOP.
 _NEG_ACTION_PREFIX_ALTS = (
@@ -402,6 +488,10 @@ _POLITE_SUFFIX_ALT = _alt(_POLITE_REQUEST_SUFFIXES)
 _SOFT_SUFFIX_ALT = _alt(_SOFT_SUFFIXES)
 _Q_TAIL_ALT = _alt(_QUESTION_TAIL_PARTICLES)
 _CONNECTOR_ALT = _alt(_MULTI_ACTION_CONNECTORS)
+_EN_OPENER_ALT = _alt(_EN_OPENERS)
+_EN_MODAL_ALT = _alt(_EN_MODALS)
+_EN_VERB_ALT = _alt(_EN_VERBS)
+_EN_CONNECTOR_ALT = _alt(_EN_CONNECTORS)
 
 # Lightweight diagnostic hints for logging why a non-matching sentence wasn't triggered.
 _LOG_REASON_QUESTION = ("吗", "么", "为什么", "为啥", "怎么", "多久", "多高", "多重", "会不会", "是不是")
@@ -449,6 +539,12 @@ def _phrase_present(norm_text: str, norm_phrase: str) -> bool:
     return norm_phrase in norm_text
 
 
+def _phrase_present_en(en_text: str, en_phrase: str) -> bool:
+    if not en_text or not en_phrase:
+        return False
+    return re.search(_en_phrase_to_pattern(en_phrase), en_text) is not None
+
+
 def _build_action_clause_pattern(phrases: Iterable[str], objects: Iterable[str]) -> str:
     phrase_alt = _alt(phrases)
     obj_list = [o for o in objects if o]
@@ -467,14 +563,24 @@ class ShowroomRouter:
         negated_stop_phrases: Iterable[str] = (),
     ) -> None:
         self._actions: dict[str, tuple[tuple[str, str], ...]] = {}
+        self._action_en_phrases: dict[str, tuple[tuple[str, str], ...]] = {}
         self._action_objects: dict[str, tuple[str, ...]] = {}
         self._single_action_regexes: dict[str, re.Pattern[str]] = {}
+        self._en_action_regexes: dict[str, re.Pattern[str]] = {}
         self._action_clause_patterns: dict[str, str] = {}
+        self._en_clause_patterns: dict[str, str] = {}
 
         all_norm_phrases: list[str] = []
+        all_en_neg_patterns: list[str] = []
         for key, cfg in actions.items():
             pairs = tuple((p, normalize_phrase(p)) for p in cfg.phrases if normalize_phrase(p))
             self._actions[key] = pairs
+            en_pairs = tuple(
+                (p, _normalize_en_surface(p))
+                for p in cfg.phrases
+                if _normalize_en_surface(p)
+            )
+            self._action_en_phrases[key] = en_pairs
             norm_phrases = [np for _, np in pairs]
             if not norm_phrases:
                 # Button-only action (or phrases that normalize away): never
@@ -488,6 +594,28 @@ class ShowroomRouter:
 
             clause = _build_action_clause_pattern(norm_phrases, objs)
             self._action_clause_patterns[key] = clause
+
+            # English / code-switching full-sentence whitelist regex (space-delimited, linear):
+            en_pats = []
+            for _raw_p, en_p in en_pairs:
+                pat = _en_phrase_to_pattern(en_p)
+                if pat:
+                    en_pats.append(pat)
+                    all_en_neg_patterns.append(pat)
+            if en_pats:
+                en_phrase_alt = "|".join(sorted(set(en_pats), key=len, reverse=True))
+                en_clause = rf"(?:(?:{_EN_VERB_ALT})\s+)?(?:{en_phrase_alt})"
+                self._en_clause_patterns[key] = en_clause
+                self._en_action_regexes[key] = re.compile(
+                    rf"^(?:(?:{_EN_OPENER_ALT})\s+){{0,3}}"
+                    rf"(?:(?:{_EN_MODAL_ALT})\s+)?"
+                    rf"(?:(?:please|kindly)\s+){{0,2}}"
+                    rf"(?:{en_clause})"
+                    rf"(?:\s+(?:for me|for us))?"
+                    rf"(?:\s+(?:now|right now|again|once|once more))?"
+                    rf"(?:\s+please)?"
+                    rf"(?:\s+(?:now|right now))?$"
+                )
 
             # Full-sentence whitelist regex for single action:
             #   opener* + (uncond_modal | q_modal | bare_neng | plain_subj)? + opener* + beneficiary* + clause + soft* + (polite_suffix | q_tail)? + soft*
@@ -522,6 +650,27 @@ class ShowroomRouter:
         else:
             self._neg_action_re = None
 
+        # English negation + any configured or historical action phrase -> STOP.
+        # Handles "don't dance", "do not dance", "never dance", "no dance",
+        # "please don't lift it up", "can you not dance", and "don't 跳舞".
+        for p in negated_stop_phrases:
+            en_p = _normalize_en_surface(p)
+            if en_p and len(normalize_phrase(p)) >= 2:
+                pat = _en_phrase_to_pattern(en_p)
+                if pat:
+                    all_en_neg_patterns.append(pat)
+        if all_en_neg_patterns:
+            en_neg_phrase_alt = "|".join(sorted(set(all_en_neg_patterns), key=len, reverse=True))
+            en_neg_nolead_alt = en_neg_phrase_alt.replace(r"(?<![a-z0-9])", "")
+            # Separate "no <phrase>" (requires space after "no" so "now"/"not" never match)
+            # and "don't<phrase>" (allows missing space on unspaced ASR joins like "don'tdance").
+            self._en_neg_action_re: re.Pattern[str] | None = re.compile(
+                rf"(?:(?<![a-z0-9])(?:{_EN_NEG_PREFIX_PATTERN}|no)(?:\s+{_EN_NEG_FILLER}){{0,5}}\s+(?:{en_neg_phrase_alt})"
+                rf"|(?<![a-z0-9])(?:don'?t|dont)(?:{en_neg_nolead_alt}))"
+            )
+        else:
+            self._en_neg_action_re = None
+
         # Multi-action command regex: parses commands joining >=2 action clauses.
         if len(self._action_clause_patterns) >= 2:
             any_clause = "|".join(f"(?:{c})" for c in self._action_clause_patterns.values())
@@ -538,6 +687,22 @@ class ShowroomRouter:
             )
         else:
             self._multi_action_re = None
+
+        if len(self._en_clause_patterns) >= 2:
+            any_en_clause = "|".join(f"(?:{c})" for c in self._en_clause_patterns.values())
+            self._en_multi_action_re: re.Pattern[str] | None = re.compile(
+                rf"^(?:(?:{_EN_OPENER_ALT})\s+){{0,3}}"
+                rf"(?:(?:{_EN_MODAL_ALT})\s+)?"
+                rf"(?:(?:please|kindly)\s+){{0,2}}"
+                rf"(?:{any_en_clause})"
+                rf"(?:\s+(?:{_EN_CONNECTOR_ALT})\s+(?:{any_en_clause})){{1,5}}"
+                rf"(?:\s+(?:for me|for us))?"
+                rf"(?:\s+(?:now|right now|again|once|once more))?"
+                rf"(?:\s+please)?"
+                rf"(?:\s+(?:now|right now))?$"
+            )
+        else:
+            self._en_multi_action_re = None
 
         self._custom_stop_phrases: tuple[str, ...] = tuple(
             sorted(
@@ -576,16 +741,23 @@ class ShowroomRouter:
                     break
         return s
 
-    def _match_stop(self, norm: str, raw_remainder: str = "") -> str | None:
+    def _match_stop(self, norm: str, raw_remainder: str = "", en_text: str = "") -> str | None:
         if not norm:
             return None
 
+        eff_en = en_text or _normalize_en_surface(raw_remainder)
+
         # 0. English word-boundary match on pre-normalized lowercase text so
-        #    "please stop" matches while "nonstop" / "stopwatch" do NOT.
-        if raw_remainder:
-            m_en = _EN_STOP_WORD_RE.search(raw_remainder.lower())
+        #    "please stop" / "hold on" / "no more" match while "nonstop" /
+        #    "stopwatch" / "waiter" do NOT.
+        if eff_en and _HAS_ASCII_LETTER_RE.search(eff_en):
+            m_en = _EN_STOP_WORD_RE.search(eff_en)
             if m_en is not None:
                 return m_en.group(0)
+            if self._en_neg_action_re is not None:
+                m_en_neg = self._en_neg_action_re.search(eff_en)
+                if m_en_neg is not None:
+                    return m_en_neg.group(0)
 
         # 0.5 Emergency "won't stop" cues ("怎么还不停", "它不停", "怎么停不下来",
         #     "机械臂停不下来了") checked BEFORE stripping non-stop compounds.
@@ -619,7 +791,7 @@ class ShowroomRouter:
             if sp in cleaned:
                 return sp
 
-        # 4. Negation + any configured action phrase ("不要跳舞", "别举起来", ...) -> STOP
+        # 4. Negation + any configured action phrase ("不要跳舞", "别举起来", "不要 dance", ...) -> STOP
         if self._neg_action_re is not None:
             m = self._neg_action_re.search(cleaned)
             if m is not None:
@@ -644,6 +816,8 @@ class ShowroomRouter:
         remainder = self._strip_wake_prefixes(raw_text or "")
         has_question_mark = ("?" in remainder) or ("？" in remainder)
         norm = normalize_phrase(remainder)
+        en_text = _normalize_en_surface(remainder)
+        has_ascii = bool(_HAS_ASCII_LETTER_RE.search(en_text))
 
         if not norm:
             return RouteDecision(
@@ -654,7 +828,7 @@ class ShowroomRouter:
             )
 
         # 1. Permissive STOP check (safety-first: runs before action matching!)
-        stop_hit = self._match_stop(norm, raw_remainder=remainder)
+        stop_hit = self._match_stop(norm, raw_remainder=remainder, en_text=en_text)
         if stop_hit is not None:
             return RouteDecision(
                 kind=RouteKind.STOP,
@@ -667,10 +841,18 @@ class ShowroomRouter:
         # Identify which actions' phrases appear anywhere in the sentence (for ambiguity/logging).
         mentioned_actions: list[tuple[str, str]] = []
         for action_key, phrase_pairs in self._actions.items():
+            hit: str | None = None
             for raw_p, norm_p in phrase_pairs:
                 if _phrase_present(norm, norm_p):
-                    mentioned_actions.append((action_key, raw_p))
+                    hit = raw_p
                     break
+            if hit is None and has_ascii:
+                for raw_p, en_p in self._action_en_phrases.get(action_key, ()):
+                    if _phrase_present_en(en_text, en_p):
+                        hit = raw_p
+                        break
+            if hit is not None:
+                mentioned_actions.append((action_key, hit))
 
         if not mentioned_actions:
             return RouteDecision(
@@ -682,7 +864,13 @@ class ShowroomRouter:
 
         # 2. Multi-action ambiguity check (whitelist multi-action command mentioning >=2 actions)
         if len(mentioned_actions) >= 2:
-            if self._multi_action_re is not None and self._multi_action_re.match(norm):
+            zh_amb = self._multi_action_re is not None and self._multi_action_re.match(norm)
+            en_amb = (
+                has_ascii
+                and self._en_multi_action_re is not None
+                and self._en_multi_action_re.match(en_text)
+            )
+            if zh_amb or en_amb:
                 return RouteDecision(
                     kind=RouteKind.AMBIGUOUS,
                     raw_text=raw_text,
@@ -700,6 +888,18 @@ class ShowroomRouter:
 
         # 3. Single-action STRICT whitelist full-sentence match (zero leftover chars!)
         action_key, matched_phrase = mentioned_actions[0]
+        if has_ascii:
+            en_re = self._en_action_regexes.get(action_key)
+            if en_re is not None and en_re.match(en_text) is not None:
+                return RouteDecision(
+                    kind=RouteKind.ACTION,
+                    raw_text=raw_text,
+                    normalized=norm,
+                    action_key=action_key,
+                    action_keys=(action_key,),
+                    matched_phrase=matched_phrase,
+                    reason="action_whitelist_matched",
+                )
         m = self._single_action_regexes[action_key].match(norm)
         if m is not None:
             has_uncond_modal = bool(m.group("uncond_modal"))

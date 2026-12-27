@@ -69,7 +69,16 @@ _PUNCT_AND_SPACE_RE = re.compile(
 )
 
 _SHOWROOM_KEYS = frozenset(
-    {"arm", "actions", "stop_phrases", "replies", "reachy", "dialogue_enabled"}
+    {
+        "arm",
+        "actions",
+        "stop_phrases",
+        "replies",
+        "replies_zh",
+        "primary_language",
+        "reachy",
+        "dialogue_enabled",
+    }
 )
 _ARM_KEYS = frozenset(
     {
@@ -111,6 +120,8 @@ _ALL_REPLY_KEYS = _REQUIRED_REPLY_KEYS | frozenset(
     }
 )
 
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
 DEFAULT_REPLIES: dict[str, str] = {
     "ARM_FAULT": "机械臂出现故障，请现场工作人员检查。",
     "UNKNOWN_ACTION": "我现在还不会这个动作。",
@@ -123,6 +134,33 @@ DEFAULT_REPLIES: dict[str, str] = {
     "action_only_hint": "想看表演，请照着提示牌上的话跟我说。",
     "stop_failed": "机械臂没有响应，请马上按下现场红色紧急按钮。",
 }
+
+DEFAULT_REPLIES_ZH: dict[str, str] = dict(DEFAULT_REPLIES)
+
+DEFAULT_REPLIES_EN: dict[str, str] = {
+    "ARM_BUSY": "The arm is busy right now. Please try again shortly.",
+    "ARM_IN_TELEOP": "The arm is in teleoperation mode. Switch back to standby first.",
+    "ARM_OFFLINE": "The arm is offline right now and cannot run demos.",
+    "ARM_ESTOP": "The arm is locked. Please have staff check safety before unlocking.",
+    "ARM_FAULT": "The arm reported a fault. Please have staff inspect it.",
+    "UNKNOWN_ACTION": "That demo is unavailable right now.",
+    "REQUEST_ID_CONFLICT": "There was a request conflict. Please say that again.",
+    "auth_error": "The arm is unavailable right now.",
+    "timeout": "The arm did not respond in time. I cannot confirm whether it began. Please try again later.",
+    "stopped": "Okay, ending that motion now.",
+    "ambiguous": "You mentioned multiple demos at once. Tell me which one to run first.",
+    "llm_unavailable": "Chat is unavailable right now, though you can still ask for an arm demo.",
+    "action_only_hint": "To see a demo, try one of the phrases on the sign.",
+    "unknown": "The arm did not begin that motion. Please try again later.",
+    "stop_failed": "The arm did not respond. Please press the red physical emergency button right away.",
+}
+
+
+def detect_reply_language(text: str | None, fallback: str = "en") -> str:
+    """Return 'zh' if *text* contains CJK ideographs, 'en' if non-empty Latin, else *fallback*."""
+    if text and text.strip():
+        return "zh" if _CJK_CHAR_RE.search(text) else "en"
+    return "zh" if (fallback or "").strip().lower().startswith("zh") else "en"
 
 
 def normalize_phrase(text: str) -> str:
@@ -255,6 +293,13 @@ class RepliesConfig:
         return mapping.get(code, self.unknown)
 
 
+    def _has_cjk(self) -> bool:
+        return any(
+            _CJK_CHAR_RE.search(getattr(self, f.name))
+            for f in dataclass_fields(self)
+        )
+
+
 @dataclass(frozen=True)
 class ShowroomConfig:
     arm: ArmConfig
@@ -263,6 +308,28 @@ class ShowroomConfig:
     replies: RepliesConfig
     reachy: ReachyConfig
     dialogue_enabled: bool = False
+    primary_language: str = "en"
+    replies_zh: RepliesConfig | None = None
+
+    def replies_for_utterance(self, utterance: str | None = None) -> RepliesConfig:
+        """Select English or Chinese reply bundle from the utterance (or primary_language)."""
+        lang = detect_reply_language(utterance, fallback=self.primary_language)
+        if lang == "zh":
+            if self.replies_zh is not None:
+                return self.replies_zh
+            if self.replies._has_cjk():
+                return self.replies
+            return RepliesConfig(**DEFAULT_REPLIES_ZH)
+        # lang == "en"
+        if self.replies_zh is None and self.replies._has_cjk() and utterance and utterance.strip():
+            return RepliesConfig(**DEFAULT_REPLIES_EN)
+        return self.replies
+
+    def reply_text(self, key: str, *, utterance: str | None = None) -> str:
+        return getattr(self.replies_for_utterance(utterance), key)
+
+    def error_reply(self, code: str | None, *, utterance: str | None = None) -> str:
+        return self.replies_for_utterance(utterance).for_error_code(code)
 
 
 def validate_runtime_guards(config: Any, *, env: Mapping[str, str] | None = None) -> None:
@@ -407,10 +474,11 @@ def parse_action_config(
 def spoken_text_entries(
     actions: Mapping[str, ActionConfig],
     replies_cfg: RepliesConfig,
+    replies_zh_cfg: RepliesConfig | None = None,
     *,
     path: str = "metadata.showroom.actions",
 ) -> list[tuple[str, str]]:
-    """All fixed spoken texts (action start lines + every reply, incl. defaults)."""
+    """All fixed spoken texts (action start lines + every reply in EN/ZH, incl. defaults)."""
     entries: list[tuple[str, str]] = [
         (f"{path}.{a_key}.start", a_cfg.start) for a_key, a_cfg in actions.items()
     ]
@@ -418,6 +486,11 @@ def spoken_text_entries(
         entries.append(
             (f"metadata.showroom.replies.{reply_field.name}", getattr(replies_cfg, reply_field.name))
         )
+    if replies_zh_cfg is not None:
+        for reply_field in dataclass_fields(RepliesConfig):
+            entries.append(
+                (f"metadata.showroom.replies_zh.{reply_field.name}", getattr(replies_zh_cfg, reply_field.name))
+            )
     return entries
 
 
@@ -555,34 +628,56 @@ def parse_showroom_config(
         seen_stop.add(norm)
         stop_phrases.append(sp.strip())
 
-    # ── replies ──
-    raw_replies = raw_showroom.get("replies")
-    if not isinstance(raw_replies, Mapping):
-        raise ValueError("metadata.showroom.replies must be a mapping")
-    _reject_unknown_keys(raw_replies, _ALL_REPLY_KEYS, "metadata.showroom.replies")
-    missing_replies = sorted(_REQUIRED_REPLY_KEYS - set(raw_replies.keys()))
-    if missing_replies:
+    # ── primary_language ──
+    raw_primary_lang = raw_showroom.get("primary_language", "en")
+    if not isinstance(raw_primary_lang, str) or raw_primary_lang.strip().lower() not in ("en", "zh"):
         raise ValueError(
-            f"metadata.showroom.replies missing required key(s): {', '.join(missing_replies)}"
+            f"metadata.showroom.primary_language must be 'en' or 'zh'; got {raw_primary_lang!r}"
         )
-    reply_kwargs: dict[str, str] = {}
-    for k, v in raw_replies.items():
-        if not isinstance(v, str) or not v.strip():
-            raise ValueError(f"metadata.showroom.replies.{k} must be a non-empty string")
-        reply_kwargs[k] = v.strip()
-    replies_cfg = RepliesConfig(**reply_kwargs)
+    primary_language = raw_primary_lang.strip().lower()
+
+    # ── replies ──
+    def _parse_replies_block(raw_block: Any, path_name: str, defaults: dict[str, str]) -> RepliesConfig:
+        if not isinstance(raw_block, Mapping):
+            raise ValueError(f"{path_name} must be a mapping")
+        _reject_unknown_keys(raw_block, _ALL_REPLY_KEYS, path_name)
+        missing_keys = sorted(_REQUIRED_REPLY_KEYS - set(raw_block.keys()))
+        if missing_keys:
+            raise ValueError(
+                f"{path_name} missing required key(s): {', '.join(missing_keys)}"
+            )
+        kwargs: dict[str, str] = {}
+        for k, v in raw_block.items():
+            if not isinstance(v, str) or not v.strip():
+                raise ValueError(f"{path_name}.{k} must be a non-empty string")
+            kwargs[k] = v.strip()
+        for k, dv in defaults.items():
+            kwargs.setdefault(k, dv)
+        return RepliesConfig(**kwargs)
+
+    raw_replies = raw_showroom.get("replies")
+    raw_replies_zh = raw_showroom.get("replies_zh")
+    has_zh_in_replies = isinstance(raw_replies, Mapping) and any(
+        isinstance(v, str) and _CJK_CHAR_RE.search(v) for v in raw_replies.values()
+    )
+    replies_defaults = DEFAULT_REPLIES_ZH if has_zh_in_replies else DEFAULT_REPLIES_EN
+    replies_cfg = _parse_replies_block(raw_replies, "metadata.showroom.replies", replies_defaults)
+    replies_zh_cfg: RepliesConfig | None = None
+    if raw_replies_zh is not None:
+        replies_zh_cfg = _parse_replies_block(
+            raw_replies_zh, "metadata.showroom.replies_zh", DEFAULT_REPLIES_ZH
+        )
 
     # ── anti-self-trigger validation (contract v1.4+ §8.2 / B08b + echo safety) ──
     # No spoken fixed text (action start lines, action_only_hint, or any reply
-    # including defaults) may contain any configured action phrase OR have ANY
-    # prefix or suffix that routes to STOP or ACTION after custom stop_phrases
-    # and action phrases take effect.
+    # including defaults in both EN and ZH) may contain any configured action phrase
+    # OR have ANY prefix or suffix that routes to STOP or ACTION.
     action_phrase_norms: list[tuple[str, str, str]] = [
         (a_key, raw_p, normalize_phrase(raw_p))
         for a_key, a_cfg in actions.items()
         for raw_p in a_cfg.phrases
     ]
-    spoken_entries = spoken_text_entries(actions, replies_cfg)
+    spoken_entries = spoken_text_entries(actions, replies_cfg, replies_zh_cfg)
     for field_path, spoken_text in spoken_entries:
         norm_spoken = normalize_phrase(spoken_text)
         for a_key, raw_p, norm_p in action_phrase_norms:
@@ -659,6 +754,8 @@ def parse_showroom_config(
         replies=replies_cfg,
         reachy=reachy_cfg,
         dialogue_enabled=dialogue_enabled,
+        primary_language=primary_language,
+        replies_zh=replies_zh_cfg,
     )
 
 
@@ -667,9 +764,12 @@ __all__ = [
     "ActionConfig",
     "ArmConfig",
     "DEFAULT_REPLIES",
+    "DEFAULT_REPLIES_EN",
+    "DEFAULT_REPLIES_ZH",
     "ReachyConfig",
     "RepliesConfig",
     "ShowroomConfig",
+    "detect_reply_language",
     "is_loopback_host",
     "iter_spoken_fragments",
     "normalize_phrase",

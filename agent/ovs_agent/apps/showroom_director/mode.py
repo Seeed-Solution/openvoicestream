@@ -94,8 +94,9 @@ class ShowroomMode(AppMode):
             cfg is not None and not str(getattr(cfg, "llm_base_url", "") or "").strip()
         ):
             logger.info("LLM not configured; speaking fixed showroom fallback")
-            self.service.record_spoken_text(self.config.replies.llm_unavailable)
-            await ctx.speak(self.config.replies.llm_unavailable)
+            fallback_text = self.config.reply_text("llm_unavailable", utterance=text)
+            self.service.record_spoken_text(fallback_text)
+            await ctx.speak(fallback_text)
             return
 
         try:
@@ -104,8 +105,9 @@ class ShowroomMode(AppMode):
             raise
         except (LLMUnavailable, LLMTimeoutError) as exc:
             logger.warning("LLM unavailable during showroom chat (%s); speaking fallback", exc)
-            self.service.record_spoken_text(self.config.replies.llm_unavailable)
-            await ctx.speak(self.config.replies.llm_unavailable)
+            fallback_text = self.config.reply_text("llm_unavailable", utterance=text)
+            self.service.record_spoken_text(fallback_text)
+            await ctx.speak(fallback_text)
         except Exception as exc:
             # Any network/API/client error from the LLM backend degrades cleanly
             # to the fixed fallback line without breaking arm control.
@@ -114,8 +116,9 @@ class ShowroomMode(AppMode):
                 type(exc).__name__,
                 exc,
             )
-            self.service.record_spoken_text(self.config.replies.llm_unavailable)
-            await ctx.speak(self.config.replies.llm_unavailable)
+            fallback_text = self.config.reply_text("llm_unavailable", utterance=text)
+            self.service.record_spoken_text(fallback_text)
+            await ctx.speak(fallback_text)
 
     async def on_user_utterance(self, ctx: ModeContext, text: str) -> None:
         snapshot = self._current_snapshot()
@@ -154,8 +157,9 @@ class ShowroomMode(AppMode):
             return
 
         if decision.kind == RouteKind.AMBIGUOUS:
-            self.service.record_spoken_text(self.config.replies.ambiguous)
-            await ctx.speak(self.config.replies.ambiguous)
+            ambiguous_text = self.config.reply_text("ambiguous", utterance=text)
+            self.service.record_spoken_text(ambiguous_text)
+            await ctx.speak(ambiguous_text)
             return
 
         if decision.kind == RouteKind.ACTION and decision.action_key is not None:
@@ -165,6 +169,7 @@ class ShowroomMode(AppMode):
                 ctx=ctx,
                 speak=True,
                 snapshot=snapshot,
+                utterance=text,
             )
             if not res.spoken_text:
                 self._restore_idle_if_silent()
@@ -176,8 +181,9 @@ class ShowroomMode(AppMode):
         if not self.config.dialogue_enabled:
             if not self._hint_spoken_this_wake:
                 self._hint_spoken_this_wake = True
-                self.service.record_spoken_text(self.config.replies.action_only_hint)
-                await ctx.speak(self.config.replies.action_only_hint)
+                hint_text = self.config.reply_text("action_only_hint", utterance=text)
+                self.service.record_spoken_text(hint_text)
+                await ctx.speak(hint_text)
             else:
                 logger.info("action-only mode: hint already spoken this wake; staying silent")
                 self._restore_idle_if_silent()

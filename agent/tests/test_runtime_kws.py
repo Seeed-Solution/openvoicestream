@@ -61,6 +61,33 @@ def test_phrase_compiler_bounds_runtime_input():
         PhraseCompiler.normalise([f"wake {index}" for index in range(9)])
 
 
+def test_phrase_compiler_uppercases_english_and_rejects_partial_failure(monkeypatch):
+    seen_inputs = []
+
+    def fake_run(argv, **kwargs):
+        raw, output = argv[-2:]
+        text = open(raw, encoding="utf-8").read().strip()
+        seen_inputs.append(text)
+        phrase_part, label_part = text.split(" @", 1)
+        if phrase_part == "HEY REACHY":
+            open(output, "w", encoding="utf-8").write("")
+        else:
+            open(output, "w", encoding="utf-8").write(f"TOK_{phrase_part} @{label_part}\n")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    compiler = PhraseCompiler(tokens="t", lexicon="l")
+
+    # Mixed-case English compiles via uppercase lookup while preserving display label.
+    ok = compiler.compile(["Hello Robot", "你好小智"])
+    assert seen_inputs == ["HELLO ROBOT @Hello_Robot", "你好小智 @你好小智"]
+    assert ok.keywords == "TOK_HELLO ROBOT @Hello_Robot\nTOK_你好小智 @你好小智\n"
+
+    # Partial failure raises ValueError naming the exact offending phrase (no silent drop / label shift).
+    with pytest.raises(ValueError, match="HEY REACHY"):
+        compiler.compile(["HELLO ROBOT", "HEY REACHY"])
+
+
 class FakeSpotter:
     loads = 0
 

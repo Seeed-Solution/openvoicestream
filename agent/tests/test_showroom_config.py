@@ -320,6 +320,36 @@ def test_B08b_anti_self_trigger_rejects_action_phrases_in_spoken_texts() -> None
     assert parsed.actions["lift"].start == "好，看我的。"
     assert parsed.replies.action_only_hint == "想看表演，请照着提示牌上的话跟我说。"
 
+    # 8. Bilingual EN + ZH anti-self-trigger checks (both replies and replies_zh checked)
+    def _set_bilingual(r):
+        r["replies"] = {
+            "ARM_BUSY": "The arm is busy right now. Please try again shortly.",
+            "ARM_IN_TELEOP": "The arm is in teleoperation mode. Switch back to standby first.",
+            "ARM_OFFLINE": "The arm is offline right now and cannot run demos.",
+            "ARM_ESTOP": "The arm is locked. Please have staff check safety before unlocking.",
+            "unknown": "The arm did not begin that motion. Please try again later.",
+        }
+        r["replies_zh"] = {
+            "ARM_BUSY": "机械臂正在忙，请稍等一下。",
+            "ARM_IN_TELEOP": "机械臂正在遥操作模式中，请先切回待机。",
+            "ARM_OFFLINE": "机械臂目前离线，暂时无法演示。",
+            "ARM_ESTOP": "机械臂已锁定，请工作人员现场确认安全后再解除。",
+            "unknown": "机械臂暂时没有开始动作，请稍后再试。",
+        }
+        r["actions"]["dance"]["start"] = "Watch me go."
+        r["actions"]["lift"]["start"] = "Here we go."
+
+    def _en_collide(r):
+        _set_bilingual(r)
+        r["actions"]["wave"] = {"phrases": ["standby"], "start": "Look here."}
+
+    def _zh_collide(r):
+        _set_bilingual(r)
+        r["actions"]["wave"] = {"phrases": ["待机"], "start": "Look here."}
+
+    _mutate_and_expect_error(_en_collide, match="self-trigger")
+    _mutate_and_expect_error(_zh_collide, match="self-trigger")
+
 
 def test_B16_non_loopback_bind_requires_control_api_key() -> None:
     """B16 & L1 (config guard): 非回环与回环监听均必须配置非空有效 OVS_CONTROL_API_KEY。"""
@@ -406,8 +436,17 @@ def test_B22_all_scenario_configs_construct_app(
     assert (app.reachy_plugin is not None) is expect_reachy
     assert app.modes.get("showroom") is not None
     assert app.tool_registry.list_openai_tools() == []
-    assert app.showroom_config.actions["lift"].start == "好，看我的。"
-    assert app.showroom_config.replies.action_only_hint == "想看表演，请照着提示牌上的话跟我说。"
+    assert app.showroom_config.actions["lift"].start == "Here we go."
+    assert app.showroom_config.replies.action_only_hint == "To see a demo, try one of the phrases on the sign."
+    assert app.showroom_config.replies_zh is not None
+    assert app.showroom_config.replies_zh.action_only_hint == "想看表演，请照着提示牌上的话跟我说。"
+    assert app.showroom_config.reply_text("ARM_BUSY", utterance="please dance") == app.showroom_config.replies.ARM_BUSY
+    assert app.showroom_config.reply_text("ARM_BUSY", utterance="跳舞") == app.showroom_config.replies_zh.ARM_BUSY
+    assert app.showroom_config.reply_text("stop_failed", utterance=None) == app.showroom_config.replies.stop_failed
+    assert "red physical emergency button" in app.showroom_config.replies.stop_failed.lower()
+    assert app.config.slv_config["asr_language"] == "auto"
+    assert app.config.slv_config["tts_language"] == "auto"
+    assert app.config.metadata["wakeword"]["phrases"] == ["HELLO ROBOT", "你好小智"]
     assert isinstance(app.config.sleep_timeout_s, float)
     assert app.config.sleep_timeout_s == pytest.approx(90.0)
 

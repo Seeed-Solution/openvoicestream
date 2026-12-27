@@ -306,6 +306,7 @@ def _compute_independent_rejections(
     candidates: Mapping[str, ActionConfig],
     *,
     replies_cfg: Any,
+    replies_zh_cfg: Any = None,
     deadline: float,
 ) -> dict[str, list[str]]:
     """Per-action checks with no dependence on other actions' routing."""
@@ -324,7 +325,7 @@ def _compute_independent_rejections(
                 )
 
     # Fixed replies must not contain any candidate action phrase (reject phrase owner only).
-    for field_path, spoken_text in spoken_text_entries({}, replies_cfg):
+    for field_path, spoken_text in spoken_text_entries({}, replies_cfg, replies_zh_cfg):
         _check_budget(deadline)
         norm_spoken = normalize_phrase(spoken_text)
         for key in sorted(candidates):
@@ -425,6 +426,7 @@ def _compute_spoken_rejections(
     stop_phrases: Iterable[str],
     wake_phrases: Iterable[str],
     replies_cfg: Any,
+    replies_zh_cfg: Any = None,
     deadline: float,
 ) -> dict[str, list[str]]:
     """Start-line + fixed-reply self-trigger checks.
@@ -471,7 +473,7 @@ def _compute_spoken_rejections(
                 break
 
     # Fixed replies: prefix/suffix slices must not route to any candidate action.
-    for field_path, spoken_text in spoken_text_entries({}, replies_cfg):
+    for field_path, spoken_text in spoken_text_entries({}, replies_cfg, replies_zh_cfg):
         _check_budget(deadline)
         norm_spoken = normalize_phrase(spoken_text)
         relevant_present = any(
@@ -572,6 +574,7 @@ def build_catalog_snapshot(
         independent = _compute_independent_rejections(
             candidates,
             replies_cfg=config.replies,
+            replies_zh_cfg=config.replies_zh,
             deadline=deadline,
         )
         if independent:
@@ -600,6 +603,7 @@ def build_catalog_snapshot(
             stop_phrases=config.stop_phrases,
             wake_phrases=wake_phrases,
             replies_cfg=config.replies,
+            replies_zh_cfg=config.replies_zh,
             deadline=deadline,
         )
         if spoken_reasons:
@@ -622,14 +626,14 @@ def build_catalog_snapshot(
     # spoken text route to STOP we retain the action and surface one warning
     # for this catalog revision (possible false stop, safety-biased).
     warnings: list[str] = []
-    for field_path, spoken_text in spoken_text_entries(accepted, config.replies):
+    for field_path, spoken_text in spoken_text_entries(accepted, config.replies, config.replies_zh):
         for slice_kind, fragment in iter_spoken_fragments(spoken_text):
             _check_budget(deadline)
             decision = router.route(fragment)
             if decision.kind == RouteKind.STOP:
                 kind = (
                     "fixed reply"
-                    if field_path.startswith("metadata.showroom.replies.")
+                    if field_path.startswith(("metadata.showroom.replies.", "metadata.showroom.replies_zh."))
                     else "start"
                 )
                 warnings.append(

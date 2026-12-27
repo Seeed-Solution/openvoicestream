@@ -266,9 +266,11 @@ class ShowroomService:
                 return False
         return True
 
-    async def _speak_stop_failed_alert(self, *, ctx: Any = None) -> str:
+    async def _speak_stop_failed_alert(
+        self, *, ctx: Any = None, utterance: str | None = None
+    ) -> str:
         """Speak stop_failed emergency alert with playback protection enabled."""
-        text = self.config.replies.stop_failed
+        text = self.config.reply_text("stop_failed", utterance=utterance)
         self._stop_failed_alert_active = True
         self._stop_failed_alert_started_at = time.monotonic()
         self._stop_failed_alert_saw_playback = False
@@ -280,7 +282,9 @@ class ShowroomService:
             self._stop_failed_alert_speaking_in_flight = False
         return text
 
-    def _schedule_unconsumed_stop_failed_alert(self, *, stop_started_at: float | None = None) -> None:
+    def _schedule_unconsumed_stop_failed_alert(
+        self, *, stop_started_at: float | None = None, utterance: str | None = None
+    ) -> None:
         """Schedule a bounded fallback alert if downstream never consumes a failed early stop.
 
         Delay stays strictly longer than typical real VAD+SLV finalize (~750-950 ms)
@@ -301,7 +305,7 @@ class ShowroomService:
                     return
                 if self._utterance_alert_spoken:
                     return
-                await self._speak_stop_failed_alert()
+                await self._speak_stop_failed_alert(utterance=utterance)
             except asyncio.CancelledError:
                 pass
             finally:
@@ -316,6 +320,7 @@ class ShowroomService:
         self,
         *,
         source: str,
+        utterance: str | None = None,
     ) -> StopResult:
         """Execute an early stop WITHOUT speaking immediately (P0 #3, M2 #5, M2 #6).
 
@@ -367,7 +372,9 @@ class ShowroomService:
 
             # Arm bounded fallback alert in case downstream never consumes (e.g. hung abort).
             if not self._utterance_alert_spoken:
-                self._schedule_unconsumed_stop_failed_alert(stop_started_at=stop_started_at)
+                self._schedule_unconsumed_stop_failed_alert(
+                    stop_started_at=stop_started_at, utterance=utterance
+                )
             return res
         finally:
             if self._inflight_early_stop_task is asyncio.current_task():
@@ -400,7 +407,7 @@ class ShowroomService:
             self._pending_early_stop_echoes.append((norm, epoch))
             self._prune_pending_echoes()
         task: asyncio.Task[StopResult] = self._track_bg(
-            self._run_early_stop(source=source),
+            self._run_early_stop(source=source, utterance=utterance_text),
             name=f"showroom-early-stop-{source}",
         )
         self._inflight_early_stop_task = task
@@ -471,6 +478,7 @@ class ShowroomService:
                 ctx=ctx,
                 cancel_dialogue=False,
                 speak_on_failure=not already_spoke_alert,
+                utterance=utterance_text,
             )
             self._reachy_utterance_stopped = False
             self._utterance_alert_spoken = False
@@ -488,6 +496,7 @@ class ShowroomService:
             ctx=ctx,
             cancel_dialogue=cancel_dialogue and not self.is_stop_failed_alert_playing(),
             speak_on_failure=not already_spoke_alert,
+            utterance=utterance_text,
         )
         self._reachy_utterance_stopped = False
         self._utterance_alert_spoken = False
@@ -682,7 +691,7 @@ class ShowroomService:
                 request_id,
             )
             await self._speak_text(
-                self.config.replies.stop_failed,
+                self.config.reply_text("stop_failed"),
                 rearm_audio=True,
                 best_effort=True,
             )
@@ -779,13 +788,14 @@ class ShowroomService:
         ctx: Any = None,
         speak: bool = True,
         snapshot: ActionSnapshot | None = None,
+        utterance: str | None = None,
     ) -> TriggerResult:
         """Trigger a configured arm action through the shared service."""
         request_id = self._uuid_factory()
         snap = snapshot if snapshot is not None else self._current_snapshot()
         action_cfg = snap.actions.get(action_key)
         if action_cfg is None:
-            reply = self.config.replies.for_error_code("UNKNOWN_ACTION")
+            reply = self.config.error_reply("UNKNOWN_ACTION", utterance=utterance)
             if speak:
                 await self._speak_text(reply, ctx=ctx, best_effort=(ctx is None))
             return TriggerResult(
@@ -882,23 +892,23 @@ class ShowroomService:
                 request_id,
                 source,
             )
-            reply = self.config.replies.auth_error
+            reply = self.config.reply_text("auth_error", utterance=utterance)
             code = resp.code or ("UNAUTHORIZED" if resp.http_status == 401 else "FORBIDDEN")
         elif resp.http_status == 202 and resp.status == "stopped":
-            reply = self.config.replies.stopped
+            reply = self.config.reply_text("stopped", utterance=utterance)
             code = "STOPPED"
         elif resp.error_kind in ("timeout", "disconnected") or (
             any_attempt_uncertain and resp.error_kind in ("connect_refused", "connect_timeout")
         ):
             # Connection drop/reset or read timeout: request may have reached arm.
             # Report honestly as uncertain (NOT "offline").
-            reply = self.config.replies.timeout
+            reply = self.config.reply_text("timeout", utterance=utterance)
             code = "TIMEOUT" if resp.error_kind == "timeout" else "UNCERTAIN_TRANSPORT"
         elif resp.error_kind in ("connect_refused", "connect_timeout"):
-            reply = self.config.replies.ARM_OFFLINE
+            reply = self.config.reply_text("ARM_OFFLINE", utterance=utterance)
             code = "ARM_OFFLINE"
         elif resp.error_kind == "invalid_json":
-            reply = self.config.replies.unknown
+            reply = self.config.reply_text("unknown", utterance=utterance)
             code = "INVALID_RESPONSE"
         elif resp.http_status == 202:
             # 202 with unexpected/missing status != "running" — NEVER claim started!
@@ -907,11 +917,11 @@ class ShowroomService:
                 resp.status,
                 resp.run_id,
             )
-            reply = self.config.replies.unknown
+            reply = self.config.reply_text("unknown", utterance=utterance)
             code = "UNEXPECTED_STATUS"
         else:
             code = resp.code
-            reply = self.config.replies.for_error_code(code)
+            reply = self.config.error_reply(code, utterance=utterance)
 
         if speak:
             await self._speak_text(
@@ -942,6 +952,7 @@ class ShowroomService:
         cancel_dialogue: bool = True,
         _increment_generation: bool = True,
         speak_on_failure: bool = True,
+        utterance: str | None = None,
     ) -> StopResult:
         """Stop cascade: send arm stop FIRST without waiting for TTS/LLM/Reachy."""
         if _increment_generation:
@@ -1033,7 +1044,7 @@ class ShowroomService:
                 # Wait boundedly for local abort/stop_playback before re-arming & speaking alert.
                 if dialogue_cleanup:
                     await asyncio.gather(*dialogue_cleanup, return_exceptions=True)
-                spoken = await self._speak_stop_failed_alert(ctx=ctx)
+                spoken = await self._speak_stop_failed_alert(ctx=ctx, utterance=utterance)
 
         return StopResult(
             ok=arm_res.ok,

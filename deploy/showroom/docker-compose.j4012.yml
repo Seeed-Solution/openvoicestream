@@ -29,7 +29,7 @@ services:
       - python3
       - /opt/voice/config/resolve_profile.py
       - --matrix=/opt/voice/config/language_device.yaml
-      - --language=${LANGUAGE:-zh}
+      - --language=${LANGUAGE:-en}
       - --device=orin_nx_v091
       - --no-verify-profile
       - --write-env=/opt/voice/resolved/ovs.env
@@ -114,8 +114,9 @@ services:
       - ./:/opt/voice/config:ro
       - showroom-agent-state:/var/lib/ovs-agent
     environment:
-      ASR_LANGUAGE: ${LANGUAGE:-zh}
-      TTS_LANGUAGE: ${LANGUAGE:-zh}
+      ASR_LANGUAGE: ${ASR_LANGUAGE:-auto}
+      TTS_LANGUAGE: ${TTS_LANGUAGE:-auto}
+      SHOWROOM_PRIMARY_LANGUAGE: ${SHOWROOM_PRIMARY_LANGUAGE:-en}
       OVS_SLV_URL: ${OVS_SLV_URL:-ws://127.0.0.1:8621/v2v/stream}
       OVS_AGENT_SERVER_LOOP: "0"
       OVS_DEBUG_DASHBOARD_BIND: ${OVS_DEBUG_DASHBOARD_BIND:-127.0.0.1}
@@ -130,7 +131,8 @@ services:
       PIPELINE_MODE: ${PIPELINE_MODE:-wake_word}
       SLEEP_TIMEOUT_S: ${SLEEP_TIMEOUT_S:-90}
       WAKEWORD_BACKEND: ${WAKEWORD_BACKEND:-sherpa_onnx}
-      WAKEWORD_PHRASE: ${WAKEWORD_PHRASE:-你好小智}
+      WAKEWORD_PHRASE: ${WAKEWORD_PHRASE:-HELLO ROBOT}
+      WAKEWORD_PHRASE_2: ${WAKEWORD_PHRASE_2-你好小智}
       WAKEWORD_THRESHOLD: ${WAKEWORD_THRESHOLD:-0.25}
       WAKEWORD_MIC_SKIP_MS: ${WAKEWORD_MIC_SKIP_MS:-120}
       # Action-only default (contract v1.3): NoopLLM, zero LLM traffic.

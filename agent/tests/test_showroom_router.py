@@ -408,3 +408,140 @@ def test_multi_action_regex_no_catastrophic_backtracking(text: str) -> None:
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert decision.kind != RouteKind.ACTION, f"{text!r} -> {decision}"
     assert elapsed_ms < 5.0, f"{text[:20]!r}... took {elapsed_ms:.2f} ms (>= 5 ms)"
+
+
+def _make_bilingual_router(negated_stop_phrases=()):
+    return ShowroomRouter(
+        {
+            "dance": ActionConfig(
+                key="dance",
+                phrases=("跳个舞", "跳舞", "dance", "dance for me"),
+                start="Watch me go.",
+            ),
+            "lift": ActionConfig(
+                key="lift",
+                phrases=("举起来", "抬起来", "lift it up"),
+                objects=("把机械臂", "把手臂", "把它", "把盒子", "把箱子", "把东西"),
+                start="Here we go.",
+            ),
+        },
+        stop_phrases=("别跳了", "不要动了"),
+        wake_phrases=("HELLO ROBOT", "你好小智"),
+        negated_stop_phrases=negated_stop_phrases,
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("dance", RouteKind.ACTION),
+        ("Dance for me!", RouteKind.ACTION),
+        ("lift it up", RouteKind.ACTION),
+        ("please dance", RouteKind.ACTION),
+        ("can you dance", RouteKind.ACTION),
+        ("Can you dance for me please?", RouteKind.ACTION),
+        ("could you lift it up, please?", RouteKind.ACTION),
+        ("would you dance now", RouteKind.ACTION),
+        ("will you please lift it up", RouteKind.ACTION),
+        ("HELLO ROBOT please dance", RouteKind.ACTION),
+        ("Hello Robot, can you dance?", RouteKind.ACTION),
+        ("你好小智, dance!", RouteKind.ACTION),
+        ("请 dance", RouteKind.ACTION),
+        ("please 跳舞", RouteKind.ACTION),
+        ("跳舞 please", RouteKind.ACTION),
+        ("stop", RouteKind.STOP),
+        ("stop it", RouteKind.STOP),
+        ("please stop", RouteKind.STOP),
+        ("stop dancing", RouteKind.STOP),
+        ("halt", RouteKind.STOP),
+        ("don't stop", RouteKind.STOP),
+        ("don’t stop", RouteKind.STOP),
+        ("don't dance", RouteKind.STOP),
+        ("don’t dance", RouteKind.STOP),
+        ("dont dance", RouteKind.STOP),
+        ("do not dance", RouteKind.STOP),
+        ("never dance", RouteKind.STOP),
+        ("no dance", RouteKind.STOP),
+        ("please don't dance", RouteKind.STOP),
+        ("不要 dance", RouteKind.STOP),
+        ("don't 跳舞", RouteKind.STOP),
+        ("don'tdance", RouteKind.STOP),
+        ("don't,dance", RouteKind.STOP),
+        ("freeze", RouteKind.STOP),
+        ("cancel", RouteKind.STOP),
+        ("quit", RouteKind.STOP),
+        ("abort", RouteKind.STOP),
+        ("enough", RouteKind.STOP),
+        ("wait", RouteKind.STOP),
+        ("hold on", RouteKind.STOP),
+        ("no more", RouteKind.STOP),
+        ("nonstop", RouteKind.CHAT),
+        ("stopwatch", RouteKind.CHAT),
+        ("waiter", RouteKind.CHAT),
+        ("she can dance", RouteKind.BLOCKED),
+        ("she is dancing", RouteKind.CHAT),
+        ("I like to dance", RouteKind.BLOCKED),
+        ("do you know how to dance", RouteKind.BLOCKED),
+        ("is it dancing", RouteKind.CHAT),
+        ("dance and lift it up", RouteKind.AMBIGUOUS),
+        ("please dance then lift it up", RouteKind.AMBIGUOUS),
+        ("can you dance and lift it up please?", RouteKind.AMBIGUOUS),
+    ],
+)
+def test_bilingual_english_and_mixed_routing(text: str, expected: RouteKind) -> None:
+    router = _make_bilingual_router()
+    decision = router.route(text)
+    assert decision.kind == expected, f"{text!r} -> {decision}"
+
+
+def test_english_historical_phrase_negation_stays_stop() -> None:
+    router = _make_bilingual_router(negated_stop_phrases=("wave hand",))
+    assert router.route("don't wave hand").kind == RouteKind.STOP
+    assert router.route("don’t wave hand").kind == RouteKind.STOP
+    assert router.route("wave hand").kind == RouteKind.CHAT
+
+
+def test_english_negation_polite_matrix_never_triggers_action() -> None:
+    import itertools
+
+    router = _make_bilingual_router()
+    negs = (
+        "don't",
+        "don’t",
+        "dont",
+        "do not",
+        "never",
+        "no",
+        "please don't",
+        "can you not",
+        "could you not",
+        "would you not",
+        "will you not",
+        "please do not",
+        "can you please not",
+        "stop",
+    )
+    frames = ("", "please ", "hey ", "ok ", "now ", "start to ", "try to ", "go ahead and ")
+    acts = ("dance", "dance for me", "lift it up", "dance and lift it up", "跳舞", "举起来")
+    for neg, frame, act in itertools.product(negs, frames, acts):
+        for text in (f"{frame}{neg} {act}", f"{neg} {frame}{act} please?"):
+            decision = router.route(text)
+            assert decision.kind != RouteKind.ACTION, f"SAFETY: {text!r} -> {decision}"
+
+
+def test_english_multi_action_regex_no_backtracking() -> None:
+    import time
+
+    router = _make_bilingual_router()
+    for text in (
+        "dance " * 60 + "nope",
+        "please " * 60 + "dance nope",
+        "don't " * 60 + "dance",
+        "dance and " * 60 + "lift it up nope",
+        "can you " * 60 + "dance nope",
+    ):
+        t0 = time.perf_counter()
+        decision = router.route(text)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        assert decision.kind != RouteKind.ACTION
+        assert dt_ms < 5.0, f"{text[:20]!r}... took {dt_ms:.2f} ms"

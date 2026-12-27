@@ -21,10 +21,10 @@
 
 > 仅动作模式与路由/防自触发规则：
 > - **零 LLM 请求**：`dialogue_enabled: false` 时强制使用 `NoopLLM` 并关闭 `LLMAvailabilityPlugin`，启动时和运行期均对 `:1828` 零连接、零 warmup、零可用性探测。
-> - **动作路由（白名单整句匹配）**：规整并剥唤醒词后，整句须完整匹配 `[礼貌/祈使前缀]* + [可选对象] + 配置短语 + [语气/礼貌后缀]*`（无任何剩余字）才触发；抬举类可选对象通过 YAML 中 `actions.<key>.objects` 配置（如 `lift.objects: [把机械臂, 把手臂, 把它, 把盒子, 把箱子, 把东西]`）。
-> - **停止路由（宽松安全匹配 + 快速通道）**：剔除已知非停止复合词（如「停车/停电/停留/停顿/不停/别停/不要停/暂停营业」）后，中文剩余文本只要含「停」（含「停不下来」「停不下」）即判停；同时覆盖「别转了/关掉/不许动/放下来/别跳/不要跳/不要举/别动…」、否定+动作短语（「不要跳舞」「别举起来」）以及英文整词边界 `stop`/`halt`（`please stop` 判停，`nonstop`/`stopwatch` 不误停）；`on_user_utterance` 广播阶段即对停止词异步下发机械臂停止（仅在途合并、首次失败自动重试、绝不吞掉后续停止），即使 `slv.abort` 挂起也在 0.5 s 内直达机械臂。
-> - **防自触发校验**：所有固定话术（开始语、提示语及全部 `replies`）启动时均对其全部前缀与后缀执行路由校验，凡命中 `ACTION` 或 `STOP`（含自定义停止词/动作短语）直接拒绝启动，防止扬声器播报被麦克风收回后自触发动作或自触发喊停。
-> - **仅动作提示节流**：疑问/叙述或未命中话语不进对话，改播 `replies.action_only_hint`，**每次唤醒最多提示一次**，同一唤醒周期内后续未命中保持安静。
+> - **动作路由（白名单整句匹配，中英双语）**：规整并剥唤醒词后，中文整句须完整匹配 `[礼貌/祈使前缀]* + [可选对象] + 配置短语 + [语气/礼貌后缀]*`；英文整句支持 `please`、`can you` / `could you` / `would you` / `will you`、`for me` / `for us`、`now`、`please` 结尾等礼貌框架（如 `dance`、`Dance for me!`、`please dance`、`can you dance`、`Can you dance for me please?`、`lift it up`），叙述/第三人称/能力询问（`she can dance`、`she is dancing`、`I like to dance`、`do you know how to dance`、`is it dancing`）不触发。
+> - **停止路由（宽松安全匹配 + 快速通道，中英双语）**：剔除已知非停止复合词（如「停车/停电/停留/停顿/不停/别停/不要停/暂停营业」）后，中文剩余文本只要含「停」（含「停不下来」「停不下」）即判停；同时覆盖「别转了/关掉/不许动/放下来/别跳/不要跳/不要举/别动…」、否定+动作短语（「不要跳舞」「别举起来」「不要 dance」）；英文覆盖整词边界 `stop`/`halt`/`freeze`/`cancel`/`quit`/`abort`/`enough`/`wait`/`hold on`/`no more`（`nonstop`/`stopwatch`/`waiter` 不误停）及否定+动作短语（`don't dance`/`don’t dance`/`do not dance`/`never dance`/`no dance`/`don't 跳舞`，`don't stop` 保持判停）；`on_user_utterance` 广播阶段即对停止词异步下发机械臂停止（仅在途合并、首次失败自动重试、绝不吞掉后续停止），即使 `slv.abort` 挂起也在 0.5 s 内直达机械臂。
+> - **防自触发校验**：所有固定话术（开始语、提示语及中英两套 `replies` / `replies_zh`）启动时均对其全部前缀与后缀执行路由校验，凡命中 `ACTION` 或 `STOP`（含自定义停止词/动作短语）直接拒绝启动，防止扬声器播报被麦克风收回后自触发动作或自触发喊停。
+> - **仅动作提示节流**：疑问/叙述或未命中话语不进对话，按本句语言（含汉字用中文，否则英文）播报 `action_only_hint`，**每次唤醒最多提示一次**，同一唤醒周期内后续未命中保持安静。
 
 ---
 
@@ -53,6 +53,14 @@ cp deploy/showroom/.env.example deploy/showroom/.env
 - `AGENT_IMAGE=ovs-agent:showroom-director`（本地构建镜像名）
 - `SHOWROOM_CONFIG=mode-b2.yaml`（首场默认 B2）
 - `DIALOGUE_ENABLED=false`、`LLM_BACKEND=noop`、`LLM_BASE_URL=`（默认仅动作模式，零 LLM）
+- **语言配置（默认英文为主、中英自动识别）**：
+  - `LANGUAGE=en`：仅用于 `speech` 前置的 `profile-init` 解析语音 profile（在 J4012 上 `en` 与 `zh` 均映射到 `jetson-edgellm-v091-matcha`，即 Qwen3-ASR + `matcha-icefall-zh-en`；注意 `orin_nx_v091` 英文状态仍为 `untested`，无真机英文 WER 数据）。
+  - `ASR_LANGUAGE=auto`、`TTS_LANGUAGE=auto`：默认每句自动识别/合成中英文；如需现场退回固定单语，在 `.env` 单独改为 `en` 或 `zh` 并重建 `director` 容器即可（无需改 YAML 或重新构建镜像）。
+  - `SHOWROOM_PRIMARY_LANGUAGE=en`：无对应用户话语的播报（如按钮错误、后台 `stop_failed` 告警）使用的默认语言（`en` 或 `zh`）。
+- **双唤醒词配置（默认英文 `HELLO ROBOT` + 中文 `你好小智`）**：
+  - `WAKEWORD_PHRASE=HELLO ROBOT`、`WAKEWORD_PHRASE_2=你好小智`（留空 `WAKEWORD_PHRASE_2=` 可停用第二个唤醒词；英文填 `Hello Robot` 也会自动转大写查词典并保留显示标签）。
+  - **优先级**：若曾通过 `PATCH /api/wakeword/runtime` 修改过唤醒词，结果会持久化到 `state_path`（默认容器卷 `/var/lib/ovs-agent/wakeword.json`），**重启后优先于 `.env`**；且运行时 `PATCH` 不会更新 `router` 构造时传入的 `wake_phrases`。要让 `.env` 新唤醒词生效并同步到路由器，需清理旧 `wakeword.json`（或未曾调用 PATCH）后执行 `docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env up -d --force-recreate director`。
+  - **不可用英文词（未验证/不在 `en.phone` 词典）**：已知 `HEY REACHY`、`HEY SEEED` 无法编译，启动/编译会直接报错并指明具体词（不再静默丢弃或错配标签）；已知可编译组合有 `HELLO ROBOT`、`HI ROBOT`、`HELLO JARVIS`、`HEY 小智`、`你好小智`（仅验证编译与模型加载，**真机唤醒率与噪声下检测率未验证**）。
 - `OVS_AUTO_DOWNLOAD_ARTIFACTS=1`（**首次启动必须联网**以填充全新 `showroom-speech-models` 卷；离线预置见第 6 步）
 - `SLEEP_TIMEOUT_S=90`（建议设 `90`–`120` 秒，须长于最长动作总时长；详见 §6 安全须知）
 - `ARM_AZIMUTH_DEG=<Reachy 看向机械臂的方位角，度；正左负右：正值为 Reachy 左侧/逆时针，负值为 Reachy 右侧/顺时针，0 为正前方>`
@@ -157,7 +165,8 @@ docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/sho
      -H "Authorization: Bearer ${OVS_CONTROL_API_KEY}"
    ```
 3. **有人监护、手握物理急停**，在清场状态下先各触发 1 次 `dance`、`lift` 看清「起始回零 → 过渡 → 动作 → 结束回零」完整路径，确认 Reachy 转向 `ARM_AZIMUTH_DEG` 并保持至 `GET /api/runs/{id}` 进入终态（或被停止）后回中。
-4. 验证仅动作提示与防自触发：唤醒后说一句闲聊（如「今天天气怎么样」）应播报一次固定提示「想看表演，请照着提示牌上的话跟我说。」；同一唤醒内再说闲聊或叙述句（「她在跳舞」「你会跳舞吗」）保持安静且 0 次触发；播报提示语与开始语（「好，看我跳。」「好，看我的。」）不得引起任何自触发。
+4. 验证仅动作提示与防自触发：唤醒后说一句闲聊（如英文 `What is the weather today?` 或中文「今天天气怎么样」）应按本句语言播报一次固定提示（英文 `To see a demo, try one of the phrases on the sign.` / 中文「想看表演，请照着提示牌上的话跟我说。」）；同一唤醒内再说闲聊或叙述句（`she can dance`、`she is dancing`、「她在跳舞」）保持安静且 0 次触发；播报提示语与开始语（`Watch me go.`、`Here we go.`）不得引起任何自触发。
+   > **未在真机验证**：英文 WER、`auto` 语言在 J4012 `speech` 镜像上的真实中英切换、双唤醒词实际唤醒率、英文 TTS 听感均未在真机验证。
 
 ---
 
@@ -239,7 +248,7 @@ RK3576 档不改动原 `deploy/docker-compose.rk.yml`，通过多文件覆盖组
 
 ## 6. 现场安全须知与未验证提示（契约 v1.5 §9）
 
-- **语音停止与 HTTP 按钮都不是急停**：现场必须配备独立物理急停开关并触手可及。当机械臂停止请求失败时，语音会播报「机械臂没有响应，请马上按下现场红色紧急按钮。」——**其中「现场红色紧急按钮」即接入机械臂 24 V 供电回路的独立物理急停按钮**（措辞刻意避开「停」字以防播报回声触发循环）。
+- **语音停止与 HTTP 按钮都不是急停**：现场必须配备独立物理急停开关并触手可及。当机械臂停止请求失败时，语音按本句语言或 `SHOWROOM_PRIMARY_LANGUAGE`（默认英文）播报：`The arm did not respond. Please press the red physical emergency button right away.` / 「机械臂没有响应，请马上按下现场红色紧急按钮。」——**其中红色物理紧急按钮即接入机械臂 24 V 供电回路的独立物理急停开关**（措辞刻意避开 `stop`/「停」字以防播报回声触发循环）。
 - **休眠超时（`sleep_timeout_s`）与兜底停止**：
   - `ovs_agent` 代码默认空闲自动休眠时长为 **`sleep_timeout_s: 30.0` 秒**（见 `agent/ovs_agent/config.py` 与 `agent/ovs_agent/app_base.py` `_reset_sleep_timer`，在 `wake_word` 模式下生效）。
   - 一旦进入休眠（`SLEEPING`），麦克风仅监听唤醒词，访客**只喊「停」「停下」不会被 ASR 识别**，必须先说唤醒词再说停（例如「你好小智，停下」）。
