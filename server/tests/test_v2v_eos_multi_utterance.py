@@ -1493,12 +1493,18 @@ def test_v2v_tts_epoch_queued_flush_v2_cancel_and_send_lock_recheck(
 
         # (d) Major 3: terminal single-utterance flush waiting on send_lock while
         # abort increments tts_epoch must NEVER emit stale tts_done!
-        # Verify deterministically that send_json(SERVER_TTS_DONE, tts_epoch=0)
-        # entered send_lock, acquired it after abort, and dropped the stale frame.
-        term_waiting, term_release, term_acquired = (
-            threading.Event(), threading.Event(), threading.Event(),
+        # Deterministic events: term_waiting (entered send_lock), abort_processed
+        # (CLIENT_ABORT bumped tts_epoch and called tts_buffer.reset), term_acquired.
+        term_waiting, term_release, term_acquired, abort_processed = (
+            threading.Event(), threading.Event(), threading.Event(), threading.Event(),
         )
         lock_instances = []
+        from server.core import v2v as v2v_mod
+        orig_reset = v2v_mod.LowLatencyTTSBuffer.reset
+
+        def _spy_reset(self):
+            orig_reset(self)
+            abort_processed.set()
 
         class _PausingTerminalLock(orig_lock_cls):
             def __init__(self):
@@ -1516,6 +1522,7 @@ def test_v2v_tts_epoch_queued_flush_v2_cancel_and_send_lock_recheck(
                     return res
                 return await super().acquire()
 
+        monkeypatch.setattr(v2v_mod.LowLatencyTTSBuffer, "reset", _spy_reset)
         monkeypatch.setattr(asyncio, "Lock", _PausingTerminalLock)
         try:
             with TestClient(main_mod.app).websocket_connect("/v2v/stream") as ws:
@@ -1523,16 +1530,19 @@ def test_v2v_tts_epoch_queued_flush_v2_cancel_and_send_lock_recheck(
                 ws.send_json({"type": "tts_flush"})
                 assert term_waiting.wait(timeout=2.0), "terminal tts_done never entered send_lock"
                 ws.send_json({"type": "abort"})
-                time.sleep(0.03)
+                assert abort_processed.wait(timeout=2.0), "CLIENT_ABORT did not bump tts_epoch"
                 term_release.set()
                 assert term_acquired.wait(timeout=2.0), "terminal tts_done never resumed past send_lock"
                 received_after = []
+                closed_cleanly = False
                 while True:
                     m = ws.receive()
                     if m.get("type") == "websocket.close":
+                        closed_cleanly = True
                         break
                     if m.get("text"):
                         received_after.append(_json.loads(m["text"]))
+                assert closed_cleanly is True
                 assert not any(e.get("type") == "tts_done" for e in received_after), received_after
         finally:
             term_release.set()

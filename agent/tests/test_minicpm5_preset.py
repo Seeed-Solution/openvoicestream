@@ -637,11 +637,16 @@ async def test_abort_single_owner_bargein_turn_gen_and_error_reporting():
     )
     app_m2._llm_turn_task = asyncio.create_task(ctx_m2.run_default_dialogue_turn("hi"))
     await asyncio.wait_for(m2_close_entered.wait(), timeout=2.0)
+    app_m2.slv.send_text.assert_awaited_once_with("半句")
     barge_task = asyncio.create_task(app_m2._interrupt_current_turn_for_barge_in())
-    await asyncio.sleep(0.01)
+    while app_m2._llm_turn_task not in app_m2._abort_owned_tasks:
+        await asyncio.sleep(0)
     m2_close_release.set()
     await barge_task
     assert calls_m2 == [{"keep_asr": True}]
+    assert not app_m2._llm_turn_task.cancelled()
+    assert isinstance(app_m2._llm_turn_task.exception(), RuntimeError)
+    assert str(app_m2._llm_turn_task.exception()) == "boom"
 
 
 @pytest.mark.asyncio
