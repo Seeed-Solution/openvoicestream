@@ -53,8 +53,8 @@ class CatalogInvalidResponse(ValueError):
     """Raised when the catalog response envelope/structure is unusable."""
 
 
-class _ValidationBudgetExceeded(RuntimeError):
-    """Internal: validation exceeded its round/time safety budget."""
+class CatalogValidationBudgetExceeded(RuntimeError):
+    """Raised when catalog validation exhausts its time/round safety budget."""
 
 
 @dataclass(frozen=True)
@@ -66,6 +66,7 @@ class ActionSnapshot:
     actions: Mapping[str, ActionConfig]
     router: ShowroomRouter
     rejected: tuple[tuple[str, str], ...] = ()
+    warnings: tuple[str, ...] = ()
 
 
 def _normalized_phrase_list(*sources: Iterable[Any] | None) -> list[str]:
@@ -163,7 +164,7 @@ def _dedupe_reasons(reasons: Mapping[str, list[str]]) -> dict[str, list[str]]:
 
 def _check_budget(deadline: float) -> None:
     if time.monotonic() > deadline:
-        raise _ValidationBudgetExceeded()
+        raise CatalogValidationBudgetExceeded("catalog validation budget exceeded")
 
 
 def _phase_router(
@@ -215,26 +216,16 @@ def _conflict_description(
     ]
 
 
-def _compute_intrinsic_rejections(
+def _compute_independent_rejections(
     candidates: Mapping[str, ActionConfig],
     *,
-    stop_phrases: Iterable[str],
-    wake_phrases: Iterable[str],
     replies_cfg: Any,
-    negated_stop_phrases: Iterable[str],
     deadline: float,
 ) -> dict[str, list[str]]:
-    """Per-action checks independent of other actions' whitelist grammar."""
+    """Per-action checks with no dependence on other actions' routing."""
     reasons: dict[str, list[str]] = defaultdict(list)
     if not candidates:
         return {}
-
-    router = _phase_router(
-        candidates,
-        stop_phrases=stop_phrases,
-        wake_phrases=wake_phrases,
-        negated_stop_phrases=negated_stop_phrases,
-    )
 
     for key in sorted(candidates):
         _check_budget(deadline)
@@ -245,13 +236,8 @@ def _compute_intrinsic_rejections(
                 reasons[key].append(
                     f"phrase {raw_p!r} is shorter than 2 characters after normalization"
                 )
-            decision = router.route(raw_p)
-            if decision.kind == RouteKind.STOP:
-                reasons[key].append(
-                    f"phrase {raw_p!r} routes to STOP (matched={decision.matched_phrase!r})"
-                )
 
-    # Fixed replies must not contain any action phrase (reject phrase owner only).
+    # Fixed replies must not contain any candidate action phrase (reject phrase owner only).
     for field_path, spoken_text in spoken_text_entries({}, replies_cfg):
         _check_budget(deadline)
         norm_spoken = normalize_phrase(spoken_text)
@@ -273,10 +259,16 @@ def _compute_phrase_rejections(
     *,
     stop_phrases: Iterable[str],
     wake_phrases: Iterable[str],
-    negated_stop_phrases: Iterable[str],
+    history_stop_phrases: Iterable[str],
     deadline: float,
 ) -> dict[str, list[str]]:
-    """Exact phrase duplicates + per-phrase whitelist route check."""
+    """Exact phrase duplicates + per-phrase route check.
+
+    Validation routers only include stop phrases, wake phrases, and the
+    currently-candidate action phrases. The sole use of historical phrases
+    here is the exception where an action's *own* phrase still routes to
+    STOP because of a historical phrase.
+    """
     reasons: dict[str, list[str]] = defaultdict(list)
     if not candidates:
         return {}
@@ -301,7 +293,13 @@ def _compute_phrase_rejections(
         candidates,
         stop_phrases=stop_phrases,
         wake_phrases=wake_phrases,
-        negated_stop_phrases=negated_stop_phrases,
+        negated_stop_phrases=(),
+    )
+    history_router = _phase_router(
+        candidates,
+        stop_phrases=stop_phrases,
+        wake_phrases=wake_phrases,
+        negated_stop_phrases=history_stop_phrases,
     )
     for key in sorted(candidates):
         _check_budget(deadline)
@@ -312,7 +310,15 @@ def _compute_phrase_rejections(
                 reasons[key].append(
                     f"phrase {raw_p!r} routes to STOP (matched={decision.matched_phrase!r})"
                 )
-            elif decision.kind != RouteKind.ACTION or decision.action_key != key:
+                continue
+            history_decision = history_router.route(raw_p)
+            if history_decision.kind == RouteKind.STOP:
+                reasons[key].append(
+                    f"phrase {raw_p!r} routes to STOP via historical phrase "
+                    f"(matched={history_decision.matched_phrase!r})"
+                )
+                continue
+            if decision.kind != RouteKind.ACTION or decision.action_key != key:
                 conflicts = _conflict_description(raw_p, key, decision, candidates)
                 if conflicts:
                     reasons[key].append(
@@ -333,28 +339,24 @@ def _compute_spoken_rejections(
     stop_phrases: Iterable[str],
     wake_phrases: Iterable[str],
     replies_cfg: Any,
-    negated_stop_phrases: Iterable[str],
     deadline: float,
-) -> tuple[dict[str, list[str]], list[str]]:
+) -> dict[str, list[str]]:
     """Start-line + fixed-reply self-trigger checks.
 
-    Returns (per_action_reasons, global_reasons). Global reasons mean a fixed
-    reply self-triggers STOP due to the historical stop-phrase set itself;
-    no catalog action set can make that reply safe, so all remaining
-    candidates are rejected.
+    Uses only stop/wake phrases and the currently-candidate action phrases;
+    historical phrases never reject an action (they are downgraded to a
+    per-revision warning computed after the active set is chosen).
     """
     reasons: dict[str, list[str]] = defaultdict(list)
-    global_reasons: list[str] = []
     if not candidates:
-        return {}, []
+        return {}
 
     router = _phase_router(
         candidates,
         stop_phrases=stop_phrases,
         wake_phrases=wake_phrases,
-        negated_stop_phrases=negated_stop_phrases,
+        negated_stop_phrases=(),
     )
-    history_norms = set(_normalized_phrase_list(negated_stop_phrases))
 
     for key in sorted(candidates):
         _check_budget(deadline)
@@ -381,15 +383,11 @@ def _compute_spoken_rejections(
                 )
                 break
 
-    # Fixed replies: prefix/suffix slices must not route to any action or STOP.
-    # All active candidate phrases are already checked for containment in the
-    # intrinsic phase; slice routing only needs checking when a candidate or
-    # historical phrase appears in the reply (otherwise ACTION/STOP-via-phrase
-    # is impossible and config-level STOP rules were validated at startup).
+    # Fixed replies: prefix/suffix slices must not route to any candidate action.
     for field_path, spoken_text in spoken_text_entries({}, replies_cfg):
         _check_budget(deadline)
         norm_spoken = normalize_phrase(spoken_text)
-        relevant_present = any(h in norm_spoken for h in history_norms) or any(
+        relevant_present = any(
             normalize_phrase(raw_p) and normalize_phrase(raw_p) in norm_spoken
             for cfg in candidates.values()
             for raw_p in cfg.phrases
@@ -415,21 +413,13 @@ def _compute_spoken_rejections(
                         for raw_p in candidates[key].phrases
                     )
                 ]
-                if owners:
-                    for key in owners:
-                        reasons[key].append(
-                            f"fixed reply {field_path} ({spoken_text!r}) self-trigger risk: "
-                            f"{slice_kind} {fragment!r} routes to STOP "
-                            f"(matched={decision.matched_phrase!r})"
-                        )
-                elif any(h in norm_frag for h in history_norms):
-                    global_reasons.append(
+                for key in owners:
+                    reasons[key].append(
                         f"fixed reply {field_path} ({spoken_text!r}) self-trigger risk: "
-                        f"{slice_kind} {fragment!r} routes to STOP via historical phrase "
+                        f"{slice_kind} {fragment!r} routes to STOP "
                         f"(matched={decision.matched_phrase!r})"
                     )
-                    break
-    return _dedupe_reasons(reasons), global_reasons
+    return _dedupe_reasons(reasons)
 
 
 def build_catalog_snapshot(
@@ -486,69 +476,52 @@ def build_catalog_snapshot(
 
     deadline = time.monotonic() + MAX_VALIDATION_SECONDS
     rounds = 0
-    try:
-        while candidates:
-            rounds += 1
-            if rounds > MAX_VALIDATION_ROUNDS:
-                raise _ValidationBudgetExceeded()
-            _check_budget(deadline)
+    while candidates:
+        rounds += 1
+        if rounds > MAX_VALIDATION_ROUNDS:
+            raise CatalogValidationBudgetExceeded("catalog validation budget exceeded")
+        _check_budget(deadline)
 
-            intrinsic = _compute_intrinsic_rejections(
-                candidates,
-                stop_phrases=config.stop_phrases,
-                wake_phrases=wake_phrases,
-                replies_cfg=config.replies,
-                negated_stop_phrases=neg_stop_phrases,
-                deadline=deadline,
-            )
-            if intrinsic:
-                for key, rs in intrinsic.items():
-                    if key in candidates:
-                        rejected[key] = "; ".join(rs)
-                        candidates.pop(key)
-                continue
-
-            phrase_reasons = _compute_phrase_rejections(
-                candidates,
-                stop_phrases=config.stop_phrases,
-                wake_phrases=wake_phrases,
-                negated_stop_phrases=neg_stop_phrases,
-                deadline=deadline,
-            )
-            if phrase_reasons:
-                for key, rs in phrase_reasons.items():
-                    if key in candidates:
-                        rejected[key] = "; ".join(rs)
-                        candidates.pop(key)
-                continue
-
-            spoken_reasons, global_reasons = _compute_spoken_rejections(
-                candidates,
-                stop_phrases=config.stop_phrases,
-                wake_phrases=wake_phrases,
-                replies_cfg=config.replies,
-                negated_stop_phrases=neg_stop_phrases,
-                deadline=deadline,
-            )
-            if global_reasons:
-                reason = "; ".join(global_reasons)
-                for key in list(candidates):
-                    rejected[key] = reason
+        independent = _compute_independent_rejections(
+            candidates,
+            replies_cfg=config.replies,
+            deadline=deadline,
+        )
+        if independent:
+            for key, rs in independent.items():
+                if key in candidates:
+                    rejected[key] = "; ".join(rs)
                     candidates.pop(key)
-                break
-            if spoken_reasons:
-                for key, rs in spoken_reasons.items():
-                    if key in candidates:
-                        rejected[key] = "; ".join(rs)
-                        candidates.pop(key)
-                continue
-            break
-    except _ValidationBudgetExceeded:
-        budget_reason = "catalog validation budget exceeded; action rejected for safety"
-        for key in list(candidates):
-            if key not in rejected:
-                rejected[key] = budget_reason
-            candidates.pop(key)
+            continue
+
+        phrase_reasons = _compute_phrase_rejections(
+            candidates,
+            stop_phrases=config.stop_phrases,
+            wake_phrases=wake_phrases,
+            history_stop_phrases=neg_stop_phrases,
+            deadline=deadline,
+        )
+        if phrase_reasons:
+            for key, rs in phrase_reasons.items():
+                if key in candidates:
+                    rejected[key] = "; ".join(rs)
+                    candidates.pop(key)
+            continue
+
+        spoken_reasons = _compute_spoken_rejections(
+            candidates,
+            stop_phrases=config.stop_phrases,
+            wake_phrases=wake_phrases,
+            replies_cfg=config.replies,
+            deadline=deadline,
+        )
+        if spoken_reasons:
+            for key, rs in spoken_reasons.items():
+                if key in candidates:
+                    rejected[key] = "; ".join(rs)
+                    candidates.pop(key)
+            continue
+        break
 
     accepted = dict(sorted(candidates.items()))
     router = ShowroomRouter(
@@ -557,12 +530,34 @@ def build_catalog_snapshot(
         wake_phrases=wake_phrases,
         negated_stop_phrases=neg_stop_phrases,
     )
+
+    # Historical phrases never reject a live action, but if they make a kept
+    # spoken text route to STOP we retain the action and surface one warning
+    # for this catalog revision (possible false stop, safety-biased).
+    warnings: list[str] = []
+    for field_path, spoken_text in spoken_text_entries(accepted, config.replies):
+        for slice_kind, fragment in iter_spoken_fragments(spoken_text):
+            decision = router.route(fragment)
+            if decision.kind == RouteKind.STOP:
+                kind = (
+                    "fixed reply"
+                    if field_path.startswith("metadata.showroom.replies.")
+                    else "start"
+                )
+                warnings.append(
+                    f"{kind} {field_path} ({spoken_text!r}) may self-trigger STOP via "
+                    f"historical phrase: {slice_kind} {fragment!r} routes to STOP "
+                    f"(matched={decision.matched_phrase!r})"
+                )
+                break
+
     return ActionSnapshot(
         source="catalog",
         revision=revision,
         actions=MappingProxyType(accepted),
         router=router,
         rejected=tuple(sorted(rejected.items())),
+        warnings=tuple(warnings),
     )
 
 
@@ -699,6 +694,11 @@ class CatalogSync:
                     f"{k}: {reason}" for k, reason in snapshot.rejected
                 )
                 logger.warning("catalog rejected action(s): %s", summary)
+            if snapshot.warnings:
+                logger.warning(
+                    "catalog spoken text may self-trigger STOP via historical phrase: %s",
+                    "; ".join(snapshot.warnings),
+                )
             self._last_logged_revision = snapshot.revision
         elif was_failing:
             logger.info(
@@ -756,6 +756,10 @@ class CatalogSync:
                             self.config,
                             resp.data,
                             wake_phrases=self._wake_phrases,
+                        )
+                    except CatalogValidationBudgetExceeded as exc:
+                        return self._record_failure(
+                            "validation_budget", str(exc), resp.http_status
                         )
                     except CatalogInvalidResponse as exc:
                         return self._record_failure(
@@ -833,6 +837,7 @@ __all__ = [
     "ActionSnapshot",
     "CatalogInvalidResponse",
     "CatalogSync",
+    "CatalogValidationBudgetExceeded",
     "MAX_NEGATED_STOP_PHRASES",
     "build_catalog_snapshot",
     "build_yaml_snapshot",

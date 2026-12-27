@@ -198,9 +198,12 @@ async def _make_app(
     base_url: str,
     *,
     keep_auto_poller: bool = False,
+    mutate_showroom: Callable[[dict[str, Any]], None] | None = None,
     **kwargs: Any,
 ) -> ShowroomDirectorApp:
     cfg = _make_app_config(base_url, **kwargs)
+    if mutate_showroom is not None:
+        mutate_showroom(cfg.metadata["showroom"])
     app = ShowroomDirectorApp(cfg)
     if not keep_auto_poller:
         # Construction inside a running loop auto-starts the poller; stop it
@@ -1308,42 +1311,112 @@ async def test_catalog_cancelled_slow_build_never_applies_and_shutdown_clean(
             await app.showroom_service.close()
 
 
-def test_catalog_validation_budget_rejects_remaining(
+@pytest.mark.asyncio
+async def test_catalog_validation_budget_failure_keeps_previous_and_retries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    raw = {
-        "arm": {
-            "base_url": "http://127.0.0.1:5000",
-            "token_env": "REBOT_TRIGGER_TOKEN",
-            "catalog_sync": True,
-        },
-        "actions": {"dance": {"phrases": ["跳个舞"], "start": "好，看我跳。"}},
-        "stop_phrases": ["别跳了"],
-        "replies": {
-            "ARM_BUSY": "机械臂正忙。",
-            "ARM_IN_TELEOP": "机械臂正在遥操作。",
-            "ARM_OFFLINE": "机械臂离线。",
-            "ARM_ESTOP": "机械臂已锁定。",
-            "unknown": "机械臂暂时没有开始。",
-        },
-        "reachy": {"enabled": False},
-    }
-    config = parse_showroom_config(raw, env={"REBOT_TRIGGER_TOKEN": "tok"})
-    monkeypatch.setattr(catalog_module, "MAX_VALIDATION_SECONDS", -1.0)
-    snap = catalog_module.build_catalog_snapshot(
-        config,
-        {
-            "revision": "r-budget",
-            "actions": [
-                {"key": "wave", "invocation": _invocation(["挥挥手"], "好的。")}
-            ],
-        },
-    )
-    assert dict(snap.actions) == {}
-    rejected = dict(snap.rejected)
-    assert "wave" in rejected and "budget" in rejected["wave"]
+    # First sync fails budget: keep YAML snapshot (no revision applied).
+    async with FakeCatalogArmServer() as arm:
+        app = await _make_app(monkeypatch, arm.base_url, catalog_sync=True)
+        records: list[logging.LogRecord] = []
 
-def test_catalog_negated_history_included_in_spoken_self_trigger_checks() -> None:
+        class _Collect(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                records.append(record)
+
+        pkg_logger = logging.getLogger("ovs_agent.apps.showroom_director")
+        handler = _Collect()
+        old_level = pkg_logger.level
+        pkg_logger.addHandler(handler)
+        pkg_logger.setLevel(logging.INFO)
+        try:
+            arm.catalog_payload = _catalog(
+                "r-budget-1", ("wave", _invocation(["挥挥手"], "好的，请欣赏。"))
+            )
+            monkeypatch.setattr(catalog_module, "MAX_VALIDATION_SECONDS", -1.0)
+            records.clear()
+            assert await app.catalog_sync.sync_once() is False
+            status = app.catalog_sync.status()
+            assert status["source"] == "yaml"
+            assert status["revision"] is None
+            assert status["last_sync_ok"] is False
+            assert [a["key"] for a in status["active"]] == ["dance", "lift"]
+            assert app.showroom_router.route("跳个舞").kind == ShowroomRouteKind.ACTION
+            # Same failure repeated only logs once.
+            assert await app.catalog_sync.sync_once() is False
+            assert await app.catalog_sync.sync_once() is False
+            budget_warnings = [
+                r
+                for r in records
+                if r.levelno >= logging.WARNING and "validation_budget" in r.getMessage()
+            ]
+            assert len(budget_warnings) == 1
+
+            # Restore budget: next poll retries and applies.
+            monkeypatch.setattr(catalog_module, "MAX_VALIDATION_SECONDS", 4.0)
+            assert await app.catalog_sync.sync_once() is True
+            status = app.catalog_sync.status()
+            assert status["source"] == "catalog"
+            assert status["revision"] == "r-budget-1"
+            assert [a["key"] for a in status["active"]] == ["wave"]
+
+            # Existing valid catalog survives a later budget failure unchanged.
+            old_snapshot = app.catalog_sync.current()
+            arm.catalog_payload = _catalog(
+                "r-budget-2",
+                ("wave", _invocation(["挥挥手"], "新的开场。")),
+                ("other", _invocation(["招招手"], "好的。")),
+            )
+            monkeypatch.setattr(catalog_module, "MAX_VALIDATION_SECONDS", -1.0)
+            records.clear()
+            assert await app.catalog_sync.sync_once() is False
+            assert app.catalog_sync.current() is old_snapshot
+            status = app.catalog_sync.status()
+            assert status["revision"] == "r-budget-1"
+            assert status["last_sync_ok"] is False
+            assert app.catalog_sync.current().actions["wave"].start == "好的，请欣赏。"
+            assert len(
+                [
+                    r
+                    for r in records
+                    if r.levelno >= logging.WARNING and "validation_budget" in r.getMessage()
+                ]
+            ) == 1
+
+            # Retry with restored budget applies the pending new revision.
+            monkeypatch.setattr(catalog_module, "MAX_VALIDATION_SECONDS", 4.0)
+            assert await app.catalog_sync.sync_once() is True
+            assert app.catalog_sync.status()["revision"] == "r-budget-2"
+            assert app.catalog_sync.current().actions["wave"].start == "新的开场。"
+        finally:
+            pkg_logger.removeHandler(handler)
+            pkg_logger.setLevel(old_level)
+            await app.showroom_service.close()
+
+
+@pytest.mark.asyncio
+async def test_catalog_validation_round_limit_also_fails_without_clearing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with FakeCatalogArmServer() as arm:
+        app = await _make_app(monkeypatch, arm.base_url, catalog_sync=True)
+        try:
+            arm.catalog_payload = _catalog(
+                "r-rounds", ("wave", _invocation(["挥挥手"], "好的，请欣赏。"))
+            )
+            monkeypatch.setattr(catalog_module, "MAX_VALIDATION_ROUNDS", 0)
+            assert await app.catalog_sync.sync_once() is False
+            assert app.catalog_sync.status()["source"] == "yaml"
+            assert app.catalog_sync.status()["revision"] is None
+            assert app.catalog_sync.status()["last_sync_ok"] is False
+            monkeypatch.setattr(catalog_module, "MAX_VALIDATION_ROUNDS", 64)
+            assert await app.catalog_sync.sync_once() is True
+            assert app.catalog_sync.status()["revision"] == "r-rounds"
+        finally:
+            await app.showroom_service.close()
+
+
+def test_catalog_history_warns_without_rejecting_and_own_phrase_stop_exception() -> None:
     base_raw = {
         "arm": {
             "base_url": "http://127.0.0.1:5000",
@@ -1361,17 +1434,8 @@ def test_catalog_negated_history_included_in_spoken_self_trigger_checks() -> Non
         },
         "reachy": {"enabled": False},
     }
-    good_payload = {
-        "revision": "r-hist",
-        "actions": [
-            {
-                "key": "hello",
-                "invocation": _invocation(["点点头"], "好的，请欣赏。"),
-            }
-        ],
-    }
 
-    # Start line that is a negated historical phrase -> rejected.
+    # Pure historical phrase in a start line: action is KEPT, warning recorded.
     config = parse_showroom_config(base_raw, env={"REBOT_TRIGGER_TOKEN": "tok"})
     snap = catalog_module.build_catalog_snapshot(
         config,
@@ -1386,17 +1450,303 @@ def test_catalog_negated_history_included_in_spoken_self_trigger_checks() -> Non
         },
         seen_phrases=["挥手"],
     )
-    assert dict(snap.actions) == {}
-    assert "start" in dict(snap.rejected)["hello"]
-    assert "STOP" in dict(snap.rejected)["hello"]
+    assert "hello" in snap.actions
+    assert dict(snap.rejected) == {}
+    assert snap.warnings and "不要挥手" in snap.warnings[0]
+    assert snap.router.route("不要挥手").kind == ShowroomRouteKind.STOP
+    assert snap.router.route("点点头").kind == ShowroomRouteKind.ACTION
 
-    # Fixed reply that is a negated historical phrase -> no action set is safe.
+    # Pure historical phrase in a fixed reply: actions are KEPT + warning.
     raw_reply = json_clone(base_raw)
     raw_reply["replies"]["ARM_BUSY"] = "不要挥手。"
     config_reply = parse_showroom_config(raw_reply, env={"REBOT_TRIGGER_TOKEN": "tok"})
     snap_reply = catalog_module.build_catalog_snapshot(
-        config_reply, good_payload, seen_phrases=["挥手"]
+        config_reply,
+        {
+            "revision": "r-hist-reply",
+            "actions": [
+                {
+                    "key": "hello",
+                    "invocation": _invocation(["点点头"], "好的，请欣赏。"),
+                }
+            ],
+        },
+        seen_phrases=["挥手"],
     )
-    assert dict(snap_reply.actions) == {}
-    reason = dict(snap_reply.rejected)["hello"]
-    assert "fixed reply" in reason and "historical" in reason
+    assert "hello" in snap_reply.actions
+    assert dict(snap_reply.rejected) == {}
+    assert snap_reply.warnings and "fixed reply" in snap_reply.warnings[0]
+    assert "不要挥手" in snap_reply.warnings[0]
+
+    # Exception: the action's OWN phrase routes to STOP only because of a
+    # historical phrase -> reject just that action, other actions stay active.
+    snap_own = catalog_module.build_catalog_snapshot(
+        config,
+        {
+            "revision": "r-hist-own",
+            "actions": [
+                {
+                    "key": "bad_blink",
+                    "invocation": _invocation(["别眨眼"], "好的。"),
+                },
+                {
+                    "key": "wave",
+                    "invocation": _invocation(["挥挥手"], "好的，请欣赏。"),
+                },
+            ],
+        },
+        seen_phrases=["眨眼"],
+    )
+    assert list(snap_own.actions) == ["wave"]
+    reason = dict(snap_own.rejected)["bad_blink"]
+    assert "historical" in reason and "STOP" in reason
+    assert snap_own.router.route("别眨眼").kind == ShowroomRouteKind.STOP
+    assert snap_own.router.route("挥挥手").kind == ShowroomRouteKind.ACTION
+
+
+# ── Follow-up: historical phrases never reject live actions (B / C) ──────
+
+
+@pytest.mark.asyncio
+async def test_catalog_history_fixed_reply_scenario_B_keeps_dance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with FakeCatalogArmServer() as arm:
+        def _mutate(showroom: dict[str, Any]) -> None:
+            showroom["replies"]["action_only_hint"] = (
+                "请不要靠近机械臂，照着提示牌说。"
+            )
+
+        app = await _make_app(
+            monkeypatch, arm.base_url, catalog_sync=True, mutate_showroom=_mutate
+        )
+        records: list[logging.LogRecord] = []
+
+        class _Collect(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                records.append(record)
+
+        pkg_logger = logging.getLogger("ovs_agent.apps.showroom_director")
+        handler = _Collect()
+        old_level = pkg_logger.level
+        pkg_logger.addHandler(handler)
+        pkg_logger.setLevel(logging.INFO)
+        try:
+            dance = ("dance", None)
+            bad = ("bad", _invocation(["靠近机械臂"], "好的。"))
+
+            arm.catalog_payload = _catalog("b1", dance)
+            assert await app.catalog_sync.sync_once() is True
+            assert list(app.catalog_sync.current().actions) == ["dance"]
+            assert app.showroom_router.route("跳个舞").kind == ShowroomRouteKind.ACTION
+            assert app.showroom_router.route("不要靠近机械臂").kind != ShowroomRouteKind.STOP
+
+            records.clear()
+            arm.catalog_payload = _catalog("b2", dance, bad)
+            assert await app.catalog_sync.sync_once() is True
+            snap = app.catalog_sync.current()
+            assert list(snap.actions) == ["dance"]
+            assert set(dict(snap.rejected)) == {"bad"}
+            assert "fixed reply" in dict(snap.rejected)["bad"]
+            assert app.showroom_router.route("跳个舞").kind == ShowroomRouteKind.ACTION
+            assert app.showroom_router.route("不要靠近机械臂").kind == ShowroomRouteKind.STOP
+            assert app.showroom_router.route("靠近机械臂").kind != ShowroomRouteKind.ACTION
+            spoken_warnings = [
+                r for r in records
+                if r.levelno >= logging.WARNING and "may self-trigger STOP" in r.getMessage()
+            ]
+            assert len(spoken_warnings) == 1
+            assert "请不要靠近机械臂" in spoken_warnings[0].getMessage()
+            assert "不要靠近机械臂" in spoken_warnings[0].getMessage()
+
+            records.clear()
+            arm.catalog_payload = _catalog("b3", dance)
+            assert await app.catalog_sync.sync_once() is True
+            assert list(app.catalog_sync.current().actions) == ["dance"]
+            assert dict(app.catalog_sync.current().rejected) == {}
+            assert app.showroom_router.route("跳个舞").kind == ShowroomRouteKind.ACTION
+            assert app.showroom_router.route("不要靠近机械臂").kind == ShowroomRouteKind.STOP
+            spoken_warnings = [
+                r for r in records
+                if r.levelno >= logging.WARNING and "may self-trigger STOP" in r.getMessage()
+            ]
+            assert len(spoken_warnings) == 1
+
+            # Order independence of the exact same merge/validation decision.
+            cfg = _make_app_config("http://127.0.0.1:5000")
+            cfg.metadata["showroom"]["replies"]["action_only_hint"] = (
+                "请不要靠近机械臂，照着提示牌说。"
+            )
+            config = parse_showroom_config(
+                cfg.metadata["showroom"], env={"REBOT_TRIGGER_TOKEN": TEST_TOKEN}
+            )
+            pair = [
+                ("dance", None),
+                ("bad", _invocation(["靠近机械臂"], "好的。")),
+            ]
+            results = []
+            for ordered in (pair, list(reversed(pair))):
+                results.append(
+                    catalog_module.build_catalog_snapshot(
+                        config,
+                        {
+                            "revision": "b-order",
+                            "actions": [
+                                {"key": k, "invocation": inv} for k, inv in ordered
+                            ],
+                        },
+                    )
+                )
+            assert [list(r.actions) for r in results] == [["dance"], ["dance"]]
+            assert dict(results[0].rejected) == dict(results[1].rejected)
+            assert results[0].warnings == results[1].warnings
+        finally:
+            pkg_logger.removeHandler(handler)
+            pkg_logger.setLevel(old_level)
+            await app.showroom_service.close()
+
+
+@pytest.mark.asyncio
+async def test_catalog_history_start_scenario_C_recovers_after_blink_removed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with FakeCatalogArmServer() as arm:
+        def _mutate(showroom: dict[str, Any]) -> None:
+            showroom["actions"]["dance"]["start"] = "别眨眼，看我的。"
+
+        app = await _make_app(
+            monkeypatch, arm.base_url, catalog_sync=True, mutate_showroom=_mutate
+        )
+        records: list[logging.LogRecord] = []
+
+        class _Collect(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                records.append(record)
+
+        pkg_logger = logging.getLogger("ovs_agent.apps.showroom_director")
+        handler = _Collect()
+        old_level = pkg_logger.level
+        pkg_logger.addHandler(handler)
+        pkg_logger.setLevel(logging.INFO)
+        try:
+            dance = ("dance", None)
+            blink = ("blink", _invocation(["眨眼"], "好的。"))
+
+            arm.catalog_payload = _catalog("c1", dance)
+            assert await app.catalog_sync.sync_once() is True
+            assert list(app.catalog_sync.current().actions) == ["dance"]
+            assert app.showroom_router.route("跳个舞").kind == ShowroomRouteKind.ACTION
+
+            # Adding blink conflicts with current dance start -> dance rejected,
+            # blink usable (accepted two-current-action conflict).
+            arm.catalog_payload = _catalog("c2", dance, blink)
+            assert await app.catalog_sync.sync_once() is True
+            assert list(app.catalog_sync.current().actions) == ["blink"]
+            rejected = dict(app.catalog_sync.current().rejected)
+            assert "dance" in rejected and "start" in rejected["dance"]
+            assert app.showroom_router.route("眨眼").kind == ShowroomRouteKind.ACTION
+            assert app.showroom_router.route("跳个舞").kind != ShowroomRouteKind.ACTION
+
+            # Removing blink restores dance; 别眨眼 remains STOP via history.
+            records.clear()
+            arm.catalog_payload = _catalog("c3", dance)
+            assert await app.catalog_sync.sync_once() is True
+            assert list(app.catalog_sync.current().actions) == ["dance"]
+            assert dict(app.catalog_sync.current().rejected) == {}
+            assert app.showroom_router.route("跳个舞").kind == ShowroomRouteKind.ACTION
+            assert app.showroom_router.route("别眨眼").kind == ShowroomRouteKind.STOP
+            assert app.showroom_router.route("眨眼").kind != ShowroomRouteKind.ACTION
+            spoken_warnings = [
+                r for r in records
+                if r.levelno >= logging.WARNING and "may self-trigger STOP" in r.getMessage()
+            ]
+            assert len(spoken_warnings) == 1
+            assert "别眨眼" in spoken_warnings[0].getMessage()
+
+            # Order independence while blink is a current candidate.
+            cfg = _make_app_config("http://127.0.0.1:5000")
+            cfg.metadata["showroom"]["actions"]["dance"]["start"] = "别眨眼，看我的。"
+            config = parse_showroom_config(
+                cfg.metadata["showroom"], env={"REBOT_TRIGGER_TOKEN": TEST_TOKEN}
+            )
+            pair = [
+                ("dance", None),
+                ("blink", _invocation(["眨眼"], "好的。")),
+            ]
+            results = []
+            for ordered in (pair, list(reversed(pair))):
+                results.append(
+                    catalog_module.build_catalog_snapshot(
+                        config,
+                        {
+                            "revision": "c-order",
+                            "actions": [
+                                {"key": k, "invocation": inv} for k, inv in ordered
+                            ],
+                        },
+                    )
+                )
+            assert [list(r.actions) for r in results] == [["blink"], ["blink"]]
+            assert dict(results[0].rejected) == dict(results[1].rejected)
+        finally:
+            pkg_logger.removeHandler(handler)
+            pkg_logger.setLevel(old_level)
+            await app.showroom_service.close()
+
+
+@pytest.mark.asyncio
+async def test_catalog_own_phrase_stop_via_history_rejects_only_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with FakeCatalogArmServer() as arm:
+        app = await _make_app(monkeypatch, arm.base_url, catalog_sync=True)
+        try:
+            # Seed history with 眨眼 through a real CatalogSync apply.
+            arm.catalog_payload = _catalog(
+                "e1", ("blink", _invocation(["眨眼"], "好的。"))
+            )
+            assert await app.catalog_sync.sync_once() is True
+            assert list(app.catalog_sync.current().actions) == ["blink"]
+
+            # 别眨眼 is its own phrase but routes to STOP due to history 眨眼.
+            arm.catalog_payload = _catalog(
+                "e2",
+                ("bad_blink", _invocation(["别眨眼"], "好的。")),
+                ("wave", _invocation(["挥挥手"], "好的，请欣赏。")),
+            )
+            assert await app.catalog_sync.sync_once() is True
+            snap = app.catalog_sync.current()
+            assert list(snap.actions) == ["wave"]
+            reason = dict(snap.rejected)["bad_blink"]
+            assert "historical" in reason and "STOP" in reason
+            assert app.showroom_router.route("别眨眼").kind == ShowroomRouteKind.STOP
+            assert app.showroom_router.route("挥挥手").kind == ShowroomRouteKind.ACTION
+            assert app.showroom_router.route("眨眼").kind != ShowroomRouteKind.ACTION
+
+            # Reversed order yields the same result and reason.
+            cfg = _make_app_config("http://127.0.0.1:5000")
+            config = parse_showroom_config(
+                cfg.metadata["showroom"], env={"REBOT_TRIGGER_TOKEN": TEST_TOKEN}
+            )
+            pair = [
+                ("bad_blink", _invocation(["别眨眼"], "好的。")),
+                ("wave", _invocation(["挥挥手"], "好的，请欣赏。")),
+            ]
+            results = []
+            for ordered in (pair, list(reversed(pair))):
+                results.append(
+                    catalog_module.build_catalog_snapshot(
+                        config,
+                        {
+                            "revision": "e-order",
+                            "actions": [
+                                {"key": k, "invocation": inv} for k, inv in ordered
+                            ],
+                        },
+                        seen_phrases=["眨眼"],
+                    )
+                )
+            assert [list(r.actions) for r in results] == [["wave"], ["wave"]]
+            assert dict(results[0].rejected) == dict(results[1].rejected)
+        finally:
+            await app.showroom_service.close()
