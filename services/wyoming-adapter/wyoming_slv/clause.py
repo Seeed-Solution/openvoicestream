@@ -131,7 +131,7 @@ class ClauseBuffer:
             yield part
 
     def _next(self, *, final: bool) -> Optional[str]:
-        stripped = self._buf.lstrip()
+        stripped = self._buf.lstrip(" \t\r\n。！？!?；;，,、：:")
         if stripped != self._buf:
             self._buf = stripped
         if not self._buf:

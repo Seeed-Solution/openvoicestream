@@ -145,6 +145,11 @@ def test_wyoming_and_v2v_buffers_pure_punct_and_max_chars_bounds():
         b2 = cls(language="zh")
         assert list(b2.add("，，，，，，")) == []
         assert list(b2.add("今天天气不错，")) == ["今天天气不错，"] and not list(b2.flush())
+        # Leading stray punctuation must not delay short clauses or distort first-clause split
+        b_lead = cls(language="zh")
+        assert list(b_lead.add("。你好，世界")) == [] and list(b_lead.flush()) == ["你好，世界"]
+        b_lead2 = cls(language="zh")
+        assert list(b_lead2.add("。今天天气不错，")) == ["今天天气不错，"] and not list(b_lead2.flush())
         # Single batch with distant soft/hard punct must strictly obey max_chars
         for long_txt in (
             "这是一段超过二十二个字并且中间完全没有任何标点直到最后才有逗号的文本，",

@@ -40,13 +40,17 @@ def _resolve_warmup_timeout_s(timeout_s: float | None) -> float:
 
 
 async def _close_response_shielded(response: Any) -> None:
-    """Close an async HTTP stream response without letting repeated
-    ``CancelledError``s abort socket teardown, then re-raise ``CancelledError``
-    if cancellation occurred while waiting."""
+    """Close an async/sync HTTP stream response without letting sync or async
+    close errors or repeated ``CancelledError``s break cleanup or mask the
+    in-flight exception / cancellation."""
     close_fn = getattr(response, "close", None)
     if not callable(close_fn):
         return
-    res = close_fn()
+    try:
+        res = close_fn()
+    except Exception:
+        logger.debug("LLM stream response.close() raised synchronously", exc_info=True)
+        return
     if not inspect.isawaitable(res):
         return
     close_task = asyncio.ensure_future(res)

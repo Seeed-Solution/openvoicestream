@@ -870,7 +870,7 @@ class LowLatencyTTSBuffer:
             yield part
 
     def _next_chunk(self, *, final: bool) -> Optional[str]:
-        text = self._buf.lstrip()
+        text = self._buf.lstrip(" \t\r\n。！？!?；;，,、：:")
         if text != self._buf:
             self._buf = text
         if not self._buf:

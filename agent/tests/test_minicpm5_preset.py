@@ -347,11 +347,32 @@ async def test_openai_compat_shielded_close_survives_repeated_cancel_and_propaga
         await task
     assert close_finished is True
 
+    # Major 3: synchronous close() raising Exception must NOT mask CancelledError.
+    class _SyncErrorCloseStream(_SlowCloseStream):
+        def close(self):
+            raise RuntimeError("sync close boom")
+
+    async def _fake_create_sync(**kwargs):
+        return _SyncErrorCloseStream()
+
+    monkeypatch.setattr(backend.client.chat.completions, "create", _fake_create_sync)
+
+    async def _consume_sync():
+        async with aclosing(backend.stream_events([{"role": "user", "content": "hi"}])) as s:
+            async for _ in s:
+                await asyncio.sleep(10)
+
+    t2 = asyncio.create_task(_consume_sync())
+    await asyncio.sleep(0.01)
+    t2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t2
+
 
 @pytest.mark.asyncio
 async def test_abort_single_owner_bargein_turn_gen_and_error_reporting():
-    """Major 5: real ModeContext.run_default_dialogue_turn() + BaseApp single-owner
-    cancellation & _turn_gen guard across dashboard, barge-in, concurrent turn, and error."""
+    """Major 2 + Major 5: per-gen coalesced abort, full _turn_gen guard across
+    all side effects, watchdog single abort, and disconnected SLV failure report."""
     import asyncio
     from unittest.mock import AsyncMock
     from ovs_agent.app_base import BaseApp, ConvState
@@ -360,11 +381,14 @@ async def test_abort_single_owner_bargein_turn_gen_and_error_reporting():
     from ovs_agent.llm.base import LLMEvent
     from ovs_agent.plugins.debug_dashboard import DebugDashboardPlugin
     from ovs_agent.session import Session
+    from ovs_agent.slv_client import SLVClient
 
     def _make_app_and_ctx(abort_fn):
         app = BaseApp.__new__(BaseApp)
         app._turn_gen = 1
         app._abort_owned_tasks = set()
+        app._turn_abort_tasks = {}
+        app._last_aborted_turn_gen = None
         app._llm_turn_task = None
         for attr in ("_thinking_watchdog_task", "_asr_watchdog_task", "_stall_watchdog_task",
                      "_wake_command_timeout_task", "_bargein_eos_fallback_task", "_playback_drain_task"):
@@ -374,13 +398,17 @@ async def test_abort_single_owner_bargein_turn_gen_and_error_reporting():
         app.config = SimpleNamespace(
             pipeline_mode="always_on", system_prompt="sys", tools_enabled=False,
             llm_enable_thinking=False, llm_first_token_timeout_s=5.0, llm_idle_timeout_s=5.0,
+            thinking_timeout_s=0.01,
         )
-        app.slv = SimpleNamespace(abort=abort_fn, send_text=AsyncMock(), flush_tts=AsyncMock())
+        app.slv = SimpleNamespace(
+            abort=abort_fn, send_text=AsyncMock(), flush_tts=AsyncMock(), reconnect=AsyncMock(),
+        )
         app.audio = SimpleNamespace(stop_playback=AsyncMock())
         app._set_state = lambda s: setattr(app, "_state", s)
         app._broadcast = AsyncMock()
-        app._broadcast.__self__ = app  # mirror bound method for ModeContext ownership check
-
+        app._broadcast.__self__ = app
+        app._readvertise_after_reconnect = AsyncMock()
+        app._reset_sleep_timer = lambda: None
         token_sent = asyncio.Event()
 
         class _SlowLLM:
@@ -395,7 +423,7 @@ async def test_abort_single_owner_bargein_turn_gen_and_error_reporting():
         )
         return app, ctx, token_sent
 
-    # (a) THINKING dashboard abort: real ModeContext skips duplicate abort; single slv.abort()
+    # (a) THINKING dashboard abort: single slv.abort(), watchdog + state reset
     calls_a: list[dict] = []
     app_a, ctx_a, tok_a = _make_app_and_ctx(lambda **kw: (calls_a.append(kw), asyncio.sleep(0))[1])
     app_a._llm_turn_task = asyncio.create_task(ctx_a.run_default_dialogue_turn("hi"))
@@ -406,8 +434,7 @@ async def test_abort_single_owner_bargein_turn_gen_and_error_reporting():
     plugin.app = app_a
     resp = await plugin._api_abort(SimpleNamespace())
     await asyncio.sleep(0)
-    assert resp.status == 200 and wd_a.cancelled() and app_a._state == ConvState.IDLE
-    assert calls_a == [{}]
+    assert resp.status == 200 and wd_a.cancelled() and app_a._state == ConvState.IDLE and calls_a == [{}]
 
     # (b) Barge-in sends ONLY ONE slv.abort(keep_asr=True)
     calls_b: list[dict] = []
@@ -419,26 +446,47 @@ async def test_abort_single_owner_bargein_turn_gen_and_error_reporting():
     await app_b._interrupt_current_turn_for_barge_in()
     assert calls_b == [{"keep_asr": True}]
 
-    # (c) Concurrent new turn advancing _turn_gen during abort wait is NOT clobbered
+    # (c) Two concurrent gen-1 aborts while gen-2 starts: ZERO side effects on gen-2!
+    calls_c: list[dict] = []
+    app_c, _, _ = _make_app_and_ctx(lambda **kw: (calls_c.append(kw), asyncio.sleep(0))[1])
     new_wd = asyncio.create_task(asyncio.sleep(20))
+    gate = asyncio.Event()
 
-    async def _abort_c(**kw):
-        app_c._turn_gen += 1
-        app_c._state = ConvState.THINKING
-        app_c._thinking_watchdog_task = new_wd
+    async def _slow_cancel():
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            # Gen 2 starts while gen 1 LLM unwinds
+            app_c._turn_gen = 2
+            app_c._state = ConvState.THINKING
+            app_c._thinking_watchdog_task = new_wd
+            await gate.wait()
+            raise
 
-    app_c, _, _ = _make_app_and_ctx(_abort_c)
-    app_c._state = ConvState.SPEAKING
-    assert await app_c.abort_current_turn(reason="stale_dashboard") == []
+    app_c._llm_turn_task = asyncio.create_task(_slow_cancel())
+    await asyncio.sleep(0)
+    req1 = asyncio.create_task(app_c.abort_current_turn(reason="stale_1"))
+    req2 = asyncio.create_task(app_c.abort_current_turn(reason="stale_2"))
+    await asyncio.sleep(0.01)
+    gate.set()
+    assert await asyncio.gather(req1, req2) == [[], []]
+    assert calls_c == [] and app_c.audio.stop_playback.await_count == 0
     assert app_c._state == ConvState.THINKING and not new_wd.cancelled()
     new_wd.cancel()
 
-    # (d) slv.abort() failure is reported, never swallowed
-    async def _abort_fail(**kw):
-        raise RuntimeError("ws closed")
+    # (d) Watchdog cancellation sends ONLY ONE slv.abort() (no app_mode duplicate)
+    calls_w: list[dict] = []
+    app_w, ctx_w, tok_w = _make_app_and_ctx(lambda **kw: (calls_w.append(kw), asyncio.sleep(0))[1])
+    app_w._llm_turn_task = asyncio.create_task(ctx_w.run_default_dialogue_turn("hi"))
+    await asyncio.wait_for(tok_w.wait(), timeout=2.0)
+    await app_w._thinking_watchdog()
+    assert calls_w == [{}]
 
-    app_d, _, _ = _make_app_and_ctx(_abort_fail)
-    assert any("ws closed" in e for e in await app_d.abort_current_turn(reason="dashboard"))
+    # (e) Disconnected SLVClient reports explicit abort send failure (never silent ok)
+    app_d, _, _ = _make_app_and_ctx(AsyncMock())
+    app_d.slv = SLVClient("ws://127.0.0.1:1/v2v/stream", {})
+    errs_d = await app_d.abort_current_turn(reason="dashboard")
+    assert any("disconnected" in e for e in errs_d), errs_d
 
 
 @pytest.mark.asyncio

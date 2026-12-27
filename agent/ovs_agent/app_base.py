@@ -337,6 +337,8 @@ class BaseApp:
         self._llm_turn_task: asyncio.Task | None = None
         self._turn_gen: int = 0
         self._abort_owned_tasks: set[asyncio.Task] = set()
+        self._turn_abort_tasks: dict[int, asyncio.Task] = {}
+        self._last_aborted_turn_gen: int | None = None
         self._first_tts_seen = False
         self._last_tts_started_sentence: str = ""
         self._last_tts_started_ts: float = 0.0
@@ -2691,34 +2693,68 @@ class BaseApp:
             owned.discard(llm_task)
 
     async def abort_current_turn(
-        self, *, keep_asr: bool = False, reason: str = "manual"
+        self,
+        *,
+        keep_asr: bool = False,
+        reason: str = "manual",
+        target_gen: int | None = None,
     ) -> list[str]:
-        """Single-owner turn abort: cancel LLM, send one SLV abort, stop
-        playback, and (if turn generation did not advance concurrently) cancel
-        turn watchdogs and reset non-SLEEPING FSM state to IDLE."""
-        logger.info("abort_current_turn (reason=%s, keep_asr=%s)", reason, keep_asr)
-        errs: list[str] = []
-        snap_gen = getattr(self, "_turn_gen", 0)
-        await self._cancel_llm_turn_owned()
+        """Single-owner, per-generation coalesced turn abort.
 
-        slv = getattr(self, "slv", None)
-        if slv is not None:
+        Coalesces concurrent aborts for the same ``_turn_gen`` into one
+        execution and guards *every* side effect (``slv.abort()``,
+        ``stop_playback()``, watchdog teardown, state reset) against advancing
+        ``_turn_gen`` so stale aborts never touch a newer turn.
+        """
+        snap_gen = getattr(self, "_turn_gen", 0) if target_gen is None else target_gen
+        if getattr(self, "_turn_gen", 0) != snap_gen:
+            return []
+        abort_tasks = getattr(self, "_turn_abort_tasks", None)
+        if abort_tasks is None:
+            abort_tasks = {}
+            self._turn_abort_tasks = abort_tasks
+        in_flight = abort_tasks.get(snap_gen)
+        if in_flight is not None and not in_flight.done():
             try:
-                if keep_asr:
-                    await slv.abort(keep_asr=True)
-                else:
-                    await slv.abort()
-            except Exception as e:
-                errs.append(f"abort: {e}")
+                return list(await asyncio.shield(in_flight))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return []
 
-        audio = getattr(self, "audio", None)
-        if audio is not None:
-            try:
-                await audio.stop_playback()
-            except Exception as e:
-                errs.append(f"stop_playback: {e}")
+        async def _run() -> list[str]:
+            logger.info(
+                "abort_current_turn (reason=%s, keep_asr=%s, gen=%d)",
+                reason, keep_asr, snap_gen,
+            )
+            errs: list[str] = []
+            if getattr(self, "_turn_gen", 0) != snap_gen:
+                return errs
+            await self._cancel_llm_turn_owned()
+            if getattr(self, "_turn_gen", 0) != snap_gen:
+                return errs
 
-        if getattr(self, "_turn_gen", 0) == snap_gen:
+            slv = getattr(self, "slv", None)
+            if slv is not None:
+                try:
+                    sent = await (slv.abort(keep_asr=True) if keep_asr else slv.abort())
+                    if sent is False:
+                        errs.append("abort: SLV WebSocket disconnected (not sent)")
+                except Exception as e:
+                    errs.append(f"abort: {e}")
+            if getattr(self, "_turn_gen", 0) != snap_gen:
+                return errs
+
+            audio = getattr(self, "audio", None)
+            if audio is not None:
+                try:
+                    await audio.stop_playback()
+                except Exception as e:
+                    errs.append(f"stop_playback: {e}")
+            if getattr(self, "_turn_gen", 0) != snap_gen:
+                return errs
+
+            self._last_aborted_turn_gen = snap_gen
             for helper_name in (
                 "_cancel_thinking_watchdog",
                 "_cancel_asr_watchdog",
@@ -2753,7 +2789,15 @@ class BaseApp:
                         reset_sleep()
                     except Exception:
                         pass
-        return errs
+            return errs
+
+        task = asyncio.create_task(_run())
+        abort_tasks[snap_gen] = task
+        try:
+            return await task
+        finally:
+            if abort_tasks.get(snap_gen) is task:
+                abort_tasks.pop(snap_gen, None)
 
     async def _interrupt_current_turn_for_barge_in(self) -> None:
         """Stop the audible assistant turn before accepting barge-in audio.
@@ -2782,52 +2826,81 @@ class BaseApp:
         path sends `keep_asr=True` and, for the same reason, keeps the
         locally accumulated mid-utterance segments instead of dropping them.
         """
-        await self._cancel_llm_turn_owned()
-        playback_position_ms = 0
-        position = getattr(self.audio, "playback_position_ms", None)
-        if callable(position):
+        snap_gen = getattr(self, "_turn_gen", 0)
+        abort_tasks = getattr(self, "_turn_abort_tasks", None)
+        if abort_tasks is None:
+            abort_tasks = {}
+            self._turn_abort_tasks = abort_tasks
+        in_flight = abort_tasks.get(snap_gen)
+        if in_flight is not None and not in_flight.done():
             try:
-                playback_position_ms = int(
-                    position(getattr(self, "_active_response_id", None))
-                )
+                await asyncio.shield(in_flight)
+            except asyncio.CancelledError:
+                raise
             except Exception:
-                logger.exception("failed to read playback position during barge-in")
-        try:
-            await self.audio.stop_playback()
-        except Exception:
-            logger.exception("stop_playback failed during barge-in")
-        try:
-            await asyncio.wait_for(self.slv.abort(keep_asr=True), timeout=0.5)
-            logger.info("SLV abort sent during barge-in (keep_asr=1)")
-        except asyncio.TimeoutError:
-            logger.warning("SLV abort timed out during barge-in")
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("SLV abort failed during barge-in")
-        truncate = getattr(self.slv, "truncate_active_response", None)
-        if callable(truncate):
+                pass
+            if getattr(self, "_turn_gen", 0) == snap_gen:
+                self._arm_bargein_eos_fallback()
+            return
+
+        async def _run_bargein() -> list[str]:
+            await self._cancel_llm_turn_owned()
+            if getattr(self, "_turn_gen", 0) != snap_gen:
+                return []
+            playback_position_ms = 0
+            position = getattr(self.audio, "playback_position_ms", None)
+            if callable(position):
+                try:
+                    playback_position_ms = int(
+                        position(getattr(self, "_active_response_id", None))
+                    )
+                except Exception:
+                    logger.exception("failed to read playback position during barge-in")
             try:
-                await asyncio.wait_for(
-                    truncate(playback_position_ms), timeout=0.5
-                )
+                await self.audio.stop_playback()
+            except Exception:
+                logger.exception("stop_playback failed during barge-in")
+            if getattr(self, "_turn_gen", 0) != snap_gen:
+                return []
+            try:
+                await asyncio.wait_for(self.slv.abort(keep_asr=True), timeout=0.5)
+                logger.info("SLV abort sent during barge-in (keep_asr=1)")
             except asyncio.TimeoutError:
-                logger.warning("SLV conversation truncate timed out during barge-in")
+                logger.warning("SLV abort timed out during barge-in")
+            except asyncio.CancelledError:
+                raise
             except Exception:
-                logger.exception("SLV conversation truncate failed during barge-in")
-        self._eos_sent_this_turn = False
-        self._cancel_asr_watchdog()
-        self._first_tts_seen = False
-        self._sleep_after_assistant_turn = False
-        self._in_wake_greeting = False
-        # NOT cleared here: the pending buffer holds mid-utterance segments of
-        # the barge-in utterance itself (the RK Qwen3-ASR backend emits an
-        # internal final after ~400 ms of silence, well before our asr_eos).
-        # Dropping them loses the head of what the user just said — the very
-        # thing the barge-in is meant to capture. It is still cleared on
-        # dispatch, sleep, wake-command completion and session close, so it
-        # cannot glue onto an unrelated next turn.
-        self._arm_bargein_eos_fallback()
+                logger.exception("SLV abort failed during barge-in")
+            if getattr(self, "_turn_gen", 0) != snap_gen:
+                return []
+            self._last_aborted_turn_gen = snap_gen
+            truncate = getattr(self.slv, "truncate_active_response", None)
+            if callable(truncate):
+                try:
+                    await asyncio.wait_for(
+                        truncate(playback_position_ms), timeout=0.5
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning("SLV conversation truncate timed out during barge-in")
+                except Exception:
+                    logger.exception("SLV conversation truncate failed during barge-in")
+            if getattr(self, "_turn_gen", 0) != snap_gen:
+                return []
+            self._eos_sent_this_turn = False
+            self._cancel_asr_watchdog()
+            self._first_tts_seen = False
+            self._sleep_after_assistant_turn = False
+            self._in_wake_greeting = False
+            self._arm_bargein_eos_fallback()
+            return []
+
+        barge_task = asyncio.create_task(_run_bargein())
+        abort_tasks[snap_gen] = barge_task
+        try:
+            await barge_task
+        finally:
+            if abort_tasks.get(snap_gen) is barge_task:
+                abort_tasks.pop(snap_gen, None)
 
     def _arm_bargein_eos_fallback(self) -> None:
         """Close the kept ASR utterance if no client VAD segment will.
@@ -2944,44 +3017,51 @@ class BaseApp:
         a fresh worker) and reset state to IDLE so the next turn can
         proceed.
         """
+        snap_gen = getattr(self, "_turn_gen", 0)
         timeout = float(getattr(self.config, "thinking_timeout_s", 20.0))
         try:
             await asyncio.sleep(timeout)
         except asyncio.CancelledError:
             return
-        if getattr(self, "_state", ConvState.IDLE) != ConvState.THINKING:
-            return  # state moved on naturally; nothing to do
+        if (
+            getattr(self, "_state", ConvState.IDLE) != ConvState.THINKING
+            or getattr(self, "_turn_gen", 0) != snap_gen
+        ):
+            return  # state or turn moved on naturally; nothing to do
         logger.warning(
             "thinking watchdog fired (no tts_started in %.1fs after asr_final); "
             "resetting state to IDLE and reconnecting SLV",
             timeout,
         )
-        # Drop any LLM turn task that's still believed to be in flight.
-        if self._llm_turn_task is not None and not self._llm_turn_task.done():
-            self._llm_turn_task.cancel()
+        # Single-owner cancel under snap_gen so app_mode.py does not send a
+        # duplicate slv.abort() and concurrent aborts coalesce cleanly.
+        abort_tasks = getattr(self, "_turn_abort_tasks", None)
+        in_flight = abort_tasks.get(snap_gen) if isinstance(abort_tasks, dict) else None
+        if in_flight is not None and not in_flight.done():
             try:
-                await self._llm_turn_task
-            except (asyncio.CancelledError, Exception):
-                pass
-        # Tell the server to tear down the wedged session BEFORE we drop the
-        # WS. The thinking-watchdog fires precisely when SLV's /v2v session is
-        # half-open (no tts_started); reconnecting without an in-band teardown
-        # hint leaves the old server session holding its slot (soft-deadlock:
-        # the next wake's fresh WS is 4429-rejected because the limiter slot is
-        # still busy). abort() is the same in-band frame barge-in uses to nudge
-        # the server to release the current session. Best-effort + guarded for
-        # the no-SLV / not-connected case (unit tests, pre-connect watchdog).
-        slv = getattr(self, "slv", None)
-        if slv is not None:
-            try:
-                await asyncio.wait_for(slv.abort(), timeout=0.5)
-                logger.info("SLV abort sent before thinking-watchdog reconnect")
-            except asyncio.TimeoutError:
-                logger.warning("SLV abort timed out during thinking-watchdog recovery")
-            except asyncio.CancelledError:
-                raise
+                await asyncio.shield(in_flight)
             except Exception:
-                logger.exception("SLV abort failed during thinking-watchdog recovery")
+                pass
+            if getattr(self, "_turn_gen", 0) != snap_gen:
+                return
+        else:
+            await self._cancel_llm_turn_owned()
+            if getattr(self, "_turn_gen", 0) != snap_gen:
+                return
+            slv = getattr(self, "slv", None)
+            if slv is not None and getattr(self, "_last_aborted_turn_gen", None) != snap_gen:
+                try:
+                    await asyncio.wait_for(slv.abort(), timeout=0.5)
+                    logger.info("SLV abort sent before thinking-watchdog reconnect")
+                except asyncio.TimeoutError:
+                    logger.warning("SLV abort timed out during thinking-watchdog recovery")
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("SLV abort failed during thinking-watchdog recovery")
+                self._last_aborted_turn_gen = snap_gen
+        if getattr(self, "_turn_gen", 0) != snap_gen:
+            return
         # Force a fresh WS — the server-side TTS pipeline is likely
         # wedged on the current session. Best-effort.
         try:

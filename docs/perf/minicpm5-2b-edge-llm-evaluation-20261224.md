@@ -137,10 +137,10 @@ Follow-up real-device E2E optimization on `radxa` (RK3588 16 GB, `OVS_PROFILE=rk
 
 | Scenario (`radxa` RK3588, `WS /v2v/stream`) | Baseline (`Q4_K_M`, `4-7 -t 4`, old OVS) Proc / Perceived (ms) | Modified OVS + `Q4_0` + `0-7 -t 4` Proc / Perceived (ms) | Delta (Proc) | Stage Breakdown (Modified Live p50: ASR / LLM TTFT / LLM→TTS start / TTS TTFA) |
 |---|---:|---:|---:|---|
-| **Pure Chat (cold turn 1)** | — | **3,908.0 / 4,508.0** | — | `516.7 / 2,295.0 / 2,818.1 / 573.1 ms` |
-| **Pure Chat (warm p50, n=5)** | `3,066.5 / 3,666.4` | **1,931.7 / 2,531.7** | **-37.0%** | `574.9 / 462.9 / 919.5 / 494.9 ms` |
-| **7 Tools · Normal Reply (warm p50, n=5)** | `3,987.9 / 4,588.8` | **1,756.0 / 2,356.0** | **-56.0%** | `589.6 / 245.2 / 685.9 / 566.0 ms` |
-| **7 Tools · Template Tool-Call (warm p50, n=5)** | `3,659.7 / 4,259.9` | **2,607.8 / 3,207.8** | **-28.7%** | `698.9 / 619.3 (llm_total 1,493.7) / 231.6 ms` (`5/5` exact `turn_on({"device":"客厅灯"})`) |
+| **Pure Chat (cold turn 1)** | — | **5,311.4 / 5,911.4** | — | `1,443.0 / 2,437.2 / 2,996.1 / 872.4 ms` |
+| **Pure Chat (warm p50, n=5)** | `3,066.5 / 3,666.4` | **1,921.8 / 2,521.8** | **-37.3%** | `596.8 / 427.4 / 889.2 / 470.0 ms` |
+| **7 Tools · Normal Reply (warm p50, n=5)** | `3,987.9 / 4,588.8` | **1,781.1 / 2,381.1** | **-55.3%** | `598.4 / 142.1 / 618.6 / 550.5 ms` |
+| **7 Tools · Template Tool-Call (warm p50, n=5)** | `3,659.7 / 4,259.9` | **2,485.8 / 3,085.8** | **-32.1%** | `643.7 / 714.7 (llm_total 1,598.0) / 221.1 ms` (`5/5` exact `turn_on({"device":"客厅灯"})`) |
 
 *First-clause verification (no client `\n` hack):* Server emitted natural Chinese first clauses (`'可以试试深呼吸、'`, `'可以做番茄炒蛋，'`, `'深圳周边有很多好去处，'`, `'我无法获取天气信息，'`); unpunctuated 26-char test cut cleanly at 22 chars; `abort` cleared partial buffer with 0 bleed into the next turn. *Note: the table above includes the ~110–150 ms ASR trailing-silence skip benchmark; without that deferred `rkvoice-stream`/`voxedge 0.0.15a5` step, expected warm pure-chat p50 is ~2,050–2,080 ms proc (~2,650–2,680 ms perceived).*
 
