@@ -4,8 +4,8 @@
 
 ## 展厅三步部署（推荐，手工步骤见下文备用）
 
-1. **机械臂端**：在 `rebot-teleop-interact` 仓运行 `deploy/showroom.sh setup` 与 `deploy/showroom.sh up`（生成 `600` 权限 `.env.showroom`，清场并确认物理急停触手可及）。
-2. **语音端**：在本仓运行 `deploy/showroom/showroom.sh setup --arm-env <机械臂 .env.showroom>`（自动识别 J4012 / RK3576，拒绝 RK3588 与未知芯片；支持 `--reachy` / `--no-reachy`）与 `deploy/showroom/showroom.sh up`（不碰 `reachy-mini-daemon`，`mode-b2.yaml` 下请另行启动 `reachy-mini-daemon --no-media`）。
+1. **机械臂端**：在 `rebot-teleop-interact` 仓运行 `deploy/showroom.sh setup` 与 `deploy/showroom.sh up`（生成 `600` 权限 `.env.showroom`，清场并确认物理急停触手可及；需用主臂录动作时先执行 `deploy/showroom.sh record` 并重新 `up`，录完执行 `deploy/showroom.sh exhibit` 并重新 `up`）。
+2. **语音端**：在本仓运行 `deploy/showroom/showroom.sh setup --arm-env <机械臂 .env.showroom>`（自动识别 J4012 / RK3576，拒绝 RK3588 与未知芯片；`--reachy` 默认 `mode-b2.yaml` 与 `"Reachy Mini Audio"`，`--no-reachy` 为 `mode-a.yaml` 并提醒填写实际声卡）与 `deploy/showroom/showroom.sh up`（不碰 `reachy-mini-daemon`，`mode-b2.yaml` 下请另行启动 `reachy-mini-daemon --no-media`）。
 3. **录制与联调**：在机械臂网页 `:5000` 录制动作、填好 `key` 和中英口令，约 10 秒后用 `deploy/showroom/showroom.sh status` 确认健康并测试触发与停止（语音停止不能替代物理急停）。
 
 常用子命令：`deploy/showroom/showroom.sh setup | up | down | status | logs`（支持 `--target auto|j4012|rk3576`、`--build`；`down` 不带 `-v`，保留已下载模型与唤醒词状态）。
@@ -216,7 +216,10 @@ docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/sho
 RK3576 档不改动原 `deploy/docker-compose.rk.yml`，通过多文件覆盖组合 `deploy/showroom/docker-compose.rk3576.yml`（默认同样为 B2 + 仅动作模式，无本地 LLM；请先按 §2 第 2 步建好 `deploy/showroom/.env`）：
 
 1. **宿主机前置条件**：
-   - 宿主机存在 `/opt/rknn-matmul-parallel`（或通过 `RKNN_MATMUL_PARALLEL_DIR` 指定）与 RKNN NPU 设备（`/dev/rknpu`）；`speech` 为 `privileged: true` 并挂载 `/dev`。
+   - 需要 RKNN NPU 设备（`/dev/rknpu`）；`speech` 为 `privileged: true` 并挂载 `/dev`。
+   - **关于 `/opt/rknn-matmul-parallel`**：仅在 `decoder_type="matmul"` 时才用到（`rkvoice-stream` 子模块 `engine.py:224-229`）；默认 `rk3576-default` 使用 `rkllm`，缺失该目录**不会阻止默认配置启动**（以上为读代码结论，未上板验证）。
+   - **双语 `auto` 行为**：`language="auto"` 在 `rkvoice-stream` 中会转为 `lang_hint=None` 即自动识别（`qwen3_rk.py:330,375`），Matcha 具备英文前端（以上为读代码结论，未上板验证）。
+   - **冷启动健康检查**：覆盖文件已仅将 `speech.healthcheck.start_period` 调为 `1800s`（保留原 `test`/`interval`/`timeout`/`retries`），以覆盖首次约 `3.35 GB` 模型下载，不改动原 `deploy/docker-compose.rk.yml`。
    - 语音镜像沿用 `deploy/docker-compose.rk.yml` 默认值 `sensecraft-missionpack.seeed.cn/solution/seeed-local-voice:rk-20261209-asrfix`（`deploy/IMAGE-TAGS.md` 注明禁止退回 `rk-20260803b`），profile 为 `rk3576-default`（Qwen3-ASR + Matcha，中文 V2V p50 `1020 ms`）。
    - `director` 已配置 `build:`（context 为仓库根，Dockerfile 为 `deploy/docker/Dockerfile.rk.agent`），本地构建命令：
      ```bash

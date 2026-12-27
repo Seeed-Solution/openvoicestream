@@ -247,9 +247,9 @@ check_target_prereqs() {
     helper_dir="$(read_env_value "${env_file}" "RKNN_MATMUL_PARALLEL_DIR" || true)"
     helper_dir="${helper_dir:-/opt/rknn-matmul-parallel}"
     if [[ -d "${helper_dir}" ]]; then
-      info "RKNN helper directory present: ${helper_dir}"
+      info "RKNN matmul helper directory present: ${helper_dir}"
     else
-      warn "RKNN helper directory missing: ${helper_dir} (Docker would create an empty dir on bind mount)"
+      info "RKNN matmul helper directory not present (${helper_dir}); not used by default rk3576-default profile (rkllm decoder; only decoder_type=matmul needs it per engine.py:224-229, not yet board-verified)."
     fi
   fi
 }
@@ -341,8 +341,23 @@ cmd_setup() {
   add_if_missing "WAKEWORD_PHRASE_2" "你好小智"
   add_if_missing "WAKEWORD_THRESHOLD" "0.25"
   add_if_missing "WAKEWORD_MIC_SKIP_MS" "120"
-  add_if_missing "AUDIO_INPUT_DEVICE" "auto"
-  add_if_missing "AUDIO_OUTPUT_DEVICE" "auto"
+  local effective_cfg="${showroom_cfg}"
+  if [[ -z "${effective_cfg}" ]]; then
+    effective_cfg="$(read_env_value "${env_file}" "SHOWROOM_CONFIG" || true)"
+  fi
+  if [[ "${effective_cfg}" == "mode-b2.yaml" ]]; then
+    add_if_missing "AUDIO_INPUT_DEVICE" "\"Reachy Mini Audio\""
+    add_if_missing "AUDIO_OUTPUT_DEVICE" "\"Reachy Mini Audio\""
+  else
+    add_if_missing "AUDIO_INPUT_DEVICE" "auto"
+    add_if_missing "AUDIO_OUTPUT_DEVICE" "auto"
+    local cur_in cur_out
+    cur_in="$(read_env_value "${env_file}" "AUDIO_INPUT_DEVICE" || true)"
+    cur_out="$(read_env_value "${env_file}" "AUDIO_OUTPUT_DEVICE" || true)"
+    if [[ "${cur_in}" == "auto" || "${cur_out}" == "auto" ]]; then
+      warn "AUDIO_INPUT_DEVICE/AUDIO_OUTPUT_DEVICE is set to 'auto'; please pin your actual microphone and speaker names before long-term operation"
+    fi
+  fi
   add_if_missing "MIC_MAKEUP_GAIN" "1.0"
   add_if_missing "OVS_AUTO_DOWNLOAD_ARTIFACTS" "1"
   add_if_missing "REBOT_BASE_URL" "http://127.0.0.1:5000"

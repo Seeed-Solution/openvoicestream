@@ -40,6 +40,10 @@ services:
       - ${OVS_SPEECH_BIND:-127.0.0.1}
       - --port
       - "8621"
+    # Cold boot downloads ~3.35 GB (rk3576-multilang-2026-05-17 + Matcha tarball).
+    # Override only start_period so test/interval/timeout/retries inherit from base.
+    healthcheck:
+      start_period: 1800s
 
   director:
     # Build locally from repo root (note: relative paths resolve from the first
