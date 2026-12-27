@@ -4,10 +4,26 @@ from server.core.env_helpers import env_float, env_int, truthy
 
 
 def test_truthy_accepts_the_on_set():
-    for v in ("1", "true", "TRUE", " yes ", "on", "On"):
+    for v in ("1", '"1"', "'1'", "true", '"true"', "TRUE", " yes ", "on", "On"):
         assert truthy(v) is True
-    for v in ("", "0", "false", "no", "off", "nope", None):
+    for v in ("", "0", '"0"', "false", '"false"', "no", "off", "nope", None):
         assert truthy(v) is False
+
+
+def test_truthy_default_true_preserves_default_on_invalid(monkeypatch):
+    from server.main import _low_latency_tts_enabled
+
+    assert truthy(None, default=True) is True
+    assert truthy("", default=True) is True
+    assert truthy("maybe", default=True) is True
+    assert truthy("0", default=True) is False
+    assert truthy('"false"', default=True) is False
+    assert truthy("off", default=True) is False
+
+    monkeypatch.setenv("OVS_TTS_LOW_LATENCY_CHUNKING", "maybe")
+    assert _low_latency_tts_enabled() is True
+    monkeypatch.setenv("OVS_TTS_LOW_LATENCY_CHUNKING", '"0"')
+    assert _low_latency_tts_enabled() is False
 
 
 def test_env_int_parses_or_falls_back():
