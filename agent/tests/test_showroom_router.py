@@ -545,3 +545,66 @@ def test_english_multi_action_regex_no_backtracking() -> None:
         dt_ms = (time.perf_counter() - t0) * 1000.0
         assert decision.kind != RouteKind.ACTION
         assert dt_ms < 5.0, f"{text[:20]!r}... took {dt_ms:.2f} ms"
+
+
+def test_english_broad_negation_and_ing_forms_stop_without_loosening_action() -> None:
+    from ovs_agent.apps.showroom_director.config import DEFAULT_REPLIES_EN
+
+    router = ShowroomRouter(
+        {
+            "dance": ActionConfig(
+                key="dance",
+                phrases=("dance", "dance for me"),
+                start="Watch me go.",
+            ),
+            "lift": ActionConfig(
+                key="lift",
+                phrases=("lift it up", "raise your arm"),
+                start="Here we go.",
+            ),
+            "wave": ActionConfig(key="wave", phrases=("wave",), start="Hi."),
+            "spin": ActionConfig(key="spin", phrases=("spin",), start="Here."),
+        },
+        wake_phrases=("HELLO ROBOT", "你好小智"),
+        negated_stop_phrases=("bow",),
+    )
+
+    must_stop = (
+        "I don't want you to dance",
+        "I don’t want you to dance",
+        "You should not dance",
+        "You shouldn't dance",
+        "You shouldn’t dance",
+        "Don't you dare dance",
+        "can't dance",
+        "can’t dance",
+        "cannot dance",
+        "Not dance",
+        "do n't dance",
+        "do n’t dance",
+        "should n't raise your arm",
+        "don't be dancing",
+        "don't be waving",
+        "never spinning",
+        "don't be bowing",
+        "I don't want you to raise your arm",
+        "won't lift it up",
+    )
+    for text in must_stop:
+        decision = router.route(text)
+        assert decision.kind == RouteKind.STOP, f"{text!r} -> {decision}"
+
+    # -ing forms must NEVER trigger ACTION.
+    for text in ("dancing", "please dancing", "waving", "spinning", "can you dancing"):
+        decision = router.route(text)
+        assert decision.kind != RouteKind.ACTION, f"{text!r} -> {decision}"
+
+    # Trailing "not" and affirmative third-person/noun/question stay non-STOP & non-ACTION.
+    for text in ("can you dance or not", "she can dance", "dance floor", "can she dance?"):
+        decision = router.route(text)
+        assert decision.kind not in (RouteKind.STOP, RouteKind.ACTION), f"{text!r} -> {decision}"
+
+    # Built-in English replies (incl. ARM_OFFLINE / timeout containing 'cannot'/'not') must not self-trigger STOP or ACTION.
+    for key, text in DEFAULT_REPLIES_EN.items():
+        decision = router.route(text)
+        assert decision.kind not in (RouteKind.STOP, RouteKind.ACTION), f"{key}={text!r} -> {decision}"

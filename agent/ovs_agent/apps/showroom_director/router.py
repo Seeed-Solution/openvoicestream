@@ -220,13 +220,41 @@ _EN_CONNECTORS = (
     "plus",
     "or",
 )
-_EN_NEG_PREFIX_PATTERN = (
-    r"(?:(?:can|could|would|will|do)\s+you(?:\s+please)?\s+not"
-    r"|do\s+not|don'?t|dont|never|please\s+not|just\s+not)"
-)
-_EN_NEG_FILLER = (
-    r"(?:please|ever|really|even|you|it|the|my|our|this|that|arm|robot|do|start|try|go|keep|be|to|a|an)"
-)
+_EN_NEG_MAX_GAP = 6
+_EN_SENTENCE_SPLIT_RE = re.compile(r"[.!?;。！？；]+")
+_EN_VOWEL_GROUP_RE = re.compile(r"[aeiouy]+")
+_EN_VOWELS = frozenset("aeiou")
+_EN_NEG_EXACT = frozenset({
+    "not", "cannot", "never", "no", "n't",
+    "dont", "cant", "wont", "shouldnt", "wouldnt", "couldnt",
+    "doesnt", "didnt", "isnt", "arent", "wasnt", "werent",
+    "mustnt", "havent", "hasnt", "hadnt", "aint", "neednt", "darent",
+})
+
+
+def _is_en_neg_token(token: str) -> bool:
+    if token in _EN_NEG_EXACT:
+        return True
+    return len(token) >= 4 and token.endswith("n't")
+
+
+def _en_ing_form(word: str) -> str | None:
+    """Derive regular -ing participle for a single lowercase ASCII verb (STOP-only)."""
+    if len(word) < 3 or not (word.isascii() and word.isalpha() and word.islower()):
+        return None
+    if word.endswith("ie"):
+        return word[:-2] + "ying"
+    if word.endswith("e") and not word.endswith(("ee", "oe", "ye")):
+        return word[:-1] + "ing"
+    if (
+        len(_EN_VOWEL_GROUP_RE.findall(word)) == 1
+        and word[-1] not in _EN_VOWELS
+        and word[-1] not in ("w", "x", "y")
+        and word[-2] in _EN_VOWELS
+        and word[-3] not in _EN_VOWELS
+    ):
+        return word + word[-1] + "ing"
+    return word + "ing"
 
 
 def _normalize_en_surface(text: str) -> str:
@@ -650,26 +678,47 @@ class ShowroomRouter:
         else:
             self._neg_action_re = None
 
-        # English negation + any configured or historical action phrase -> STOP.
-        # Handles "don't dance", "do not dance", "never dance", "no dance",
-        # "please don't lift it up", "can you not dance", and "don't 跳舞".
-        for p in negated_stop_phrases:
-            en_p = _normalize_en_surface(p)
-            if en_p and len(normalize_phrase(p)) >= 2:
-                pat = _en_phrase_to_pattern(en_p)
-                if pat:
-                    all_en_neg_patterns.append(pat)
-        if all_en_neg_patterns:
-            en_neg_phrase_alt = "|".join(sorted(set(all_en_neg_patterns), key=len, reverse=True))
-            en_neg_nolead_alt = en_neg_phrase_alt.replace(r"(?<![a-z0-9])", "")
-            # Separate "no <phrase>" (requires space after "no" so "now"/"not" never match)
-            # and "don't<phrase>" (allows missing space on unspaced ASR joins like "don'tdance").
-            self._en_neg_action_re: re.Pattern[str] | None = re.compile(
-                rf"(?:(?<![a-z0-9])(?:{_EN_NEG_PREFIX_PATTERN}|no)(?:\s+{_EN_NEG_FILLER}){{0,5}}\s+(?:{en_neg_phrase_alt})"
-                rf"|(?<![a-z0-9])(?:don'?t|dont)(?:{en_neg_nolead_alt}))"
+        # English negation + any configured or historical action phrase (incl. -ing
+        # for single-word ASCII verbs) -> STOP. Stored as token tuples for strictly
+        # linear O(N * _EN_NEG_MAX_GAP) matching within the same sentence.
+        en_neg_phrases: list[str] = []
+        for raw_list in (
+            [p for pairs in self._action_en_phrases.values() for _, p in pairs],
+            [_normalize_en_surface(p) for p in negated_stop_phrases if len(normalize_phrase(p)) >= 2],
+        ):
+            for en_p in raw_list:
+                if en_p:
+                    en_neg_phrases.append(en_p)
+                    parts = en_p.split()
+                    if len(parts) == 1:
+                        ing = _en_ing_form(parts[0])
+                        if ing:
+                            en_neg_phrases.append(ing)
+        en_neg_unique = list(dict.fromkeys(en_neg_phrases))
+        self._en_neg_phrase_tokens: dict[str, set[tuple[str, ...]]] = {}
+        self._en_neg_max_phrase_len: int = 0
+        self._en_neg_cjk_phrases: list[str] = []
+        unspaced_pats: list[str] = []
+        for en_p in en_neg_unique:
+            toks = tuple(en_p.split())
+            if not toks:
+                continue
+            self._en_neg_phrase_tokens.setdefault(toks[0], set()).add(toks)
+            if len(toks) > self._en_neg_max_phrase_len:
+                self._en_neg_max_phrase_len = len(toks)
+            if any("\u4e00" <= ch <= "\u9fff" for ch in en_p):
+                self._en_neg_cjk_phrases.append(en_p)
+            pat = _en_phrase_to_pattern(en_p).replace(r"(?<![a-z0-9])", "")
+            if pat:
+                unspaced_pats.append(pat)
+        if unspaced_pats:
+            en_neg_nolead_alt = "|".join(sorted(set(unspaced_pats), key=len, reverse=True))
+            # Unspaced ASR joins like "don'tdance" / "can'tdancing" / "don't跳舞"
+            self._en_neg_unspaced_re: re.Pattern[str] | None = re.compile(
+                rf"(?<![a-z0-9])(?:[a-z]+n't|dont|cant|wont|shouldnt|wouldnt|couldnt)(?:{en_neg_nolead_alt})"
             )
         else:
-            self._en_neg_action_re = None
+            self._en_neg_unspaced_re = None
 
         # Multi-action command regex: parses commands joining >=2 action clauses.
         if len(self._action_clause_patterns) >= 2:
@@ -741,6 +790,39 @@ class ShowroomRouter:
                     break
         return s
 
+    def _match_en_neg_stop(self, raw_remainder: str, eff_en: str) -> str | None:
+        if not self._en_neg_phrase_tokens:
+            return None
+        if self._en_neg_unspaced_re is not None:
+            m_u = self._en_neg_unspaced_re.search(eff_en)
+            if m_u is not None:
+                return m_u.group(0)
+        # Check sentence by sentence so a negation in sentence 1 cannot capture
+        # an unrelated action command in sentence 2 (e.g. "No thanks. Dance!").
+        sentences = _EN_SENTENCE_SPLIT_RE.split(raw_remainder) if raw_remainder else [eff_en]
+        for sent in sentences:
+            sent_en = _normalize_en_surface(sent)
+            if not sent_en:
+                continue
+            tokens = sent_en.split()
+            n = len(tokens)
+            for i, tok in enumerate(tokens):
+                if not _is_en_neg_token(tok):
+                    continue
+                upper = min(n, i + 1 + _EN_NEG_MAX_GAP + 1)
+                for j in range(i + 1, upper):
+                    cands = self._en_neg_phrase_tokens.get(tokens[j])
+                    if cands:
+                        for phrase_toks in cands:
+                            plen = len(phrase_toks)
+                            if j + plen <= n and tuple(tokens[j : j + plen]) == phrase_toks:
+                                return " ".join(tokens[i : j + plen])
+                    if self._en_neg_cjk_phrases:
+                        for cjk_p in self._en_neg_cjk_phrases:
+                            if cjk_p in tokens[j]:
+                                return f"{tok} {cjk_p}"
+        return None
+
     def _match_stop(self, norm: str, raw_remainder: str = "", en_text: str = "") -> str | None:
         if not norm:
             return None
@@ -754,10 +836,9 @@ class ShowroomRouter:
             m_en = _EN_STOP_WORD_RE.search(eff_en)
             if m_en is not None:
                 return m_en.group(0)
-            if self._en_neg_action_re is not None:
-                m_en_neg = self._en_neg_action_re.search(eff_en)
-                if m_en_neg is not None:
-                    return m_en_neg.group(0)
+            neg_hit = self._match_en_neg_stop(raw_remainder, eff_en)
+            if neg_hit is not None:
+                return neg_hit
 
         # 0.5 Emergency "won't stop" cues ("怎么还不停", "它不停", "怎么停不下来",
         #     "机械臂停不下来了") checked BEFORE stripping non-stop compounds.
