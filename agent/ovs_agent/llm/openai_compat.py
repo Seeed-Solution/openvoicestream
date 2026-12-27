@@ -6,6 +6,7 @@ import inspect
 import logging
 import math
 import os
+import sys
 import time
 from typing import Any, AsyncIterator
 
@@ -39,10 +40,12 @@ def _resolve_warmup_timeout_s(timeout_s: float | None) -> float:
     return 45.0
 
 
-async def _close_response_shielded(response: Any) -> None:
+async def _close_response_shielded(
+    response: Any, *, preserve_active_exc: bool = False
+) -> None:
     """Close an async/sync HTTP stream response without letting sync or async
-    close errors or repeated ``CancelledError``s break cleanup or mask the
-    in-flight exception / cancellation."""
+    close errors or repeated ``CancelledError``s break cleanup or mask an
+    active outer business exception."""
     close_fn = getattr(response, "close", None)
     if not callable(close_fn):
         return
@@ -63,7 +66,7 @@ async def _close_response_shielded(response: Any) -> None:
                 cancelled = True
     except Exception:  # pragma: no cover - best effort
         logger.debug("LLM stream response.close() failed", exc_info=True)
-    if cancelled:
+    if cancelled and not preserve_active_exc:
         raise asyncio.CancelledError
 
 
@@ -149,7 +152,14 @@ class OpenAICompatBackend(LLMBackend):
             async for ev in self._iter_response_chunks(response):
                 yield ev
         finally:
-            await _close_response_shielded(response)
+            active_exc = sys.exc_info()[1]
+            await _close_response_shielded(
+                response,
+                preserve_active_exc=(
+                    active_exc is not None
+                    and not isinstance(active_exc, asyncio.CancelledError)
+                ),
+            )
 
     async def _iter_response_chunks(self, response: Any) -> AsyncIterator[LLMEvent]:
         async for chunk in response:

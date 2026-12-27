@@ -1490,6 +1490,45 @@ def test_v2v_tts_epoch_queued_flush_v2_cancel_and_send_lock_recheck(
                 assert b"\x02\x00" * 16 in pcm_received
         finally:
             release_lock.set()
+
+        # (d) Major 3: terminal single-utterance flush waiting on send_lock while
+        # abort increments tts_epoch must NEVER emit stale tts_done!
+        term_waiting, term_release = threading.Event(), threading.Event()
+
+        class _PausingTerminalLock(orig_lock_cls):
+            def __init__(self):
+                super().__init__()
+                self._n = 0
+            async def acquire(self):
+                self._n += 1
+                if self._n == 1:
+                    term_waiting.set()
+                    while not term_release.is_set():
+                        await asyncio.sleep(0.005)
+                return await super().acquire()
+
+        monkeypatch.setattr(asyncio, "Lock", _PausingTerminalLock)
+        try:
+            with TestClient(main_mod.app).websocket_connect("/v2v/stream") as ws:
+                ws.send_json({"type": "config", "asr_language": None, "tts_language": "zh", "vad": "none", "multi_utterance": False})
+                ws.send_json({"type": "tts_flush"})
+                assert term_waiting.wait(timeout=2.0)
+                ws.send_json({"type": "abort"})
+                time.sleep(0.03)
+                term_release.set()
+                received_after = []
+                while True:
+                    try:
+                        m = ws.receive()
+                    except Exception:
+                        break
+                    if m.get("type") == "websocket.close":
+                        break
+                    if m.get("text"):
+                        received_after.append(_json.loads(m["text"]))
+                assert not any(e.get("type") == "tts_done" for e in received_after), received_after
+        finally:
+            term_release.set()
     finally:
         release_stale.set(); release_v2.set()
 

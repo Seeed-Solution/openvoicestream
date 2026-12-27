@@ -368,6 +368,43 @@ async def test_openai_compat_shielded_close_survives_repeated_cancel_and_propaga
     with pytest.raises(asyncio.CancelledError):
         await t2
 
+    # Major 4: CancelledError during response.close() must NOT mask outer RuntimeError("boom").
+    close_entered2, release_close2 = asyncio.Event(), asyncio.Event()
+    close_done2 = False
+
+    class _BoomThenSlowCloseStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise RuntimeError("boom")
+
+        async def close(self):
+            nonlocal close_done2
+            close_entered2.set()
+            await release_close2.wait()
+            close_done2 = True
+
+    async def _fake_create_boom(**kwargs):
+        return _BoomThenSlowCloseStream()
+
+    monkeypatch.setattr(backend.client.chat.completions, "create", _fake_create_boom)
+
+    async def _consume_boom():
+        async with aclosing(backend.stream_events([{"role": "user", "content": "hi"}])) as s:
+            async for _ in s:
+                pass
+
+    t3 = asyncio.create_task(_consume_boom())
+    await asyncio.wait_for(close_entered2.wait(), timeout=2.0)
+    t3.cancel()
+    await asyncio.sleep(0.01)
+    assert not close_done2
+    release_close2.set()
+    with pytest.raises(RuntimeError, match="boom"):
+        await t3
+    assert close_done2 is True
+
 
 @pytest.mark.asyncio
 async def test_abort_single_owner_bargein_turn_gen_and_error_reporting():
@@ -394,6 +431,11 @@ async def test_abort_single_owner_bargein_turn_gen_and_error_reporting():
                      "_wake_command_timeout_task", "_bargein_eos_fallback_task", "_playback_drain_task"):
             setattr(app, attr, None)
         app._pending_asr_utterance_text = "stale"
+        app._eos_sent_this_turn = False
+        app._first_tts_seen = False
+        app._sleep_after_assistant_turn = False
+        app._in_wake_greeting = False
+        app._client_vad = None
         app._state = ConvState.THINKING
         app.config = SimpleNamespace(
             pipeline_mode="always_on", system_prompt="sys", tools_enabled=False,
@@ -474,15 +516,63 @@ async def test_abort_single_owner_bargein_turn_gen_and_error_reporting():
     assert app_c._state == ConvState.THINKING and not new_wd.cancelled()
     new_wd.cancel()
 
-    # (d) Watchdog cancellation sends ONLY ONE slv.abort() (no app_mode duplicate)
+    # (d) Watchdog + Dashboard concurrent abort coalesce to ONE slv.abort() (not [1, 1])
     calls_w: list[dict] = []
-    app_w, ctx_w, tok_w = _make_app_and_ctx(lambda **kw: (calls_w.append(kw), asyncio.sleep(0))[1])
+    wd_abort_entered, wd_abort_release = asyncio.Event(), asyncio.Event()
+
+    async def _slow_abort_w(**kw):
+        calls_w.append(kw)
+        wd_abort_entered.set()
+        await wd_abort_release.wait()
+        return True
+
+    app_w, ctx_w, tok_w = _make_app_and_ctx(_slow_abort_w)
     app_w._llm_turn_task = asyncio.create_task(ctx_w.run_default_dialogue_turn("hi"))
     await asyncio.wait_for(tok_w.wait(), timeout=2.0)
-    await app_w._thinking_watchdog()
+    wd_runner = asyncio.create_task(app_w._thinking_watchdog())
+    await asyncio.wait_for(wd_abort_entered.wait(), timeout=2.0)
+    dash_runner = asyncio.create_task(app_w.abort_current_turn(reason="dashboard"))
+    await asyncio.sleep(0.01)
+    wd_abort_release.set()
+    await asyncio.gather(wd_runner, dash_runner)
     assert calls_w == [{}]
 
-    # (e) Disconnected SLVClient reports explicit abort send failure (never silent ok)
+    # (d2) Stop-intent cancels via single entry point (no duplicate slv.abort with app_mode)
+    calls_s: list[dict] = []
+    app_s, ctx_s, tok_s = _make_app_and_ctx(lambda **kw: (calls_s.append(kw), asyncio.sleep(0))[1])
+    app_s._llm_turn_task = asyncio.create_task(ctx_s.run_default_dialogue_turn("hi"))
+    await asyncio.wait_for(tok_s.wait(), timeout=2.0)
+    app_s._is_exit_intent = lambda _t: False
+    app_s._is_stop_intent = lambda t: t == "停下"
+    app_s._pending_asr_utterance_text = ""
+    from ovs_agent.slv_client import ASRFinal
+    await app_s._dispatch_one(ASRFinal(text="停下", session_complete=False))
+    assert calls_s == [{}]
+
+    # (e) SLVClient._send_lock contention across gen 1 -> gen 2: zero stale frames & gen 2 untouched
+    sent_frames: list[str] = []
+
+    class _FakeWS:
+        async def send(self, data):
+            sent_frames.append(data)
+
+    app_g, _, _ = _make_app_and_ctx(AsyncMock())
+    slv_g = SLVClient("ws://127.0.0.1:1/v2v/stream", {})
+    slv_g._ws = _FakeWS()
+    app_g.slv = slv_g
+    gen2_llm = asyncio.create_task(asyncio.sleep(10))
+    async with slv_g._send_lock:
+        t_gen1_abort = asyncio.create_task(app_g.abort_current_turn(reason="gen1_stale"))
+        await asyncio.sleep(0.01)
+        # Advance to gen 2 while gen 1 is blocked waiting for slv._send_lock!
+        app_g._turn_gen = 2
+        app_g._llm_turn_task = gen2_llm
+        app_g._state = ConvState.THINKING
+    errs_g = await t_gen1_abort
+    assert errs_g == [] and sent_frames == [] and not gen2_llm.cancelled() and app_g._state == ConvState.THINKING
+    gen2_llm.cancel()
+
+    # (f) Disconnected SLVClient reports explicit abort send failure (never silent ok)
     app_d, _, _ = _make_app_and_ctx(AsyncMock())
     app_d.slv = SLVClient("ws://127.0.0.1:1/v2v/stream", {})
     errs_d = await app_d.abort_current_turn(reason="dashboard")

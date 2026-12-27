@@ -822,8 +822,15 @@ class SLVClient:
         *,
         connect_if_dead: bool = True,
         only_on_ws: Any = None,
+        guard: Callable[[], bool] | None = None,
     ) -> bool:
         async with self._send_lock:
+            if guard is not None and not guard():
+                logger.info(
+                    "_send_json: guard rejected stale %s",
+                    payload.get("type"),
+                )
+                return False
             if only_on_ws is not None and self._ws is not only_on_ws:
                 # The payload belongs to one WS session (checked under the
                 # send lock, so a reconnect cannot slip in between the check
@@ -950,7 +957,12 @@ class SLVClient:
             payload["response"] = dict(response)
         await self._send_json(payload)
 
-    async def abort(self, *, keep_asr: bool = False) -> bool:
+    async def abort(
+        self,
+        *,
+        keep_asr: bool = False,
+        guard: Callable[[], bool] | None = None,
+    ) -> bool:
         """Cancel the assistant turn in flight.
 
         ``keep_asr=True`` asks the server to cancel TTS only and leave the
@@ -959,7 +971,8 @@ class SLVClient:
         Cancelling it drops everything said before the barge-in threshold
         fired. Servers that predate the field ignore it (and still cancel
         ASR), so this degrades to the old behaviour rather than failing.
-        Returns ``True`` if transmitted on an open WS, ``False`` if dead/closed.
+        Returns ``True`` if transmitted on an open WS, ``False`` if dead/closed
+        or rejected by ``guard`` under ``_send_lock``.
         """
         if self.protocol_version == 2:
             payload: dict[str, object] = {
@@ -970,7 +983,7 @@ class SLVClient:
             payload = {"type": CLIENT_ABORT}
         if keep_asr:
             payload["keep_asr"] = True
-        return await self._send_json(payload, connect_if_dead=False)
+        return await self._send_json(payload, connect_if_dead=False, guard=guard)
 
     async def asr_eos(self, *, only_on_ws: Any = None) -> None:
         """Commit the current utterance. ``only_on_ws`` binds the EOS to that

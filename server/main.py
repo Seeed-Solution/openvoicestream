@@ -6018,6 +6018,16 @@ async def _asr_stream_backend(
     _asr_close_reason: str | None = None
     connection_failed = False
 
+    def _rearm_stream(label: str) -> None:
+        nonlocal stream
+        old_stream, stream = stream, None
+        if old_stream is not None:
+            try:
+                _close_stream_tracked(old_stream)
+            except Exception:
+                logger.exception("%s: stream close raised", label)
+        stream = asr_be.create_stream(language=language)
+
     try:
         while True:
             msg = await ws.receive()
@@ -6029,13 +6039,7 @@ async def _asr_stream_backend(
                 except (ValueError, TypeError):
                     continue
                 if cmd.get("command") == "reset":
-                    # Release per-stream GPU resources from the old stream
-                    # before swapping (no-op for backends without close()).
-                    try:
-                        _close_stream_tracked(stream)
-                    except Exception:
-                        logger.exception("ASR reset: old stream close raised")
-                    stream = asr_be.create_stream(language=language)
+                    _rearm_stream("ASR reset")
                     _seg.clear()
                     await ws.send_json({
                         "type": "reset",
@@ -6065,12 +6069,7 @@ async def _asr_stream_backend(
                         # together (and the buffer would keep growing under
                         # sustained overload).
                         await _send_asr_busy(ws, "end_utterance")
-                        _old_stream, stream = stream, None
-                        try:
-                            _close_stream_tracked(_old_stream)
-                        except Exception:
-                            logger.exception("ASR busy re-arm: stream close raised")
-                        stream = asr_be.create_stream(language=language)
+                        _rearm_stream("ASR busy re-arm")
                         _seg.clear()
                         if vad_session is not None:
                             try:
@@ -6098,12 +6097,7 @@ async def _asr_stream_backend(
                     # terminal finalized state after finalize() and silently
                     # drop subsequent audio if reused.
                     if force_endpoint is None:
-                        _old_stream, stream = stream, None
-                        try:
-                            _close_stream_tracked(_old_stream)
-                        except Exception:
-                            logger.exception("ASR manual EOU: stream close raised")
-                        stream = asr_be.create_stream(language=language)
+                        _rearm_stream("ASR manual EOU")
                     if vad_session is not None:
                         try:
                             vad_session.reset()
@@ -6207,11 +6201,7 @@ async def _asr_stream_backend(
                     # success path does. Do not reset VAD before later events
                     # already returned for this block are consumed.
                     await _send_asr_busy(ws, "vad")
-                    try:
-                        _close_stream_tracked(stream)
-                    except Exception:
-                        logger.exception("ASR busy re-arm: stream close raised")
-                    stream = asr_be.create_stream(language=language)
+                    _rearm_stream("ASR busy re-arm")
                     _seg.clear()
                     if segment_index == len(segments) - 1:
                         try:
@@ -6244,11 +6234,7 @@ async def _asr_stream_backend(
                 # Re-arm for the next segment in this block. Resetting VAD
                 # here would erase a later SPEECH_START already observed by
                 # process_events, so only reset after the final segment.
-                try:
-                    _close_stream_tracked(stream)
-                except Exception:
-                    logger.exception("ASR VAD endpoint: stream close raised")
-                stream = asr_be.create_stream(language=language)
+                _rearm_stream("ASR VAD endpoint")
                 _seg.clear()
                 if segment_index == len(segments) - 1:
                     try:
@@ -6282,11 +6268,7 @@ async def _asr_stream_backend(
                     # composed text after _finalize_utterance) otherwise re-emit
                     # the same final every poll — a "final storm" that feeds one
                     # stale embedding per ~400ms into the online diarizer.
-                    try:
-                        _close_stream_tracked(stream)
-                    except Exception:
-                        logger.exception("ASR backend endpoint: stream close raised")
-                    stream = asr_be.create_stream(language=language)
+                    _rearm_stream("ASR backend endpoint")
                     try:
                         vad_session.reset()
                     except Exception:
@@ -8778,6 +8760,7 @@ async def v2v_stream(ws: WebSocket):
                 _speakable_takes_language = False
 
             sr_header_sent = False
+            exit_flush_epoch: "int | None" = None
             while not state["client_closed"]:
                 try:
                     queued_item = await asyncio.wait_for(tts_q.get(), timeout=0.2)
@@ -8800,6 +8783,7 @@ async def v2v_stream(ws: WebSocket):
                                 tts_epoch=item_epoch,
                             )
                         continue
+                    exit_flush_epoch = item_epoch
                     break
                 original_sentence = sentence
                 if _speakable_takes_language:
@@ -9097,7 +9081,7 @@ async def v2v_stream(ws: WebSocket):
                 payload = {"type": v2v_proto.SERVER_TTS_DONE}
                 if multi_utterance:
                     payload["session_complete"] = True
-                await send_json(payload)
+                await send_json(payload, tts_epoch=exit_flush_epoch)
     
         # ── Stage 5: orchestrate ────────────────────────────────────────
         # Bug #3 fix: dispatcher loops on ws.receive() forever (only exits
