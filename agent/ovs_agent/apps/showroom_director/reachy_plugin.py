@@ -1,6 +1,7 @@
 """Optional Reachy Mini companion plugin for showroom_director (contract §8.5).
 
 Daemon HTTP endpoints used:
+  - GET  /api/daemon/status
   - GET  /api/state/full
   - GET  /api/state/doa
       Verified in official source: pollen-robotics/reachy_mini@67514b7b
@@ -19,7 +20,9 @@ Daemon HTTP endpoints used:
   - POST /api/daemon/restart (ONLY when transport=="wired" AND allow_daemon_restart==True)
 
 Degradation guarantees:
-  - Every motion confirms face tracking is disabled BEFORE issuing goto/play.
+  - When media/tracking is available, every motion confirms face tracking is
+    disabled BEFORE issuing goto/play; when daemon explicitly reports
+    `state == "running"` and `no_media is True`, media/tracking calls are skipped.
   - Any Reachy timeout / 5xx / disconnect degrades silently with backoff; NEVER
     blocks or raises into voice or arm pipelines.
   - When transport == "wireless", NEVER restarts daemon even if allow_daemon_restart=True.
@@ -29,7 +32,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-import random
 import time
 from typing import Any, Awaitable, Callable
 
@@ -42,6 +44,10 @@ from .config import ReachyConfig
 logger = logging.getLogger(__name__)
 
 EMOTIONS_DATASET = "pollen-robotics/reachy-mini-emotions-library"
+THINKING_MOVES: tuple[str, ...] = (
+    "thoughtful1",
+    "thoughtful2",
+)
 SAFE_MOVE_POOL: tuple[str, ...] = (
     "inquiring2",
     "thoughtful2",
@@ -81,6 +87,16 @@ def compute_world_yaw_target(azimuth_deg: float) -> tuple[float, float]:
     )
     head_yaw = _clamp(target, body_yaw - _MAX_HEAD_YAW_RAD, body_yaw + _MAX_HEAD_YAW_RAD)
     return head_yaw, body_yaw
+
+
+class ReachyHTTPError(RuntimeError):
+    """HTTP 4xx/5xx error returned by reachy-mini-daemon preserving status code."""
+
+    def __init__(self, op: str, status: int, detail: Any = None) -> None:
+        self.op = op
+        self.status = int(status)
+        self.detail = detail
+        super().__init__(f"reachy {op} HTTP {status}")
 
 
 class ReachyClient:
@@ -139,13 +155,24 @@ class ReachyClient:
                     parsed = None
             return status, parsed
 
+    async def daemon_status(self, *, timeout_s: float = 1.0) -> dict[str, Any] | None:
+        """GET /api/daemon/status -> parsed status dict or None on 404/non-dict."""
+        status, parsed = await self.request("GET", "/api/daemon/status", timeout_s=timeout_s)
+        if status == 404:
+            return None
+        if status >= 400:
+            raise ReachyHTTPError("GET /api/daemon/status", status, parsed)
+        if not isinstance(parsed, dict):
+            return None
+        return parsed
+
     async def get_doa(self, *, timeout_s: float = 1.0) -> dict[str, Any] | None:
         """GET /api/state/doa -> {'angle': float, 'speech_detected': bool} or None."""
         status, parsed = await self.request("GET", "/api/state/doa", timeout_s=timeout_s)
         if status == 404:
             return None
         if status >= 400:
-            raise RuntimeError(f"reachy GET /api/state/doa HTTP {status}")
+            raise ReachyHTTPError("GET /api/state/doa", status, parsed)
         if not isinstance(parsed, dict):
             return None
         return parsed
@@ -155,19 +182,19 @@ class ReachyClient:
             "POST", "/api/media/tracking/enable", {"weight": weight}
         )
         if status >= 400:
-            raise RuntimeError(f"reachy tracking enable HTTP {status}")
+            raise ReachyHTTPError("tracking enable", status, parsed)
         return bool(isinstance(parsed, dict) and parsed.get("enabled", True))
 
     async def tracking_disable(self) -> bool:
-        status, _ = await self.request("POST", "/api/media/tracking/disable")
+        status, parsed = await self.request("POST", "/api/media/tracking/disable")
         if status >= 400:
-            raise RuntimeError(f"reachy tracking disable HTTP {status}")
+            raise ReachyHTTPError("tracking disable", status, parsed)
         return True
 
     async def face_detected(self) -> bool:
         status, parsed = await self.request("GET", "/api/media/tracking/face")
         if status >= 400:
-            raise RuntimeError(f"reachy tracking face HTTP {status}")
+            raise ReachyHTTPError("tracking face", status, parsed)
         if not isinstance(parsed, dict):
             return False
         return bool((parsed.get("face_target") or {}).get("detected"))
@@ -198,42 +225,42 @@ class ReachyClient:
             body["antennas"] = [antennas[0], antennas[1]]
         if body_yaw is not None:
             body["body_yaw"] = body_yaw
-        status, _ = await self.request("POST", "/api/move/goto", body)
+        status, parsed = await self.request("POST", "/api/move/goto", body)
         if status >= 400:
-            raise RuntimeError(f"reachy goto HTTP {status}")
+            raise ReachyHTTPError("goto", status, parsed)
 
     async def play_move(self, move: str) -> None:
         path = f"/api/move/play/recorded-move-dataset/{EMOTIONS_DATASET}/{move}"
-        status, _ = await self.request("POST", path)
+        status, parsed = await self.request("POST", path)
         if status >= 400:
-            raise RuntimeError(f"reachy play_move({move}) HTTP {status}")
+            raise ReachyHTTPError(f"play_move({move})", status, parsed)
 
     async def running_moves(self) -> list[Any]:
         status, parsed = await self.request("GET", "/api/move/running")
         if status >= 400:
-            raise RuntimeError(f"reachy running_moves HTTP {status}")
+            raise ReachyHTTPError("running_moves", status, parsed)
         return parsed if isinstance(parsed, list) else []
 
     async def stop_move(self, move_uuid: str) -> None:
-        status, _ = await self.request("POST", "/api/move/stop", {"uuid": move_uuid})
+        status, parsed = await self.request("POST", "/api/move/stop", {"uuid": move_uuid})
         if status >= 400:
-            raise RuntimeError(f"reachy stop_move HTTP {status}")
+            raise ReachyHTTPError("stop_move", status, parsed)
 
     async def ensure_motors_enabled(self) -> None:
         status, parsed = await self.request("GET", "/api/motors/status")
         if status >= 400:
-            raise RuntimeError(f"reachy motors status HTTP {status}")
+            raise ReachyHTTPError("motors status", status, parsed)
         mode = parsed.get("mode") if isinstance(parsed, dict) else None
         if mode in ("enabled", "MotorControlMode.Enabled"):
             return
-        st2, _ = await self.request("POST", "/api/motors/set_mode/enabled")
+        st2, parsed2 = await self.request("POST", "/api/motors/set_mode/enabled")
         if st2 >= 400:
-            raise RuntimeError(f"reachy motors enable HTTP {st2}")
+            raise ReachyHTTPError("motors enable", st2, parsed2)
 
     async def restart_daemon(self) -> None:
-        status, _ = await self.request("POST", "/api/daemon/restart")
+        status, parsed = await self.request("POST", "/api/daemon/restart")
         if status >= 400:
-            raise RuntimeError(f"reachy daemon restart HTTP {status}")
+            raise ReachyHTTPError("daemon restart", status, parsed)
 
 
 class ReachyPlugin(Plugin):
@@ -251,7 +278,6 @@ class ReachyPlugin(Plugin):
         speaking_interval_s: float = 10.0,
         idle_face_lost_s: float = 10.0,
         idle_scan_interval_s: float = 15.0,
-        idle_gaze_interval_s: float = 8.0,
         loop_tick_s: float = 1.0,
         failure_limit: int = 3,
         base_backoff_s: float = 1.0,
@@ -260,7 +286,6 @@ class ReachyPlugin(Plugin):
         run_poll_interval_s: float = 0.5,
         run_poll_failure_limit: int = 3,
         run_poll_hard_max_s: float = 180.0,
-        rng: random.Random | None = None,
     ) -> None:
         super().__init__(app)
         self.config = config
@@ -269,7 +294,6 @@ class ReachyPlugin(Plugin):
         self._speaking_interval_s = speaking_interval_s
         self._idle_face_lost_s = idle_face_lost_s
         self._idle_scan_interval_s = idle_scan_interval_s
-        self._idle_gaze_interval_s = idle_gaze_interval_s
         self._loop_tick_s = loop_tick_s
         self._failure_limit = max(1, int(failure_limit))
         self._base_backoff_s = base_backoff_s
@@ -278,9 +302,9 @@ class ReachyPlugin(Plugin):
         self._run_poll_interval_s = max(0.01, float(run_poll_interval_s))
         self._run_poll_failure_limit = max(1, int(run_poll_failure_limit))
         self._run_poll_hard_max_s = max(0.05, float(run_poll_hard_max_s))
-        self._rng = rng or random.Random()
 
         self._phase: str = "idle"
+        self._media_available: bool = True
         self._tracking_on: bool = False
         self._arm_watching: bool = False
         self._arm_watch_gen: int = 0
@@ -288,8 +312,8 @@ class ReachyPlugin(Plugin):
         self._pending_neutral_recovery: bool = False
         self._face_lost_at: float | None = None
         self._last_scan_at: float = 0.0
-        self._last_gaze_at: float = 0.0
         self._last_speaking_move_at: float = 0.0
+        self._thinking_move_index: int = 0
         self._move_deck: list[str] = list(SAFE_MOVE_POOL)
         self._move_index: int = 0
 
@@ -314,6 +338,8 @@ class ReachyPlugin(Plugin):
             await self.client.ensure_motors_enabled()
         except Exception as exc:
             await self._record_failure("ensure_motors_enabled", exc)
+        else:
+            await self._probe_no_media()
         self._loop_task = asyncio.create_task(self._background_loop(), name="showroom-reachy-loop")
 
     async def stop(self) -> None:
@@ -400,8 +426,41 @@ class ReachyPlugin(Plugin):
             except Exception as restart_exc:
                 logger.warning("reachy daemon restart failed: %s", restart_exc)
 
+    @staticmethod
+    def _is_http_503(exc: Exception) -> bool:
+        return getattr(exc, "status", None) == 503
+
+    async def _probe_no_media(self) -> bool:
+        """Check GET /api/daemon/status and disable media calls ONLY when daemon
+        explicitly reports state == 'running' and no_media is True.
+
+        Never raises and never modifies failure/backoff state on probe errors so
+        un-stubbed test servers or real daemon faults keep standard failure handling.
+        """
+        try:
+            info = await self.client.daemon_status()
+        except Exception:
+            return False
+        if isinstance(info, dict) and info.get("state") == "running" and info.get("no_media") is True:
+            if self._media_available:
+                logger.info(
+                    "reachy daemon running with --no-media; disabling media/face-tracking calls"
+                )
+            self._media_available = False
+            self._tracking_on = False
+            self._face_lost_at = None
+            return True
+        return False
+
     async def _confirm_tracking_disabled(self, *, allow_restart: bool = True) -> bool:
-        """Disable tracking and confirm daemon accepted it before any motion."""
+        """Disable tracking and confirm daemon accepted it before any motion.
+
+        When the daemon is confirmed running in `--no-media` mode, media/tracking
+        endpoints are unavailable by design so no tracking/disable call is needed.
+        """
+        if not self._media_available:
+            self._tracking_on = False
+            return True
         try:
             ok = await self.client.tracking_disable()
             if ok:
@@ -410,6 +469,9 @@ class ReachyPlugin(Plugin):
                 return True
             return False
         except Exception as exc:
+            if self._is_http_503(exc) and await self._probe_no_media():
+                self._record_success()
+                return True
             await self._record_failure("tracking_disable", exc, allow_restart=allow_restart)
             return False
 
@@ -455,6 +517,9 @@ class ReachyPlugin(Plugin):
         self._move_index += 1
         return move
 
+    def _peek_thinking_move(self) -> str:
+        return THINKING_MOVES[self._thinking_move_index % len(THINKING_MOVES)]
+
     # ── Plugin observer hooks (never raise, never block voice/arm) ──
 
     async def on_wake(self, data: dict) -> None:
@@ -480,15 +545,20 @@ class ReachyPlugin(Plugin):
     # ── Core behaviors (directly testable without sleeps) ──
 
     async def handle_wake(self) -> bool:
-        """On wake: query DoA if enabled; turn toward speaker if valid, else silently skip."""
-        if not self.config.enabled or not self.config.doa_enabled:
+        """On wake: query DoA if enabled and media available; turn toward speaker if valid, else silently skip."""
+        if not self.config.enabled or not self.config.doa_enabled or not self._media_available:
             return False
         if self._in_backoff() or self._arm_watching:
             return False
         async with self._lock:
+            if not self._media_available or self._in_backoff() or self._arm_watching:
+                return False
             try:
                 doa = await self.client.get_doa()
             except Exception as exc:
+                if self._is_http_503(exc) and await self._probe_no_media():
+                    self._record_success()
+                    return False
                 # Degrade silently on DoA errors (B31/B33)
                 await self._record_failure("get_doa", exc)
                 return False
@@ -534,24 +604,35 @@ class ReachyPlugin(Plugin):
                 if not await self._attempt_neutral_recovery_locked(op="pending_neutral_recovery"):
                     return
             if phase == "listening":
-                try:
-                    enabled = await self.client.tracking_enable(weight=1.0)
-                    self._record_success()
-                except Exception as exc:
-                    await self._record_failure("listening_tracking_enable", exc)
-                    return
+                enabled = False
+                if self._media_available:
+                    try:
+                        enabled = await self.client.tracking_enable(weight=1.0)
+                        self._record_success()
+                    except Exception as exc:
+                        if self._is_http_503(exc) and await self._probe_no_media():
+                            self._record_success()
+                            enabled = False
+                        else:
+                            await self._record_failure("listening_tracking_enable", exc)
+                            return
 
                 face_ok = False
-                if enabled:
+                if enabled and self._media_available:
                     self._tracking_on = True
                     try:
                         face_ok = await self.client.face_detected()
                         self._record_success()
                     except Exception as exc:
-                        await self._record_failure("listening_face_check", exc)
-                        face_ok = False
+                        if self._is_http_503(exc) and await self._probe_no_media():
+                            self._record_success()
+                            enabled = False
+                            face_ok = False
+                        else:
+                            await self._record_failure("listening_face_check", exc)
+                            face_ok = False
                 if not enabled or not face_ok:
-                    # No face detected (or tracking unavailable) -> confirm tracking off, play attentive2.
+                    # No face detected (or tracking/media unavailable) -> confirm tracking off, play attentive2.
                     if await self._confirm_tracking_disabled():
                         try:
                             await self.client.play_move("attentive2")
@@ -564,10 +645,16 @@ class ReachyPlugin(Plugin):
                 if not await self._confirm_tracking_disabled():
                     return
                 try:
-                    await self.client.goto(yaw=0.06, pitch=0.02, roll=0.0, duration=0.8)
+                    running = await self.client.running_moves()
+                    if running:
+                        self._record_success()
+                        return
+                    move = self._peek_thinking_move()
+                    await self.client.play_move(move)
+                    self._thinking_move_index += 1
                     self._record_success()
                 except Exception as exc:
-                    await self._record_failure("thinking_goto", exc)
+                    await self._record_failure("thinking_play_move", exc)
 
             elif phase == "speaking":
                 if not await self._confirm_tracking_disabled():
@@ -619,9 +706,9 @@ class ReachyPlugin(Plugin):
     async def idle_tick(self, *, now: float | None = None) -> str:
         """Periodic idle behavior:
         - If a previous stop_motion neutralization failed, retry it first upon recovery.
-        - Tracking on & face lost >= 10s -> disable tracking
-        - Tracking off & >= 15s since last scan -> re-enable tracking (scan)
-        - Tracking off & >= 8s since last gaze -> confirm tracking off & micro-gaze
+        - When media/tracking is available:
+          - Tracking on & face lost >= 10s -> disable tracking
+          - Tracking off & >= 15s since last scan -> re-enable tracking (scan)
         """
         if not self.config.enabled or self._arm_watching:
             return "skip"
@@ -638,11 +725,16 @@ class ReachyPlugin(Plugin):
                 return "neutral_recovered" if ok else "error"
             if self._phase != "idle":
                 return "skip"
+            if not self._media_available:
+                return "noop"
             if self._tracking_on:
                 try:
                     detected = await self.client.face_detected()
                     self._record_success()
                 except Exception as exc:
+                    if self._is_http_503(exc) and await self._probe_no_media():
+                        self._record_success()
+                        return "noop"
                     await self._record_failure("idle_face_detected", exc)
                     return "error"
                 if detected:
@@ -670,27 +762,10 @@ class ReachyPlugin(Plugin):
                             return "scan_enabled"
                         return "scan_unavailable"
                     except Exception as exc:
+                        if self._is_http_503(exc) and await self._probe_no_media():
+                            self._record_success()
+                            return "noop"
                         await self._record_failure("idle_scan_enable", exc)
-                        return "error"
-                if (t - self._last_gaze_at) >= self._idle_gaze_interval_s:
-                    if not await self._confirm_tracking_disabled():
-                        return "error"
-                    try:
-                        await self.client.goto(
-                            yaw=self._rng.uniform(-0.05, 0.05),
-                            pitch=self._rng.uniform(-0.02, 0.03),
-                            roll=self._rng.uniform(-0.03, 0.03),
-                            antennas=(
-                                self._rng.uniform(-0.06, 0.06),
-                                self._rng.uniform(-0.06, 0.06),
-                            ),
-                            duration=1.4,
-                        )
-                        self._last_gaze_at = t
-                        self._record_success()
-                        return "gaze_wander"
-                    except Exception as exc:
-                        await self._record_failure("idle_gaze_wander", exc)
                         return "error"
                 return "noop"
 
@@ -973,8 +1048,10 @@ __all__ = [
     "ACTIVE_RUN_PHASES",
     "EMOTIONS_DATASET",
     "ReachyClient",
+    "ReachyHTTPError",
     "ReachyPlugin",
     "SAFE_MOVE_POOL",
     "TERMINAL_RUN_STATUSES",
+    "THINKING_MOVES",
     "compute_world_yaw_target",
 ]

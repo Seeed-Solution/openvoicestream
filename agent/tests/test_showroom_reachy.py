@@ -20,7 +20,9 @@ from ovs_agent.apps.showroom_director.config import (
     ShowroomConfig,
 )
 from ovs_agent.apps.showroom_director.reachy_plugin import (
+    EMOTIONS_DATASET,
     SAFE_MOVE_POOL,
+    THINKING_MOVES,
     ReachyClient,
     ReachyPlugin,
 )
@@ -34,6 +36,10 @@ class FakeReachyServer:
         self.calls: list[tuple[str, str, Any]] = []
         self.tracking_enabled: bool = False
         self.tracking_disable_fails: bool = False
+        self.tracking_status_override: int | None = None
+        self.no_media_mode: bool = False
+        self.daemon_status_response: Any = None
+        self.daemon_status_code: int | None = None
         self.face_detected: bool = True
         self.doa_response: Any = None
         self.doa_status: int = 200
@@ -91,10 +97,27 @@ class FakeReachyServer:
         if self.fail_all_status is not None:
             return web.json_response({"error": "injected"}, status=self.fail_all_status)
 
+        if path == "/api/daemon/status":
+            if self.daemon_status_code is not None:
+                return web.Response(status=self.daemon_status_code)
+            if self.daemon_status_response is not None:
+                return web.json_response(self.daemon_status_response)
+            if self.no_media_mode:
+                return web.json_response({"state": "running", "no_media": True})
+            return web.json_response({"ok": True})
+
         if path == "/api/state/doa":
+            if self.no_media_mode and self.doa_status == 200 and self.doa_response is None:
+                return web.json_response({"detail": "media disabled"}, status=503)
             if self.doa_status != 200:
                 return web.Response(status=self.doa_status)
             return web.json_response(self.doa_response)
+
+        if path.startswith("/api/media/tracking/"):
+            if self.tracking_status_override is not None:
+                return web.json_response({"detail": "tracking error"}, status=self.tracking_status_override)
+            if self.no_media_mode:
+                return web.json_response({"detail": "media disabled"}, status=503)
 
         if path == "/api/media/tracking/enable":
             self.tracking_enabled = True
@@ -163,7 +186,6 @@ async def test_B30_four_phases_and_tracking_disabled_before_every_motion() -> No
             speaking_interval_s=10.0,
             idle_face_lost_s=10.0,
             idle_scan_interval_s=15.0,
-            idle_gaze_interval_s=8.0,
         )
         try:
             # 1) listening WITH face -> tracking enabled, no attentive2 needed.
@@ -178,11 +200,13 @@ async def test_B30_four_phases_and_tracking_disabled_before_every_motion() -> No
             assert reachy_srv.tracking_enabled is False
             assert any(p.endswith("/attentive2") for _, p, _ in reachy_srv.calls)
 
-            # 3) thinking -> disables tracking & goto yaw=0.06, pitch=0.02.
+            # 3) thinking -> disables tracking & plays official thoughtful1 (no handwritten goto).
+            gotos_before_thinking = sum(1 for _, p, _ in reachy_srv.calls if p == "/api/move/goto")
             await plugin.handle_phase("thinking")
-            goto_bodies = [b for _, p, b in reachy_srv.calls if p == "/api/move/goto"]
-            assert goto_bodies[-1]["head_pose"]["yaw"] == pytest.approx(0.06)
-            assert goto_bodies[-1]["head_pose"]["pitch"] == pytest.approx(0.02)
+            gotos_after_thinking = sum(1 for _, p, _ in reachy_srv.calls if p == "/api/move/goto")
+            assert gotos_after_thinking == gotos_before_thinking
+            play_paths = [p for _, p, _ in reachy_srv.calls if p.startswith("/api/move/play/")]
+            assert play_paths[-1] == f"/api/move/play/recorded-move-dataset/{EMOTIONS_DATASET}/thoughtful1"
 
             # 4) speaking -> disables tracking, neutral pose, then safe pool move at +10s.
             await plugin.handle_phase("speaking")
@@ -195,7 +219,7 @@ async def test_B30_four_phases_and_tracking_disabled_before_every_motion() -> No
             play_paths = [p for _, p, _ in reachy_srv.calls if p.startswith("/api/move/play/")]
             assert any(p.rsplit("/", 1)[-1] in SAFE_MOVE_POOL for p in play_paths)
 
-            # 5) idle -> tracking on & face lost >= 10s disables tracking; +8s micro-gaze; +15s rescan.
+            # 5) idle -> tracking on & face lost >= 10s disables tracking; no handwritten goto; +15s rescan.
             await plugin.handle_phase("idle")
             plugin._tracking_on = True
             reachy_srv.tracking_enabled = True
@@ -204,10 +228,11 @@ async def test_B30_four_phases_and_tracking_disabled_before_every_motion() -> No
             assert await plugin.idle_tick(now=110.5) == "tracking_disabled"
             assert reachy_srv.tracking_enabled is False
 
-            # After 8s with tracking off -> micro-gaze wander.
-            plugin._last_gaze_at = 110.5
+            # Before scan interval elapses -> noop, zero handwritten goto calls!
             plugin._last_scan_at = 110.5
-            assert await plugin.idle_tick(now=119.0) == "gaze_wander"
+            gotos_before_idle = sum(1 for _, p, _ in reachy_srv.calls if p == "/api/move/goto")
+            assert await plugin.idle_tick(now=119.0) == "noop"
+            assert sum(1 for _, p, _ in reachy_srv.calls if p == "/api/move/goto") == gotos_before_idle
 
             # After 15s since last scan -> re-enables tracking to scan.
             assert await plugin.idle_tick(now=126.0) == "scan_enabled"
@@ -223,6 +248,7 @@ async def test_B30_four_phases_and_tracking_disabled_before_every_motion() -> No
             new_paths = [p for _, p, _ in reachy_srv.calls[calls_before:]]
             assert "/api/media/tracking/disable" in new_paths
             assert "/api/move/goto" not in new_paths
+            assert not any(p.startswith("/api/move/play/") for p in new_paths)
         finally:
             await plugin.client.close()
 
@@ -786,3 +812,223 @@ async def test_B32_C1_stop_racing_on_arm_started_never_turns_or_creates_timer() 
         finally:
             allow_goto_finish.set()
             await plugin.stop()
+
+
+# ── Official emotion moves (no handwritten pose motions) & --no-media mode ───
+
+
+@pytest.mark.asyncio
+async def test_thinking_plays_official_thoughtful_moves_and_skips_when_running() -> None:
+    """thinking 阶段仅调用官方 emotions library (thoughtful1/thoughtful2)，无手写 goto，有运行中动作时不叠加。"""
+    async with FakeReachyServer() as reachy_srv:
+        cfg = ReachyConfig(enabled=True, base_url=reachy_srv.base_url, transport="wired")
+        plugin = ReachyPlugin(app=None, config=cfg)
+        try:
+            # 1) First thinking call plays thoughtful1, zero goto.
+            await plugin.handle_phase("thinking")
+            # 2) Second thinking call rotates to thoughtful2, zero goto.
+            await plugin.handle_phase("thinking")
+            # 3) When a move is already running, thinking does not play another move.
+            reachy_srv.running_moves = [{"uuid": "busy-move-1"}]
+            await plugin.handle_phase("thinking")
+
+            assert not any(p == "/api/move/goto" for _, p, _ in reachy_srv.calls)
+            play_paths = [p for _, p, _ in reachy_srv.calls if p.startswith("/api/move/play/")]
+            assert play_paths == [
+                f"/api/move/play/recorded-move-dataset/{EMOTIONS_DATASET}/{m}"
+                for m in THINKING_MOVES
+            ]
+            _assert_every_motion_preceded_by_confirmed_tracking_disable(reachy_srv.calls)
+        finally:
+            await plugin.stop()
+
+
+@pytest.mark.asyncio
+async def test_idle_tick_never_emits_handwritten_goto() -> None:
+    """idle_tick 不编造随机头部/天线 goto，仅负责追踪超时关闭与定时扫描（及待补回中）。"""
+    async with FakeReachyServer() as reachy_srv:
+        cfg = ReachyConfig(enabled=True, base_url=reachy_srv.base_url, transport="wired")
+        plugin = ReachyPlugin(
+            app=None,
+            config=cfg,
+            idle_face_lost_s=10.0,
+            idle_scan_interval_s=15.0,
+        )
+        try:
+            await plugin.handle_phase("idle")
+            plugin._last_scan_at = 100.0
+            for t in (101.0, 105.0, 108.5, 112.0, 114.9):
+                assert await plugin.idle_tick(now=t) == "noop"
+
+            # Scan triggers at +15s without any goto.
+            assert await plugin.idle_tick(now=115.5) == "scan_enabled"
+            reachy_srv.face_detected = False
+            assert await plugin.idle_tick(now=120.0) == "face_lost_wait"
+            assert await plugin.idle_tick(now=126.0) == "tracking_disabled"
+            assert await plugin.idle_tick(now=135.0) == "noop"
+
+            assert not any(p == "/api/move/goto" for _, p, _ in reachy_srv.calls)
+        finally:
+            await plugin.stop()
+
+
+@pytest.mark.asyncio
+async def test_no_media_mode_skips_tracking_without_blocking_or_backoff() -> None:
+    """--no-media (state=running, no_media=True): 503 不阻塞转头/回正/listening/thinking，不触发退避或误报故障。"""
+    # Subcase 1: Discovered lazily on first tracking 503 (without calling start()).
+    async with FakeReachyServer() as reachy_srv:
+        reachy_srv.no_media_mode = True
+        cfg = ReachyConfig(enabled=True, base_url=reachy_srv.base_url, transport="wired")
+        plugin = ReachyPlugin(app=None, config=cfg, arm_azimuth_deg=30.0)
+        try:
+            turned = await plugin.on_arm_started(expected_duration_s=30.0)
+            assert turned is True
+            assert plugin._media_available is False
+            assert plugin._consecutive_failures == 0
+            assert plugin._backoff_until == 0.0
+            gotos = [b for _, p, b in reachy_srv.calls if p == "/api/move/goto"]
+            assert len(gotos) == 1
+            assert gotos[0]["head_pose"]["yaw"] == pytest.approx(math.radians(30.0), abs=1e-3)
+
+            # Subsequent calls must skip /api/media/tracking/* completely.
+            calls_after_detect = len(reachy_srv.calls)
+            await plugin.on_arm_ended()
+            await plugin.handle_phase("listening")
+            await plugin.handle_phase("thinking")
+            await plugin.handle_phase("idle")
+            assert await plugin.idle_tick(now=1000.0) == "noop"
+            assert await plugin.handle_wake() is False
+
+            later_paths = [p for _, p, _ in reachy_srv.calls[calls_after_detect:]]
+            assert not any(p.startswith("/api/media/tracking/") for p in later_paths)
+            assert "/api/state/doa" not in later_paths
+            assert f"/api/move/play/recorded-move-dataset/{EMOTIONS_DATASET}/attentive2" in later_paths
+            assert f"/api/move/play/recorded-move-dataset/{EMOTIONS_DATASET}/thoughtful1" in later_paths
+            assert plugin._consecutive_failures == 0
+            assert plugin._backoff_until == 0.0
+            gotos = [b for _, p, b in reachy_srv.calls if p == "/api/move/goto"]
+            assert gotos[-1]["head_pose"]["yaw"] == pytest.approx(0.0)
+            assert gotos[-1]["body_yaw"] == pytest.approx(0.0)
+        finally:
+            await plugin.stop()
+
+    # Subcase 1b: Discovered lazily on listening tracking_enable 503 -> directly plays attentive2 with zero backoff.
+    async with FakeReachyServer() as reachy_srv:
+        reachy_srv.no_media_mode = True
+        cfg = ReachyConfig(enabled=True, base_url=reachy_srv.base_url, transport="wired")
+        plugin = ReachyPlugin(app=None, config=cfg)
+        try:
+            await plugin.handle_phase("listening")
+            assert plugin._media_available is False
+            assert plugin._consecutive_failures == 0
+            assert plugin._backoff_until == 0.0
+            paths = [p for _, p, _ in reachy_srv.calls]
+            assert "/api/media/tracking/enable" in paths
+            assert "/api/daemon/status" in paths
+            assert "/api/media/tracking/disable" not in paths
+            assert f"/api/move/play/recorded-move-dataset/{EMOTIONS_DATASET}/attentive2" in paths
+        finally:
+            await plugin.stop()
+
+    # Subcase 2: Discovered upfront during start() -> zero /api/media/tracking/* calls ever.
+    async with FakeReachyServer() as reachy_srv:
+        reachy_srv.no_media_mode = True
+        cfg = ReachyConfig(enabled=True, base_url=reachy_srv.base_url, transport="wired")
+        plugin = ReachyPlugin(app=None, config=cfg, arm_azimuth_deg=25.0, loop_tick_s=60.0)
+        try:
+            await plugin.start()
+            assert plugin._media_available is False
+            await plugin.handle_phase("listening")
+            assert await plugin.on_arm_started(expected_duration_s=30.0) is True
+            await plugin.on_arm_ended()
+            await plugin.handle_phase("idle")
+            assert await plugin.idle_tick(now=1000.0) == "noop"
+
+            all_paths = [p for _, p, _ in reachy_srv.calls]
+            assert "/api/daemon/status" in all_paths
+            assert not any(p.startswith("/api/media/tracking/") for p in all_paths)
+            assert f"/api/move/play/recorded-move-dataset/{EMOTIONS_DATASET}/attentive2" in all_paths
+            assert plugin._consecutive_failures == 0
+            assert plugin._backoff_until == 0.0
+        finally:
+            await plugin.stop()
+
+    # Subcase 3: Un-stubbed /api/daemon/status (404) must NOT assume --no-media.
+    async with FakeReachyServer() as reachy_srv:
+        reachy_srv.tracking_status_override = 503
+        reachy_srv.daemon_status_code = 404
+        cfg = ReachyConfig(enabled=True, base_url=reachy_srv.base_url, transport="wired")
+        plugin = ReachyPlugin(app=None, config=cfg, arm_azimuth_deg=25.0)
+        try:
+            turned = await plugin.on_arm_started(expected_duration_s=30.0)
+            assert turned is False
+            assert plugin._media_available is True
+            assert plugin._consecutive_failures == 1
+            assert plugin._backoff_until > 0.0
+            assert not any(p == "/api/move/goto" for _, p, _ in reachy_srv.calls)
+        finally:
+            await plugin.stop()
+
+
+@pytest.mark.asyncio
+async def test_daemon_error_or_disconnect_still_backs_off_and_wireless_never_restarts() -> None:
+    """daemon state=error 或真实断连仍正常计失败并指数退避，且 wireless 绝不重启 daemon。"""
+    # Subcase 1: daemon reports state="error" (e.g. USB disconnected) even with no_media=True.
+    async with FakeReachyServer() as reachy_srv:
+        reachy_srv.tracking_status_override = 503
+        reachy_srv.daemon_status_response = {"state": "error", "no_media": True}
+        cfg = ReachyConfig(
+            enabled=True,
+            base_url=reachy_srv.base_url,
+            transport="wireless",
+            allow_daemon_restart=True,
+        )
+        plugin = ReachyPlugin(
+            app=None,
+            config=cfg,
+            failure_limit=2,
+            base_backoff_s=0.05,
+            max_backoff_s=1.0,
+            restart_cooldown_s=0.0,
+        )
+        try:
+            for _ in range(4):
+                plugin._backoff_until = 0.0
+                await plugin.handle_phase("listening")
+                assert plugin._backoff_until > 0.0
+            assert plugin._media_available is True
+            assert plugin._consecutive_failures == 4
+            assert reachy_srv.daemon_restarts == 0
+            assert plugin.daemon_restart_count == 0
+            assert not any(p.startswith("/api/move/play/") for _, p, _ in reachy_srv.calls)
+        finally:
+            await plugin.stop()
+
+    # Subcase 2: Real disconnect (closed loopback port) still records failures, backs off, and never restarts wireless.
+    async with FakeReachyServer() as tmp_srv:
+        dead_url = tmp_srv.base_url
+    cfg = ReachyConfig(
+        enabled=True,
+        base_url=dead_url,
+        transport="wireless",
+        allow_daemon_restart=True,
+    )
+    plugin = ReachyPlugin(
+        app=None,
+        config=cfg,
+        client=ReachyClient(dead_url, timeout_s=0.2),
+        failure_limit=2,
+        base_backoff_s=0.05,
+        max_backoff_s=1.0,
+        restart_cooldown_s=0.0,
+    )
+    try:
+        for _ in range(3):
+            plugin._backoff_until = 0.0
+            await plugin.handle_phase("thinking")
+            assert plugin._backoff_until > 0.0
+        assert plugin._media_available is True
+        assert plugin._consecutive_failures == 3
+        assert plugin.daemon_restart_count == 0
+    finally:
+        await plugin.stop()
