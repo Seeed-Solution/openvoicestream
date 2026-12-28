@@ -336,7 +336,13 @@ async def execute_tts_clone(
     raise BackendNotReadyError("tts")
 
 
-async def _decode(backend: Any, audio: bytes, language: str) -> Any:
+async def _decode(
+    backend: Any,
+    audio: bytes,
+    language: str,
+    *,
+    context: str | None = None,
+) -> Any:
     """Decode one clip off the event loop, segmenting it when it is too long.
 
     Two things happen here rather than in each transport, because this is the
@@ -362,9 +368,10 @@ async def _decode(backend: Any, audio: bytes, language: str) -> Any:
 
     def _run() -> Any:
         from server.core import asr_segmenter as _seg
+        from server.core.asr_context import transcribe_with_context
         try:
             segmented = _seg.maybe_transcribe_segmented(
-                backend, audio, language=language
+                backend, audio, language=language, context=context
             )
         except Exception:
             logger.exception(
@@ -373,7 +380,9 @@ async def _decode(backend: Any, audio: bytes, language: str) -> Any:
             segmented = None
         if segmented is not None:
             return _SegmentedResult(segmented)
-        return backend.transcribe(audio, language=language)
+        return transcribe_with_context(
+            backend, audio, language=language, context=context
+        )
 
     return await loop.run_in_executor(None, _run)
 
@@ -398,6 +407,7 @@ async def execute_asr(
     coordinator: Any,
     metrics_module: Any | None = None,
     prepare: Callable[[Any], None] | None = None,
+    context: str | None = None,
 ) -> ASRExecutionResult:
     """Execute one non-streaming ASR request under shared ownership."""
 
@@ -409,7 +419,7 @@ async def execute_asr(
             # queueing and begins only once the backend may execute.
             started = time.perf_counter()
             try:
-                result = await _decode(backend, audio, language)
+                result = await _decode(backend, audio, language, context=context)
             except BaseException:
                 raise
         if metrics_module is not None:
