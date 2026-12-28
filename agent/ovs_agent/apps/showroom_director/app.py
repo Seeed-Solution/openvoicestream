@@ -86,12 +86,21 @@ def _validate_showroom_kws_assets(
     elif shutil.which(cli) is None:
         raise RuntimeError(f"runtime KWS dependency missing: CLI {cli!r} not found on PATH")
 
-    asset_checks = (
+    tokens_type = str(compiler_config.get("tokens_type") or "phone+ppinyin").strip().lower()
+    uses_bpe = "bpe" in tokens_type
+    asset_checks: list[tuple[str, str]] = [
         ("tokens", str(compiler_config.get("tokens") or model_config.get("tokens") or "")),
-        ("lexicon", str(compiler_config.get("lexicon") or "")),
-        ("encoder", str(model_config.get("encoder") or "")),
-        ("decoder", str(model_config.get("decoder") or "")),
-        ("joiner", str(model_config.get("joiner") or "")),
+    ]
+    if uses_bpe:
+        asset_checks.append(("bpe_model", str(compiler_config.get("bpe_model") or "")))
+    if (not uses_bpe) or ("phone" in tokens_type) or ("lexicon" in tokens_type):
+        asset_checks.append(("lexicon", str(compiler_config.get("lexicon") or "")))
+    asset_checks.extend(
+        (
+            ("encoder", str(model_config.get("encoder") or "")),
+            ("decoder", str(model_config.get("decoder") or "")),
+            ("joiner", str(model_config.get("joiner") or "")),
+        )
     )
     missing: list[str] = []
     for name, raw_path in asset_checks:
@@ -122,8 +131,9 @@ def _resolve_showroom_kws_phrases(
     kws_compiler = compiler or PhraseCompiler(
         tokens=str(compiler_config.get("tokens") or model_config.get("tokens") or ""),
         lexicon=str(compiler_config.get("lexicon") or ""),
+        bpe_model=str(compiler_config.get("bpe_model") or ""),
         cli=str(compiler_config.get("cli", "sherpa-onnx-cli")),
-        tokens_type=str(compiler_config.get("tokens_type", "phone+ppinyin")),
+        tokens_type=str(compiler_config.get("tokens_type") or "phone+ppinyin"),
         timeout_s=float(compiler_config.get("timeout_s", 10.0)),
     )
     persisted, state_path = _read_persisted_phrases_info(wake)

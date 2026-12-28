@@ -131,9 +131,17 @@ services:
       PIPELINE_MODE: ${PIPELINE_MODE:-wake_word}
       SLEEP_TIMEOUT_S: ${SLEEP_TIMEOUT_S:-90}
       WAKEWORD_BACKEND: ${WAKEWORD_BACKEND:-sherpa_onnx}
+      WAKEWORD_MODEL_DIR: ${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}
+      WAKEWORD_ENCODER_FILE: ${WAKEWORD_ENCODER_FILE:-encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx}
+      WAKEWORD_DECODER_FILE: ${WAKEWORD_DECODER_FILE:-decoder-epoch-13-avg-2-chunk-8-left-64.onnx}
+      WAKEWORD_JOINER_FILE: ${WAKEWORD_JOINER_FILE:-joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx}
+      WAKEWORD_TOKENS_TYPE: ${WAKEWORD_TOKENS_TYPE:-phone+ppinyin}
+      WAKEWORD_LEXICON_FILE: ${WAKEWORD_LEXICON_FILE:-en.phone}
+      WAKEWORD_BPE_MODEL_FILE: ${WAKEWORD_BPE_MODEL_FILE:-bpe.model}
       WAKEWORD_PHRASE: ${WAKEWORD_PHRASE:-HELLO ROBOT}
       WAKEWORD_PHRASE_2: ${WAKEWORD_PHRASE_2-你好小智}
       WAKEWORD_THRESHOLD: ${WAKEWORD_THRESHOLD:-0.25}
+      WAKEWORD_SCORE: ${WAKEWORD_SCORE:-1.0}
       WAKEWORD_MIC_SKIP_MS: ${WAKEWORD_MIC_SKIP_MS:-120}
       # Action-only default (contract v1.3): NoopLLM, zero LLM traffic.
       # To opt into external dialogue later, set DIALOGUE_ENABLED=true,

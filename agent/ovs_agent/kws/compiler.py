@@ -31,16 +31,43 @@ class PhraseCompiler:
         self,
         *,
         tokens: str,
-        lexicon: str,
+        lexicon: str = "",
+        bpe_model: str = "",
         cli: str = "sherpa-onnx-cli",
         tokens_type: str = "phone+ppinyin",
         timeout_s: float = 10.0,
     ) -> None:
         self.tokens = str(tokens)
         self.lexicon = str(lexicon)
+        self.bpe_model = str(bpe_model)
         self.cli = str(cli)
         self.tokens_type = str(tokens_type)
         self.timeout_s = float(timeout_s)
+
+    def _build_argv(self, raw_path: Path, out_path: Path) -> list[str]:
+        tokens_type_lower = self.tokens_type.strip().lower()
+        uses_bpe = "bpe" in tokens_type_lower
+        argv = [
+            self.cli,
+            "text2token",
+            "--tokens",
+            self.tokens,
+            "--tokens-type",
+            self.tokens_type,
+        ]
+        if uses_bpe:
+            if not self.bpe_model.strip():
+                raise ValueError(
+                    f"bpe_model is required when tokens_type={self.tokens_type!r}"
+                )
+            argv.extend(["--bpe-model", self.bpe_model])
+        if (not uses_bpe) or (
+            ("phone" in tokens_type_lower or "lexicon" in tokens_type_lower)
+            and bool(self.lexicon.strip())
+        ):
+            argv.extend(["--lexicon", self.lexicon])
+        argv.extend([str(raw_path), str(out_path)])
+        return argv
 
     @staticmethod
     def normalise(phrases: Sequence[str]) -> tuple[str, ...]:
@@ -68,24 +95,14 @@ class PhraseCompiler:
             os.chmod(tmp, 0o700)
             raw_path = Path(tmp) / "keywords.raw.txt"
             out_path = Path(tmp) / "keywords.txt"
-            argv = [
-                self.cli,
-                "text2token",
-                "--tokens",
-                self.tokens,
-                "--tokens-type",
-                self.tokens_type,
-                "--lexicon",
-                self.lexicon,
-                str(raw_path),
-                str(out_path),
-            ]
+            argv = self._build_argv(raw_path, out_path)
             # Compile one phrase at a time so:
             #  1) a single bad phrase can never be silently dropped or shift
             #     another phrase's @label (sherpa-onnx-cli drops failed lines),
             #  2) error messages identify the exact offending phrase.
-            # Uppercase ASCII runs for lexicon lookup (en.phone is uppercase)
-            # while preserving the caller's display label after @.
+            # Uppercase ASCII runs for lexicon/BPE lookup (en.phone and
+            # GigaSpeech bpe.model are uppercase) while preserving the caller's
+            # display label after @.
             for phrase in normalised:
                 lookup = _ASCII_LOWER_RE.sub(lambda m: m.group(0).upper(), phrase)
                 label = phrase.replace(" ", "_")

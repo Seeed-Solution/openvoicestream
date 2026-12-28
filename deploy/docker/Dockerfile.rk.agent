@@ -78,6 +78,19 @@ RUN mkdir -p /opt/ovs/models \
     && test -f "/opt/ovs/models/${KWS_MODEL_NAME}/en.phone" \
     && rm -f /tmp/kws.tar.bz2
 
+# Pre-bundle English BPE KWS model (GigaSpeech) alongside zh-en so English-first
+# deployments can switch via WAKEWORD_* env vars without rebuilding the image.
+ARG KWS_EN_MODEL_NAME=sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01
+ARG KWS_EN_MODEL_URL=https://ghproxy.net/https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2
+ARG KWS_EN_MODEL_SHA256=f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a
+RUN mkdir -p /opt/ovs/models \
+    && curl -fL --retry 5 --retry-all-errors "${KWS_EN_MODEL_URL}" -o /tmp/kws-en.tar.bz2 \
+    && echo "${KWS_EN_MODEL_SHA256}  /tmp/kws-en.tar.bz2" | sha256sum -c - \
+    && tar -xjf /tmp/kws-en.tar.bz2 -C /opt/ovs/models \
+    && test -f "/opt/ovs/models/${KWS_EN_MODEL_NAME}/tokens.txt" \
+    && test -f "/opt/ovs/models/${KWS_EN_MODEL_NAME}/bpe.model" \
+    && rm -f /tmp/kws-en.tar.bz2
+
 # ── agent ─────────────────────────────────────────────────────────────────
 COPY agent/pyproject.toml /opt/slv/agent/pyproject.toml
 COPY agent/README.md      /opt/slv/agent/README.md

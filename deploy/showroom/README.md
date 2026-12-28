@@ -73,7 +73,18 @@ cp deploy/showroom/.env.example deploy/showroom/.env
 - **双唤醒词配置（默认英文 `HELLO ROBOT` + 中文 `你好小智`）**：
   - `WAKEWORD_PHRASE=HELLO ROBOT`、`WAKEWORD_PHRASE_2=你好小智`（留空 `WAKEWORD_PHRASE_2=` 可停用第二个唤醒词；英文填 `Hello Robot` 也会自动转大写查词典并保留显示标签）。
   - **优先级**：若曾通过 `PATCH /api/wakeword/runtime` 修改过唤醒词，结果会持久化到 `state_path`（默认容器卷 `/var/lib/ovs-agent/wakeword.json`），**重启后优先于 `.env`**；且运行时 `PATCH` 不会更新 `router` 构造时传入的 `wake_phrases`。要让 `.env` 新唤醒词生效并同步到路由器，需清理旧 `wakeword.json`（或未曾调用 PATCH）后执行 `docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env up -d --force-recreate director`。
-  - **不可用英文词（未验证/不在 `en.phone` 词典）**：已知 `HEY REACHY`、`HEY SEEED` 无法编译，启动/编译会直接报错并指明具体词（不再静默丢弃或错配标签）；已知可编译组合有 `HELLO ROBOT`、`HI ROBOT`、`HELLO JARVIS`、`HEY 小智`、`你好小智`（仅验证编译与模型加载，**真机唤醒率与噪声下检测率未验证**）。
+  - **不可用英文词（默认 `zh-en` `en.phone` 词典限制）**：默认模型 `sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20` 对英文依赖 CMUdict `en.phone`，已知 `HEY REACHY`、`HEY SEEED` 无法编译，启动/编译会直接报错并指明具体词（不再静默丢弃或错配标签）；已知可编译组合有 `HELLO ROBOT`、`HI ROBOT`、`HELLO JARVIS`、`HEY 小智`、`你好小智`。
+  - **英文优先切换 GigaSpeech BPE 模型（预装于 `director` 镜像）**：若现场以英文唤醒为主或需自定义 `HEY REACHY` / `HELLO SEEED` / `HEY JARVIS` 等任意英文短语，可在 `.env` 中覆盖以下变量并重建 `director` 容器（默认不设置时保持 `zh-en` 行为不变）：
+    ```bash
+    WAKEWORD_MODEL_DIR=/opt/ovs/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01
+    WAKEWORD_ENCODER_FILE=encoder-epoch-12-avg-2-chunk-16-left-64.onnx
+    WAKEWORD_DECODER_FILE=decoder-epoch-12-avg-2-chunk-16-left-64.onnx
+    WAKEWORD_JOINER_FILE=joiner-epoch-12-avg-2-chunk-16-left-64.onnx
+    WAKEWORD_TOKENS_TYPE=bpe
+    WAKEWORD_BPE_MODEL_FILE=bpe.model
+    WAKEWORD_PHRASE=HEY REACHY
+    WAKEWORD_PHRASE_2=
+    ```
 - `OVS_AUTO_DOWNLOAD_ARTIFACTS=1`（**首次启动必须联网**以填充全新 `showroom-speech-models` 卷；离线预置见第 6 步）
 - `SLEEP_TIMEOUT_S=90`（建议设 `90`–`120` 秒，须长于最长动作总时长；详见 §6 安全须知）
 - `ARM_AZIMUTH_DEG=<Reachy 看向机械臂的方位角，度；正左负右：正值为 Reachy 左侧/逆时针，负值为 Reachy 右侧/顺时针，0 为正前方>`

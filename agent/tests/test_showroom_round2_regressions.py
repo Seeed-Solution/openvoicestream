@@ -1031,3 +1031,229 @@ async def test_L3_reachy_arm_ended_neutral_failure_recovers_on_reconnect() -> No
             assert last_goto["body_yaw"] == 0.0
         finally:
             await plugin.stop()
+
+
+# ── KWS BPE model support (GigaSpeech English BPE + zh-en backward compatibility) ──
+
+
+def test_showroom_kws_assets_validation_bpe_and_phone_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_validate_showroom_kws_assets validates bpe_model for bpe mode and skips en.phone."""
+    import importlib.util
+    import shutil
+
+    from ovs_agent.apps.showroom_director.app import _validate_showroom_kws_assets
+
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: object() if name == "sherpa_onnx" else None,
+    )
+    monkeypatch.setattr(shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+
+    for fname in ("tokens.txt", "encoder.onnx", "decoder.onnx", "joiner.onnx"):
+        (tmp_path / fname).write_bytes(b"stub")
+
+    model_cfg = {
+        "tokens": str(tmp_path / "tokens.txt"),
+        "encoder": str(tmp_path / "encoder.onnx"),
+        "decoder": str(tmp_path / "decoder.onnx"),
+        "joiner": str(tmp_path / "joiner.onnx"),
+    }
+    bpe_path = tmp_path / "bpe.model"
+    lexicon_path = tmp_path / "en.phone"
+
+    # 1) Pure bpe mode: passes with bpe.model present and NO en.phone file
+    #    (even when compiler.lexicon points to default non-existent en.phone).
+    bpe_path.write_bytes(b"bpe")
+    _validate_showroom_kws_assets(
+        model_cfg,
+        {
+            "tokens": str(tmp_path / "tokens.txt"),
+            "lexicon": str(lexicon_path),
+            "bpe_model": str(bpe_path),
+            "tokens_type": "bpe",
+        },
+    )
+
+    # 2) Pure bpe mode: raises RuntimeError when bpe.model is missing.
+    bpe_path.unlink()
+    with pytest.raises(RuntimeError, match="bpe_model"):
+        _validate_showroom_kws_assets(
+            model_cfg,
+            {
+                "tokens": str(tmp_path / "tokens.txt"),
+                "lexicon": str(lexicon_path),
+                "bpe_model": str(bpe_path),
+                "tokens_type": "bpe",
+            },
+        )
+
+    # 3) Default phone+ppinyin mode: requires lexicon (en.phone), does not require bpe.model.
+    with pytest.raises(RuntimeError, match="lexicon"):
+        _validate_showroom_kws_assets(
+            model_cfg,
+            {
+                "tokens": str(tmp_path / "tokens.txt"),
+                "lexicon": str(lexicon_path),
+                "bpe_model": str(bpe_path),
+                "tokens_type": "phone+ppinyin",
+            },
+        )
+    lexicon_path.write_text("HELLO HH AH L OW\n", encoding="utf-8")
+    _validate_showroom_kws_assets(
+        model_cfg,
+        {
+            "tokens": str(tmp_path / "tokens.txt"),
+            "lexicon": str(lexicon_path),
+            "bpe_model": str(bpe_path),
+            "tokens_type": "phone+ppinyin",
+        },
+    )
+
+    # 4) Hybrid bpe+phone requires both bpe.model and lexicon.
+    with pytest.raises(RuntimeError, match="bpe_model"):
+        _validate_showroom_kws_assets(
+            model_cfg,
+            {
+                "tokens": str(tmp_path / "tokens.txt"),
+                "lexicon": str(lexicon_path),
+                "bpe_model": str(bpe_path),
+                "tokens_type": "bpe+phone",
+            },
+        )
+    bpe_path.write_bytes(b"bpe")
+    _validate_showroom_kws_assets(
+        model_cfg,
+        {
+            "tokens": str(tmp_path / "tokens.txt"),
+            "lexicon": str(lexicon_path),
+            "bpe_model": str(bpe_path),
+            "tokens_type": "bpe+phone",
+        },
+    )
+
+
+def test_showroom_mode_b2_yaml_env_override_gigaspeech_bpe_and_default_zh_en(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """mode-b2.yaml defaults remain zh-en; WAKEWORD_* env overrides switch cleanly to GigaSpeech BPE."""
+    import importlib.util
+    import shutil
+    import subprocess
+    import yaml
+
+    from ovs_agent.apps.showroom_director.app import _resolve_showroom_kws_phrases
+
+    for key in (
+        "WAKEWORD_MODEL_DIR",
+        "WAKEWORD_ENCODER_FILE",
+        "WAKEWORD_DECODER_FILE",
+        "WAKEWORD_JOINER_FILE",
+        "WAKEWORD_TOKENS_TYPE",
+        "WAKEWORD_LEXICON_FILE",
+        "WAKEWORD_BPE_MODEL_FILE",
+        "WAKEWORD_SCORE",
+        "WAKEWORD_PHRASE",
+        "WAKEWORD_PHRASE_2",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # 1) Default zh-en values are 100% preserved across all showroom configs.
+    zh_en_dir = "/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
+    for cfg_path in (
+        REPO_ROOT / "agent" / "ovs_agent" / "apps" / "showroom_director" / "config.yaml",
+        DEPLOY_DIR / "mode-a.yaml",
+        DEPLOY_DIR / "mode-b1.yaml",
+        DEPLOY_DIR / "mode-b2.yaml",
+    ):
+        cfg = load_config(cfg_path)
+        wake = cfg.metadata["wakeword"]
+        assert wake["model"]["tokens"] == f"{zh_en_dir}/tokens.txt"
+        assert wake["model"]["encoder"] == f"{zh_en_dir}/encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx"
+        assert wake["model"]["decoder"] == f"{zh_en_dir}/decoder-epoch-13-avg-2-chunk-8-left-64.onnx"
+        assert wake["model"]["joiner"] == f"{zh_en_dir}/joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx"
+        assert str(wake["model"]["keywords_score"]) == "1.0"
+        assert wake["compiler"]["lexicon"] == f"{zh_en_dir}/en.phone"
+        assert wake["compiler"]["bpe_model"] == f"{zh_en_dir}/bpe.model"
+        assert wake["compiler"]["tokens_type"] == "phone+ppinyin"
+
+    # 2) Switching mode-b2.yaml to GigaSpeech English BPE purely via env vars.
+    giga_dir = tmp_path / "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+    giga_dir.mkdir()
+    for fname in (
+        "tokens.txt",
+        "bpe.model",
+        "encoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+        "decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+        "joiner-epoch-12-avg-2-chunk-16-left-64.onnx",
+    ):
+        (giga_dir / fname).write_bytes(b"stub")
+
+    monkeypatch.setenv("WAKEWORD_MODEL_DIR", str(giga_dir))
+    monkeypatch.setenv("WAKEWORD_ENCODER_FILE", "encoder-epoch-12-avg-2-chunk-16-left-64.onnx")
+    monkeypatch.setenv("WAKEWORD_DECODER_FILE", "decoder-epoch-12-avg-2-chunk-16-left-64.onnx")
+    monkeypatch.setenv("WAKEWORD_JOINER_FILE", "joiner-epoch-12-avg-2-chunk-16-left-64.onnx")
+    monkeypatch.setenv("WAKEWORD_TOKENS_TYPE", "bpe")
+    monkeypatch.setenv("WAKEWORD_BPE_MODEL_FILE", "bpe.model")
+    monkeypatch.setenv("WAKEWORD_SCORE", "1.5")
+    monkeypatch.setenv("WAKEWORD_PHRASE", "HEY REACHY")
+    monkeypatch.setenv("WAKEWORD_PHRASE_2", "")
+
+    cfg_bpe = load_config(DEPLOY_DIR / "mode-b2.yaml")
+    wake_bpe = cfg_bpe.metadata["wakeword"]
+    assert wake_bpe["model"]["encoder"] == str(giga_dir / "encoder-epoch-12-avg-2-chunk-16-left-64.onnx")
+    assert wake_bpe["model"]["decoder"] == str(giga_dir / "decoder-epoch-12-avg-2-chunk-16-left-64.onnx")
+    assert wake_bpe["model"]["joiner"] == str(giga_dir / "joiner-epoch-12-avg-2-chunk-16-left-64.onnx")
+    assert str(wake_bpe["model"]["keywords_score"]) == "1.5"
+    assert wake_bpe["compiler"]["tokens_type"] == "bpe"
+    assert wake_bpe["compiler"]["bpe_model"] == str(giga_dir / "bpe.model")
+
+    # End-to-end phrase resolution forwards bpe_model and invokes text2token with --bpe-model only.
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: object() if name == "sherpa_onnx" else None,
+    )
+    monkeypatch.setattr(shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+    seen_argv: list[str] = []
+
+    def fake_run(argv, **kwargs):
+        seen_argv.extend(argv)
+        raw, out = argv[-2:]
+        Path(out).write_text("▁HEY ▁REACHY @HEY_REACHY\n", encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    wake_bpe["state_path"] = str(tmp_path / "absent-wakeword.json")
+    phrases, compiled, compiler = _resolve_showroom_kws_phrases(
+        wake_bpe,
+        ["HEY REACHY"],
+        model_config=wake_bpe["model"],
+        compiler_config=wake_bpe["compiler"],
+        required=True,
+    )
+    assert phrases == ["HEY REACHY"]
+    assert compiled is not None
+    assert compiler.bpe_model == str(giga_dir / "bpe.model")
+    assert "--bpe-model" in seen_argv
+    assert "--lexicon" not in seen_argv
+
+    # 3) Both compose files forward all WAKEWORD_* overrides including WAKEWORD_SCORE.
+    for fname in ("docker-compose.j4012.yml", "docker-compose.rk3576.yml"):
+        raw = yaml.safe_load((DEPLOY_DIR / fname).read_text(encoding="utf-8"))
+        env_map = raw["services"]["director"]["environment"]
+        for var in (
+            "WAKEWORD_MODEL_DIR",
+            "WAKEWORD_ENCODER_FILE",
+            "WAKEWORD_DECODER_FILE",
+            "WAKEWORD_JOINER_FILE",
+            "WAKEWORD_TOKENS_TYPE",
+            "WAKEWORD_LEXICON_FILE",
+            "WAKEWORD_BPE_MODEL_FILE",
+            "WAKEWORD_SCORE",
+        ):
+            assert var in env_map, f"{fname} missing director.environment.{var}"

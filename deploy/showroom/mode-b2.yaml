@@ -77,17 +77,18 @@ metadata:
       - "${WAKEWORD_PHRASE_2:-你好小智}"
     model:
       tokens: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/tokens.txt"
-      encoder: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx"
-      decoder: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/decoder-epoch-13-avg-2-chunk-8-left-64.onnx"
-      joiner: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx"
+      encoder: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/${WAKEWORD_ENCODER_FILE:-encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx}"
+      decoder: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/${WAKEWORD_DECODER_FILE:-decoder-epoch-13-avg-2-chunk-8-left-64.onnx}"
+      joiner: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/${WAKEWORD_JOINER_FILE:-joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx}"
       keywords_threshold: "${WAKEWORD_THRESHOLD:-0.25}"
       keywords_score: "${WAKEWORD_SCORE:-1.0}"
       num_trailing_blanks: 1
       num_threads: 1
     compiler:
       tokens: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/tokens.txt"
-      lexicon: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/en.phone"
-      tokens_type: phone+ppinyin
+      lexicon: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/${WAKEWORD_LEXICON_FILE:-en.phone}"
+      bpe_model: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/${WAKEWORD_BPE_MODEL_FILE:-bpe.model}"
+      tokens_type: "${WAKEWORD_TOKENS_TYPE:-phone+ppinyin}"
       timeout_s: 10
     cooldown_s: "${WAKEWORD_COOLDOWN_S:-2.0}"
   showroom:
