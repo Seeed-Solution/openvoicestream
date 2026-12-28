@@ -470,11 +470,14 @@ async def test_end_utterance_busy_rearms_the_stream():
     for backend, ws in results:
         for b in _busy(ws):
             assert b["endpoint"] == "end_utterance"
-        # The success path for an explicit end_utterance deliberately keeps
-        # its stream (pre-existing behaviour); only the rejection path re-arms.
-        assert len(backend.streams) == len(_busy(ws)) + 1, (
-            "a rejected end_utterance did not re-arm the stream"
+        # Every explicit end_utterance endpoint — successful or rejected —
+        # closes and re-arms a fresh stream so terminal-state streams (such as
+        # Qwen3-RK true-streaming) remain usable across multi-turn sessions.
+        n_endpoints = len(_finals(ws)) + len(_busy(ws))
+        assert len(backend.streams) == n_endpoints + 1, (
+            "an end_utterance did not re-arm the stream"
         )
+        assert all(s.closed for s in backend.streams[:-1])
     assert probe.peak == 1
 
 

@@ -367,20 +367,17 @@ class ModeContext:
             completed = True
         except asyncio.CancelledError:
             cancelled = True
-            # CRITICAL: tell SLV to drop the per-turn text buffer.
-            # Tokens already streamed via ``slv.send_text()`` sit on the
-            # server until a ``tts_flush`` or ``abort``. If this cancel
-            # was a barge-in (or a thinking-watchdog recovery, or a new
-            # asr_final pre-empting an in-flight turn), the next turn's
-            # tokens get APPENDED to ours → server TTSes the merge of
-            # both turns and our state machine sees confused replies.
-            # Best-effort; if SLV is unreachable we'll fail open and the
-            # next turn at least starts on a fresh connect.
-            # Race #5: also abort when only tool preamble / completion_text
-            # was sent (no LLM tokens yet) — those texts are equally
-            # buffered on SLV's TTS pipeline and must not bleed into the
-            # next turn.
-            if chunks or sent_any_text:
+            # CRITICAL: tell SLV to drop the per-turn text buffer unless an
+            # outer caller (abort_current_turn / _interrupt_current_turn_for_barge_in)
+            # explicitly owns cancellation and sends the single slv.abort()
+            # with the appropriate keep_asr flag.
+            cur_task = asyncio.current_task()
+            bc_app = getattr(self.broadcast, "__self__", None)
+            owned = getattr(bc_app, "_abort_owned_tasks", None) if bc_app is not None else None
+            externally_owned = (
+                cur_task is not None and isinstance(owned, set) and cur_task in owned
+            )
+            if not externally_owned and (chunks or sent_any_text):
                 try:
                     await self.slv.abort()
                 except Exception:  # pragma: no cover - best effort
@@ -396,11 +393,16 @@ class ModeContext:
             raise
         except Exception:
             # Partial tokens already flushed to SLV's TTS buffer — abort
-            # so we don't speak a half-sentence or persist it as an
-            # assistant reply. The runner already rolled session.history
-            # back on its own exception path for tool rounds.
-            # Race #5: include tool preamble / completion_text sends.
-            if chunks or sent_any_text:
+            # unless an outer caller already took cancellation ownership
+            # (e.g. barge-in arrived during response.close() while a business
+            # exception was propagating).
+            cur_task = asyncio.current_task()
+            bc_app = getattr(self.broadcast, "__self__", None)
+            owned = getattr(bc_app, "_abort_owned_tasks", None) if bc_app is not None else None
+            externally_owned = (
+                cur_task is not None and isinstance(owned, set) and cur_task in owned
+            )
+            if not externally_owned and (chunks or sent_any_text):
                 logger.info(
                     "LLM stream failed after %d partial token(s) (sent_any_text=%s); aborting partial TTS",
                     len(chunks), sent_any_text,

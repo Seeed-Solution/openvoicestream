@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Optional
 from typing import Mapping
 
+from server.core.env_helpers import env_int
+
 logger = logging.getLogger(__name__)
 
 CDN_BASE = "https://sensecraft-statics.seeed.cc/solution-app/jetson-voice"
@@ -1168,7 +1170,7 @@ def _whisper_trt_build_spec(onnx_path: str) -> dict:
         "onnx_sha256": _file_sha256(onnx_path)[:16],
         "precision": "bf16",
         "shape": "1x80x3000",
-        "workspace_gib": _env_int("WHISPER_TRT_WORKSPACE_GIB", 3),
+        "workspace_gib": env_int("WHISPER_TRT_WORKSPACE_GIB", 3),
     }
 
 
@@ -1448,9 +1450,9 @@ def _sensevoice_build_spec(onnx_path: str) -> dict:
         # activation-rescaled variant, else Chinese decodes to NaN.
         "fp16": _env_flag("SENSEVOICE_TRT_FP16", True),
         # Builder scratch (build-time only, not runtime memory).
-        "workspace_gib": _env_int("SENSEVOICE_TRT_WORKSPACE_GIB", 3),
+        "workspace_gib": env_int("SENSEVOICE_TRT_WORKSPACE_GIB", 3),
         # TRT 10 builder effort: higher = slower build, possibly faster engine.
-        "opt_level": _env_int("SENSEVOICE_TRT_OPT_LEVEL", -1),
+        "opt_level": env_int("SENSEVOICE_TRT_OPT_LEVEL", -1),
         # Fold the vocab argmax into the engine so D2H carries (1, T) int32
         # instead of (1, T, 25055) fp32 — measured 34.5 MB -> 1.4 KB, worth
         # ~8.8 ms per request. OFF by default: the runtime must be argmax-aware
@@ -1505,14 +1507,6 @@ def _sensevoice_build_spec_defaults(spec: dict) -> dict:
     """``spec`` as it would be with no env overrides (same onnx identity)."""
     defaults = {"fp16": True, "workspace_gib": 3, "opt_level": -1, "argmax": False}
     return {**spec, **defaults}
-
-
-def _env_int(name: str, default: int) -> int:
-    try:
-        return int(os.environ.get(name, str(default)))
-    except (TypeError, ValueError):
-        logger.warning("%s is not an int; using %d", name, default)
-        return default
 
 
 def _append_argmax(trt, network) -> None:

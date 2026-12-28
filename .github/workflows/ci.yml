@@ -44,7 +44,7 @@ jobs:
         # with ModuleNotFoundError: fastapi).
         run: |
           uv pip install --system --prerelease=allow -r server/requirements.txt
-          uv pip install --system --prerelease=allow voxedge==0.0.15a4
+          uv pip install --system --prerelease=allow voxedge==0.0.15a5
           uv pip install --system pytest pytest-asyncio httpx requests websocket-client pyyaml
 
       - name: Shell syntax

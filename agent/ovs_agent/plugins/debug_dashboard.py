@@ -616,17 +616,29 @@ class DebugDashboardPlugin(Plugin):
 
     @mcp_api_boundary
     async def _api_abort(self, request):  # noqa: ANN001
+        import inspect
         from aiohttp import web
         from .mcp_manager import DashboardApiError
-        errs: list[str] = []
-        try:
-            await self.app.slv.abort()
-        except Exception as e:
-            errs.append(f"abort: {e}")
-        try:
-            await self.app.audio.stop_playback()
-        except Exception as e:
-            errs.append(f"stop_playback: {e}")
+        abort_turn = getattr(self.app, "abort_current_turn", None)
+        if inspect.iscoroutinefunction(abort_turn):
+            errs = await abort_turn(keep_asr=False, reason="dashboard")
+        else:
+            errs = []
+            llm_task = getattr(self.app, "_llm_turn_task", None)
+            if llm_task is not None and not llm_task.done():
+                llm_task.cancel()
+                try:
+                    await llm_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            try:
+                await self.app.slv.abort()
+            except Exception as e:
+                errs.append(f"abort: {e}")
+            try:
+                await self.app.audio.stop_playback()
+            except Exception as e:
+                errs.append(f"stop_playback: {e}")
         if errs:
             raise DashboardApiError("INTERNAL_ERROR", f"Abort failed: {'; '.join(errs)}")
         return web.json_response({"ok": True})

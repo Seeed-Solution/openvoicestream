@@ -1245,5 +1245,331 @@ def test_keep_asr_abort_preserves_queued_turn_behind_slow_finalize(
         fake_asr_backend.finalize_started = None
 
 
+def test_asr_stream_manual_eou_rearms_terminal_stream(monkeypatch):
+    """M1: /asr/stream manual EOU closes & re-arms terminal-state streams."""
+    from fastapi.testclient import TestClient
+    import server.main as main_mod
+    from server.core.coordinator import init_coordinator
+    from server.core import session_limiter
+
+    init_coordinator({"mode": "concurrent"})
+    session_limiter._reset_for_tests()
+    session_limiter.init_limiter({})
+    streams = []
+
+    class _TerminalRKStream:
+        def __init__(self, idx: int):
+            self.idx, self.terminal, self.accepted, self.closed = idx, False, 0, False
+        def accept_waveform(self, sr, samples):
+            if not self.terminal: self.accepted += len(samples)
+        def get_partial(self): return "", False
+        def prepare_finalize(self): pass
+        def finalize(self):
+            self.terminal = True
+            return f"turn-{self.idx + 1}-{self.accepted}", "Chinese"
+        def close(self): self.closed = True
+
+    class _Backend:
+        name, sample_rate = "fake-rk-asr-stream", 16000
+        def is_ready(self): return True
+        def has_capability(self, cap): return cap == ASRCapability.STREAMING
+        def create_stream(self, language="auto"):
+            s = _TerminalRKStream(len(streams)); streams.append(s); return s
+
+    monkeypatch.setattr(main_mod, "_get_asr_backend", lambda: _Backend())
+    monkeypatch.setattr(main_mod, "_try_asr_manager", lambda: None)
+    monkeypatch.setattr(main_mod, "_asr_sentence_level_locking", False)
+
+    with TestClient(main_mod.app).websocket_connect("/asr/stream?language=zh&vad=none") as ws:
+        ws.send_bytes(_silence_pcm16(100)); ws.send_json({"type": "eou"})
+        f1 = ws.receive_json()
+        assert f1["type"] == "final" and f1["text"] == "turn-1-1600" and streams[0].closed
+        ws.send_bytes(_silence_pcm16(150)); ws.send_json({"type": "eou"})
+        f2 = ws.receive_json()
+        assert f2["type"] == "final" and f2["text"] == "turn-2-2400" and len(streams) >= 3
+
+    # Minor 1: (a) create_stream failure during re-arm must not double-close old stream;
+    # (b) force_endpoint branch also resets vad_session.
+    close_counts = []
+    class _FailRearmBackend(_Backend):
+        def create_stream(self, language="auto"):
+            if close_counts:
+                raise RuntimeError("rearm boom")
+            s = _TerminalRKStream(0)
+            orig_close = s.close
+            def _counted_close():
+                close_counts.append(1); orig_close()
+            s.close = _counted_close
+            return s
+
+    monkeypatch.setattr(main_mod, "_get_asr_backend", lambda: _FailRearmBackend())
+    with TestClient(main_mod.app).websocket_connect("/asr/stream?language=zh&vad=none") as ws:
+        ws.send_bytes(_silence_pcm16(100)); ws.send_json({"type": "eou"})
+        assert ws.receive_json()["type"] == "final"
+        try: ws.receive_json()
+        except Exception: pass
+    assert len(close_counts) == 1
+
+    vad_resets = []
+    class _ForceStream:
+        def accept_waveform(self, sr, samples): pass
+        def get_partial(self): return "", False
+        def force_endpoint(self): return "forced"
+        def close(self): pass
+    class _ForceBackend(_Backend):
+        def create_stream(self, language="auto"): return _ForceStream()
+    class _FakeVAD:
+        def process(self, samples): return None
+        def reset(self): vad_resets.append(1)
+
+    monkeypatch.setattr(main_mod, "_get_asr_backend", lambda: _ForceBackend())
+    import server.core.vad as vad_mod
+    monkeypatch.setattr(vad_mod, "create_vad", lambda *a, **kw: _FakeVAD())
+    with TestClient(main_mod.app).websocket_connect("/asr/stream?language=zh&vad=silero") as ws:
+        ws.send_bytes(_silence_pcm16(100)); ws.send_json({"type": "eou"})
+        assert ws.receive_json()["text"] == "forced"
+    assert len(vad_resets) >= 1
+
+
+def test_v2v_tts_epoch_queued_flush_v2_cancel_and_send_lock_recheck(
+    fake_asr_backend, monkeypatch
+):
+    """Major 1 + Minor 3: (a) queued flush preserves consecutive flushes & invalidates
+    stale flush/dequeued item on abort; (b) V2 response.cancel emits response.done(cancelled)
+    independently and next turn gets a fresh completed response_id; (c) epoch re-checked
+    inside send_lock drops stale frames."""
+    import asyncio, json as _json
+    from fastapi.testclient import TestClient
+    import server.main as main_mod
+    from server.core.coordinator import init_coordinator
+    from server.core import session_limiter, tts_service
+    from server.core.tts_backend import TTSCapability
+
+    init_coordinator({"mode": "concurrent"})
+    session_limiter._reset_for_tests()
+    session_limiter.init_limiter({})
+    spoken, popped_stale, release_stale = [], threading.Event(), threading.Event()
+    v2_in_synth, release_v2 = threading.Event(), threading.Event()
+
+    class _FakeTTS:
+        model_id, sample_rate = "fake-tts", 16000
+        def is_ready(self): return True
+        def has_capability(self, cap): return cap == TTSCapability.STREAMING
+        def generate_streaming(self, text, **kwargs):
+            spoken.append(text)
+            if "取消我" in text:
+                v2_in_synth.set()
+                ev = kwargs.get("cancel_event")
+                if ev is not None: ev.wait(timeout=2.0)
+                else: release_v2.wait(timeout=2.0)
+                return
+            yield b"\x01\x00" * 16
+
+    fake_tts = _FakeTTS()
+    monkeypatch.setattr(tts_service, "is_ready", lambda: True)
+    monkeypatch.setattr(tts_service, "has_capability", lambda c: c == TTSCapability.STREAMING)
+    monkeypatch.setattr(tts_service, "get_backend", lambda: fake_tts)
+    monkeypatch.setattr(tts_service, "get_sample_rate", lambda: 16000)
+    monkeypatch.setattr(main_mod, "_try_tts_manager", lambda: None)
+
+    orig_wait_for = asyncio.wait_for
+    async def _pausing_wait_for(aw, timeout):
+        res = await orig_wait_for(aw, timeout)
+        if isinstance(res, tuple) and len(res) == 2 and res[1] == "旧句竞态。":
+            popped_stale.set()
+            while not release_stale.is_set():
+                await asyncio.sleep(0.005)
+        return res
+    monkeypatch.setattr(asyncio, "wait_for", _pausing_wait_for)
+
+    try:
+        # (a) V1: dequeued stale item + stale flush dropped on abort; consecutive flushes preserved
+        with TestClient(main_mod.app).websocket_connect("/v2v/stream") as ws:
+            ws.send_json({"type": "config", "asr_language": None, "tts_language": "zh", "vad": "none", "multi_utterance": True})
+            ws.send_json({"type": "text", "text": "旧句竞态。"})
+            ws.send_json({"type": "tts_flush"})
+            assert popped_stale.wait(timeout=2.0)
+            ws.send_json({"type": "abort"})
+            ws.send_json({"type": "text", "text": "新回合"})
+            time.sleep(0.05); release_stale.set(); time.sleep(0.05)
+            ws.send_json({"type": "text", "text": "完整回复。"})
+            ws.send_json({"type": "tts_flush"})
+            ws.send_json({"type": "tts_flush"})  # 2nd consecutive flush must NOT coalesce
+            events = []
+            while len([e for e in events if e.get("type") == "tts_done"]) < 2:
+                msg = ws.receive()
+                if msg.get("bytes") is not None: continue
+                events.append(_json.loads(msg["text"]))
+            assert [e["sentence"] for e in events if e.get("type") == "tts_started"] == ["新回合完整回复。"]
+            assert spoken == ["新回合完整回复。"]
+
+        # (b) V2: response.cancel emits response.done(cancelled) and next turn gets new response_id
+        with TestClient(main_mod.app).websocket_connect(
+            "/v2v/stream", subprotocols=["seeed.realtime.v2"]
+        ) as ws:
+            assert ws.receive_json()["type"] == "session.created"
+            ws.send_json({
+                "type": "session.update",
+                "session": {
+                    "modalities": ["audio", "text"],
+                    "audio": {
+                        "input": {"turn_detection": {"type": "none", "create_response": False}},
+                        "output": {"language": "zh"},
+                    },
+                },
+            })
+            assert ws.receive_json()["type"] == "session.updated"
+            ws.send_json({"type": "text", "text": "取消我吧。"})
+            assert v2_in_synth.wait(timeout=2.0)
+            ws.send_json({"type": "response.cancel"})
+            v2_ev1 = []
+            while True:
+                m = ws.receive()
+                if m.get("bytes") is not None: continue
+                e = _json.loads(m["text"]); v2_ev1.append(e)
+                if e.get("type") == "response.done": break
+            cancelled_resp = v2_ev1[-1]["response"]
+            assert cancelled_resp["status"] == "cancelled"
+
+            ws.send_json({"type": "text", "text": "新回复。"})
+            ws.send_json({"type": "tts_flush"})
+            v2_ev2 = []
+            while True:
+                m = ws.receive()
+                if m.get("bytes") is not None: continue
+                e = _json.loads(m["text"]); v2_ev2.append(e)
+                if e.get("type") == "response.done": break
+            completed_resp = v2_ev2[-1]["response"]
+            assert completed_resp["status"] == "completed"
+            assert completed_resp["id"] != cancelled_resp["id"]
+
+        # (c) Live send_lock contention race: abort increments tts_epoch while
+        # send_bytes is waiting to enter send_lock -> stale audio frame dropped!
+        stale_marker = b"\x7f\x00" * 16
+        lock_waiting, release_lock = threading.Event(), threading.Event()
+        orig_lock_cls = asyncio.Lock
+
+        class _PausingSendLock(orig_lock_cls):
+            def __init__(self):
+                super().__init__()
+                self._n = 0
+            async def acquire(self):
+                self._n += 1
+                # 1st acquire: sr header, 2nd: tts_started, 3rd: stale_marker send_bytes!
+                if self._n == 3:
+                    lock_waiting.set()
+                    while not release_lock.is_set():
+                        await asyncio.sleep(0.005)
+                return await super().acquire()
+
+        class _MarkerTTS(_FakeTTS):
+            def generate_streaming(self, text, **kwargs):
+                yield stale_marker if "锁竞态" in text else b"\x02\x00" * 16
+
+        monkeypatch.setattr(tts_service, "get_backend", lambda: _MarkerTTS())
+        monkeypatch.setattr(asyncio, "Lock", _PausingSendLock)
+        try:
+            with TestClient(main_mod.app).websocket_connect("/v2v/stream") as ws:
+                ws.send_json({"type": "config", "asr_language": None, "tts_language": "zh", "vad": "none", "multi_utterance": True})
+                ws.send_json({"type": "text", "text": "锁竞态。"})
+                assert lock_waiting.wait(timeout=2.0)
+                ws.send_json({"type": "abort"})
+                time.sleep(0.03)
+                release_lock.set()
+                ws.send_json({"type": "text", "text": "干净回复。"})
+                ws.send_json({"type": "tts_flush"})
+                pcm_received = []
+                while True:
+                    m = ws.receive()
+                    if m.get("bytes") is not None:
+                        pcm_received.append(m["bytes"])
+                        continue
+                    if _json.loads(m["text"]).get("type") == "tts_done":
+                        break
+                assert stale_marker not in pcm_received, "stale audio leaked past send_lock epoch check"
+                assert b"\x02\x00" * 16 in pcm_received
+        finally:
+            release_lock.set()
+
+        # (d) Major 3: terminal single-utterance flush waiting on send_lock while
+        # abort increments tts_epoch must NEVER emit stale tts_done!
+        # Deterministic events: term_waiting (entered send_lock), abort_processed
+        # (CLIENT_ABORT bumped tts_epoch and called tts_buffer.reset), term_acquired.
+        term_waiting, term_release, term_acquired, abort_processed = (
+            threading.Event(), threading.Event(), threading.Event(), threading.Event(),
+        )
+        lock_instances = []
+        from server.core import v2v as v2v_mod
+        orig_reset = v2v_mod.LowLatencyTTSBuffer.reset
+
+        def _spy_reset(self):
+            orig_reset(self)
+            abort_processed.set()
+
+        class _PausingTerminalLock(orig_lock_cls):
+            def __init__(self):
+                super().__init__()
+                self._n = 0
+                lock_instances.append(self)
+            async def acquire(self):
+                self._n += 1
+                if len(lock_instances) == 1 and self._n == 1:
+                    term_waiting.set()
+                    while not term_release.is_set():
+                        await asyncio.sleep(0.005)
+                    res = await super().acquire()
+                    term_acquired.set()
+                    return res
+                return await super().acquire()
+
+        monkeypatch.setattr(v2v_mod.LowLatencyTTSBuffer, "reset", _spy_reset)
+        monkeypatch.setattr(asyncio, "Lock", _PausingTerminalLock)
+        try:
+            with TestClient(main_mod.app).websocket_connect("/v2v/stream") as ws:
+                ws.send_json({"type": "config", "asr_language": None, "tts_language": "zh", "vad": "none", "multi_utterance": False})
+                ws.send_json({"type": "tts_flush"})
+                assert term_waiting.wait(timeout=2.0), "terminal tts_done never entered send_lock"
+                ws.send_json({"type": "abort"})
+                assert abort_processed.wait(timeout=2.0), "CLIENT_ABORT did not bump tts_epoch"
+                term_release.set()
+                assert term_acquired.wait(timeout=2.0), "terminal tts_done never resumed past send_lock"
+                received_after = []
+                closed_cleanly = False
+                while True:
+                    m = ws.receive()
+                    if m.get("type") == "websocket.close":
+                        closed_cleanly = True
+                        break
+                    if m.get("text"):
+                        received_after.append(_json.loads(m["text"]))
+                assert closed_cleanly is True
+                assert not any(e.get("type") == "tts_done" for e in received_after), received_after
+        finally:
+            term_release.set()
+    finally:
+        release_stale.set(); release_v2.set()
+
+
+def test_v2v_voxedge_engine_path_unaffected_by_legacy_optimizations(fake_asr_backend, monkeypatch):
+    """M3: OVS_V2V_ENGINE=voxedge constructs ConversationEngine cleanly."""
+    from fastapi.testclient import TestClient
+    import server.main as main_mod
+    import voxedge.engine.conversation as vox_conv
+
+    captured: dict = {}
+    class _StubEngine:
+        def __init__(self, **kwargs): captured["init_kwargs"] = kwargs
+        async def run(self, transport): captured["ran"] = True; await transport.close()
+
+    monkeypatch.setenv("OVS_V2V_ENGINE", "voxedge")
+    monkeypatch.setenv("OVS_TTS_LOW_LATENCY_CHUNKING", "maybe")
+    monkeypatch.setattr(vox_conv, "ConversationEngine", _StubEngine)
+    with TestClient(main_mod.app).websocket_connect("/v2v/stream") as ws:
+        ws.send_json({"type": "config", "asr_language": "zh", "tts_language": None, "vad": "none", "multi_utterance": True})
+        try: ws.receive()
+        except Exception: pass
+    assert captured.get("ran") is True and captured["init_kwargs"]["low_latency_tts"] is True
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

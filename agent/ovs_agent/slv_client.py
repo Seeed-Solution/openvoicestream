@@ -822,8 +822,15 @@ class SLVClient:
         *,
         connect_if_dead: bool = True,
         only_on_ws: Any = None,
-    ) -> None:
+        guard: Callable[[], bool] | None = None,
+    ) -> bool:
         async with self._send_lock:
+            if guard is not None and not guard():
+                logger.info(
+                    "_send_json: guard rejected stale %s",
+                    payload.get("type"),
+                )
+                return False
             if only_on_ws is not None and self._ws is not only_on_ws:
                 # The payload belongs to one WS session (checked under the
                 # send lock, so a reconnect cannot slip in between the check
@@ -832,10 +839,10 @@ class SLVClient:
                     "_send_json: WS session changed — dropping %s",
                     payload.get("type"),
                 )
-                return
+                return False
             if self._ws is None:
                 if self._closed:
-                    return
+                    return False
                 if not connect_if_dead:
                     # The caller's payload is bound to the session that just
                     # died (e.g. a tool_result carrying a call_id the server
@@ -848,16 +855,18 @@ class SLVClient:
                         "would misdeliver to a fresh session)",
                         payload.get("type"),
                     )
-                    return
+                    return False
                 await self.connect()
             try:
                 await self._ws.send(json.dumps(payload))
                 self._touch_send()
+                return True
             except websockets.ConnectionClosed:
                 logger.info("send_json: WS closed mid-send, dropping %s", payload.get("type"))
                 # Null the dead handle so the next caller triggers
                 # connect() instead of replaying onto the closed WS.
                 self._ws = None
+                return False
 
     async def send_audio(self, pcm: bytes) -> None:
         async with self._send_lock:
@@ -948,7 +957,12 @@ class SLVClient:
             payload["response"] = dict(response)
         await self._send_json(payload)
 
-    async def abort(self, *, keep_asr: bool = False) -> None:
+    async def abort(
+        self,
+        *,
+        keep_asr: bool = False,
+        guard: Callable[[], bool] | None = None,
+    ) -> bool:
         """Cancel the assistant turn in flight.
 
         ``keep_asr=True`` asks the server to cancel TTS only and leave the
@@ -957,6 +971,8 @@ class SLVClient:
         Cancelling it drops everything said before the barge-in threshold
         fired. Servers that predate the field ignore it (and still cancel
         ASR), so this degrades to the old behaviour rather than failing.
+        Returns ``True`` if transmitted on an open WS, ``False`` if dead/closed
+        or rejected by ``guard`` under ``_send_lock``.
         """
         if self.protocol_version == 2:
             payload: dict[str, object] = {
@@ -967,7 +983,7 @@ class SLVClient:
             payload = {"type": CLIENT_ABORT}
         if keep_asr:
             payload["keep_asr"] = True
-        await self._send_json(payload)
+        return await self._send_json(payload, connect_if_dead=False, guard=guard)
 
     async def asr_eos(self, *, only_on_ws: Any = None) -> None:
         """Commit the current utterance. ``only_on_ws`` binds the EOS to that

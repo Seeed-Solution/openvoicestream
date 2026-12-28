@@ -715,12 +715,13 @@ def test_v2v_tts_speakable_normalizes_markdown_before_backend(client):
                 break
 
     assert [call["text"] for call in backend.streaming_calls] == [
-        "访问权威气象网站，如中国气象网 (w w w 点 n m c 点 c n)。"
+        "访问权威气象网站，",
+        "如中国气象网 (w w w 点 n m c 点 c n)。",
     ]
     started = [e for e in events if e.get("type") == "tts_started"]
     done = [e for e in events if e.get("type") == "tts_sentence_done"]
-    assert started[0]["sentence"] == source
-    assert done[0]["sentence"] == source
+    assert "".join(e["sentence"] for e in started) == source
+    assert "".join(e["sentence"] for e in done) == source
 
 
 def test_v2v_tts_drops_markup_only_and_keeps_plain_text(client):
@@ -883,6 +884,9 @@ def test_v2v_barge_in_and_disconnect_retain_slow_cleanup_leases(client, trigger)
                 assert cancel_seen.wait(_V2V_WAIT_S)
                 assert not cleaned.is_set(), "barge-in waited for slow native cleanup"
                 release_cleanup.set()
+                # Abort invalidated the pre-abort tts_flush epoch; flush the new
+                # empty epoch to drain any remaining events cleanly.
+                ws.send_json({"type": "tts_flush"})
                 while True:
                     frame = _ws_receive(ws)
                     if frame.get("bytes") is not None:

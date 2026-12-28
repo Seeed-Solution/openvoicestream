@@ -18,11 +18,30 @@ import os
 from typing import Mapping, Optional
 
 _TRUTHY = ("1", "true", "yes", "on")
+_FALSY = ("0", "false", "no", "off")
 
 
-def truthy(value) -> bool:
-    """True when ``value`` is one of ``1/true/yes/on`` (case/space-insensitive)."""
-    return str(value).strip().lower() in _TRUTHY
+def truthy(value, *, default: bool = False) -> bool:
+    """Parse an env-flag boolean, returning ``default`` when unset or unrecognised.
+
+    Matches ``1/true/yes/on`` as True and ``0/false/no/off`` as False
+    (case/space-insensitive), and tolerates a single matched outer quote pair
+    (``"1"`` / ``'true'``) from Docker ``--env-file`` injection. Any other
+    unrecognised string returns ``default``.
+    """
+    if value is None:
+        return default
+    v = str(value).strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+        v = v[1:-1].strip()
+    if not v:
+        return default
+    low = v.lower()
+    if low in _TRUTHY:
+        return True
+    if low in _FALSY:
+        return False
+    return default
 
 
 def env_int(key: str, default, env: Optional[Mapping[str, str]] = None):

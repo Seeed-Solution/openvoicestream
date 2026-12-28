@@ -4,18 +4,24 @@
 # Reuses the existing `Dockerfile.rk` image (`openvoicestream:rk-slim` /
 # `SPEECH_IMAGE`), which already bakes `/usr/local/bin/llama-server` at
 # llama.cpp commit `1e411d8f5a1e` (PR #22836 STQ1_0) with native
-# `common_chat_params_init_minicpm5` XML tool-call parsing and `--reasoning off`.
+# `common_chat_params_init_minicpm5` XML tool-call parsing, `--reasoning off`,
+# and ARMv8.2 `CPU_REPACK` kernels (Q4_0 prefill is 1.78-1.96x faster than Q4_K_M).
 # Does NOT touch Hy-MT1.5 STQ1_0 translation (`OVS_TRANSLATOR_BACKEND=none`)
 # and does NOT replace the RK1828 PCIe NPU Qwen3-4B baseline (74.5 tok/s).
 #
-# Measured on Radxa ROCK 5T (RK3588 16 GB, 4x Cortex-A76 cores 4-7):
-#   - Decode: 9.8-11.8 tok/s (29% faster than mixing slow A55 cores at -t 8)
-#   - Warm prefix-cached TTFT: ~840 ms (chat), ~0.93-1.40 s (468-tok tool prompt)
-#   - Cold uncached 463-tok tool prompt: ~16.9 s (run agent warmup at startup!)
-#   - Net RAM delta: +1.55 GiB (VmHWM ~2.89 GiB)
+# CPU scheduling note (RK3588 big.LITTLE: 4x A55 cores 0-3, 4x A76 cores 4-7):
+#   Qwen3-ASR's 4 `librkllmrt` threads are hard-pinned to cores 4-7 (and Matcha
+#   ORT runs on 0-5, 7). Allowing `llama-server -t 4` across `cpuset: 0-7` lets
+#   the Linux scheduler keep solo LLM decode on the 4 A76 cores while migrating
+#   off 4-7 during ASR overlap instead of contending head-on with Qwen3-ASR.
 #
-# Usage (repo root as cwd):
+# Usage (repo root as cwd — defaults to RK3588 Q4_0 auto-download from
+# `harvestsu/seeed-local-voice-rk-artifacts`, MD5 `701dd383c95963dac593170e53d4374c`):
 #   SPEECH_IMAGE=openvoicestream:rk-slim \
+#     docker compose -f deploy/docker-compose.minicpm5-rk.yml up -d
+#
+# Optional fallback to upstream Q4_K_M (`openbmb/MiniCPM5-2B-GGUF`):
+#   MINICPM5_QUANT=Q4_K_M SPEECH_IMAGE=openvoicestream:rk-slim \
 #     docker compose -f deploy/docker-compose.minicpm5-rk.yml up -d
 #
 # Pair with agent preset:
@@ -33,20 +39,24 @@ services:
     init: true
     network_mode: host
     stop_grace_period: 15s
-    # Pin to the 4 Cortex-A76 big cores on RK3588 so decode runs ~29% faster than
-    # -t 8 and leaves A55 cores + all NPU cores free for Qwen3-ASR / Matcha TTS.
-    cpuset: "${MINICPM5_CPUSET:-4-7}"
+    # Allow all 8 cores with `-t 4` so solo decode stays on the 4 A76 cores
+    # while avoiding head-on contention with Qwen3-ASR (hard-pinned to 4-7).
+    cpuset: "${MINICPM5_CPUSET:-0-7}"
     mem_limit: ${MINICPM5_MEM_LIMIT:-3g}
     entrypoint: ["/bin/bash", "/opt/minicpm5/run-minicpm5-llama-server.sh"]
     environment:
       MINICPM5_PLATFORM: rk
       MINICPM5_LLAMA_SERVER_BIN: ${MINICPM5_LLAMA_SERVER_BIN:-/usr/local/bin/llama-server}
       MINICPM5_MODEL_DIR: /opt/models/minicpm5-2b
-      MINICPM5_MODEL_FILE: ${MINICPM5_MODEL_FILE:-MiniCPM5-2B-Q4_K_M.gguf}
+      # Quantization tier & HF source (empty delegates to launcher: on `rk`,
+      # defaults to `Q4_0` from `harvestsu/seeed-local-voice-rk-artifacts`; set
+      # `MINICPM5_QUANT=Q4_K_M` to switch to upstream `openbmb/MiniCPM5-2B-GGUF`).
+      MINICPM5_QUANT: ${MINICPM5_QUANT:-}
+      MINICPM5_MODEL_FILE: ${MINICPM5_MODEL_FILE:-}
       MINICPM5_MODEL_ALIAS: ${MINICPM5_MODEL_ALIAS:-MiniCPM5-2B}
-      MINICPM5_HF_REPO: ${MINICPM5_HF_REPO:-openbmb/MiniCPM5-2B-GGUF}
-      MINICPM5_HF_REVISION: ${MINICPM5_HF_REVISION:-8ad02b786ab81e33d465e1c80562640c55ab2877}
-      MINICPM5_MODEL_MD5: ${MINICPM5_MODEL_MD5:-992b33f05c29648987c63e9376c88047}
+      MINICPM5_HF_REPO: ${MINICPM5_HF_REPO:-}
+      MINICPM5_HF_REVISION: ${MINICPM5_HF_REVISION:-}
+      MINICPM5_MODEL_MD5: ${MINICPM5_MODEL_MD5:-}
       MINICPM5_AUTO_DOWNLOAD: ${MINICPM5_AUTO_DOWNLOAD:-1}
       MINICPM5_VERIFY_MD5: ${MINICPM5_VERIFY_MD5:-1}
       HF_ENDPOINT: ${HF_ENDPOINT:-https://hf-mirror.com}
