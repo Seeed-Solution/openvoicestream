@@ -5363,10 +5363,25 @@ async def tts_clone_stream(
 
 # ── ASR ──────────────────────────────────────────────────────────
 
-def _extract_http_asr_context(request: Request, form_context: Optional[str]) -> Optional[str]:
-    """Extract optional per-request ASR context (Form → Query → Header)."""
+async def _extract_http_asr_context(
+    request: Request, form_context: Optional[str]
+) -> Optional[str]:
+    """Extract optional per-request ASR context (Form → Query → Header).
+
+    Newer FastAPI/Starlette releases coerce empty multipart ``Form(None)``
+    fields (``""``) to ``None``, which would mask an explicit ``context=""``
+    intended to clear server-side language defaults. Checking the already-
+    parsed multipart form preserves present-but-empty ``context=""``.
+    """
     if form_context is not None:
         return form_context
+    try:
+        form = await request.form()
+        if "context" in form:
+            raw = form.get("context")
+            return raw if isinstance(raw, str) else str(raw or "")
+    except Exception:
+        pass
     if "context" in request.query_params:
         return request.query_params.get("context")
     header_ctx = request.headers.get("x-ovs-asr-context")
@@ -5386,7 +5401,7 @@ async def asr(
     from server.core.asr_context import resolve_asr_context
     from server.core.session_limiter import acquire_http
 
-    explicit_context = _extract_http_asr_context(request, context)
+    explicit_context = await _extract_http_asr_context(request, context)
     try:
         resolved_context = resolve_asr_context(
             language, explicit_context, strict=True
@@ -5507,7 +5522,7 @@ async def v1_asr(
     from server.core.session_limiter import acquire_http
 
     try:
-        explicit_context = _extract_http_asr_context(request, context)
+        explicit_context = await _extract_http_asr_context(request, context)
         try:
             resolved_context = resolve_asr_context(
                 language, explicit_context, strict=True
