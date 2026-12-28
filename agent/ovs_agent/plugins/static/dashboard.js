@@ -670,23 +670,28 @@
     try {
       const rawTimeout = setSleepTimeout.value.trim();
       if (!/^\d+(\.\d+)?$/.test(rawTimeout)) {
-        showToast("休眠等待超时必须是 ≥ 0 的数字", "error"); setSleepTimeout.focus(); return;
+        showToast("休眠超时必须是 0 到 86400 之间的数字（秒；0 表示不休眠）", "error"); setSleepTimeout.focus(); return;
       }
       const sleep_timeout_s = parseFloat(rawTimeout);
       if (!Number.isFinite(sleep_timeout_s) || sleep_timeout_s < 0 || sleep_timeout_s > 86400) {
-        showToast("休眠等待超时必须在 0 到 86400 秒之间", "error"); setSleepTimeout.focus(); return;
+        showToast("休眠超时必须在 0 到 86400 秒之间（0 表示不休眠）", "error"); setSleepTimeout.focus(); return;
       }
       const wake_reply_text = setWakeReply.value.trim();
-      const exit_reply_text = setExitReply.value.trim();
-      if (wake_reply_text.length > REPLY_MAX_CHARS || exit_reply_text.length > REPLY_MAX_CHARS) {
-        showToast("问候语 / 道别语不超过 " + REPLY_MAX_CHARS + " 字", "error"); return;
+      if (wake_reply_text.length > REPLY_MAX_CHARS) {
+        showToast("唤醒后问候语不超过 " + REPLY_MAX_CHARS + " 字符", "error"); setWakeReply.focus(); return;
       }
+      const exit_reply_text = setExitReply.value.trim();
       const stop_words = splitLines(setStopWords.value);
       const exit_words = splitLines(setExitWords.value);
-      const stopWordsLower = stop_words.map((w) => w.toLowerCase());
-      const overlap = exit_words.filter((w) => stopWordsLower.includes(w.toLowerCase()));
-      if (overlap.length) {
-        showToast("同一个词不能既是停下词又是退出词: " + overlap.join("、"), "error"); return;
+      if (!showroomAvailable) {
+        if (exit_reply_text.length > REPLY_MAX_CHARS) {
+          showToast("问候语 / 道别语不超过 " + REPLY_MAX_CHARS + " 字", "error"); return;
+        }
+        const stopWordsLower = stop_words.map((w) => w.toLowerCase());
+        const overlap = exit_words.filter((w) => stopWordsLower.includes(w.toLowerCase()));
+        if (overlap.length) {
+          showToast("同一个词不能既是停下词又是退出词: " + overlap.join("、"), "error"); return;
+        }
       }
 
       const previousWakewordPhrases = loadedWakewordPhrases;
@@ -738,12 +743,15 @@
       // Phase 3: Settings POST
       let data = null;
       try {
+        const settingsPayload = showroomAvailable
+          ? { pipeline_mode, sleep_timeout_s, wake_reply_text }
+          : {
+              pipeline_mode, sleep_timeout_s, stop_words, exit_words,
+              wake_reply_text, exit_reply_text,
+            };
         data = await readJson(await fetch("/api/agent/settings", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            pipeline_mode, sleep_timeout_s, stop_words, exit_words,
-            wake_reply_text, exit_reply_text,
-          }),
+          body: JSON.stringify(settingsPayload),
         }));
       } catch (settingsErr) {
         // Compensating Rollback
@@ -2893,6 +2901,8 @@
       document.body.classList.add("mode-showroom-director");
       srSection.classList.remove("hidden");
       if (msBtn) msBtn.title = "唤醒词 / 对话模式 / TTS 语音设置";
+      const sendInputEl = $("sendInput");
+      if (sendInputEl) sendInputEl.placeholder = "模拟语音指令（如：dance / 停）…";
       if (msActiveTab !== "voice") activateSettingsTab("voice", { force: true });
       const histTabBtn = document.querySelector('.tabs .tab[data-tab="history"]');
       if (histTabBtn && histTabBtn.classList.contains("active")) {
@@ -3292,6 +3302,8 @@
       stopShowroomPolling();
       showroomAvailable = false;
       document.body.classList.remove("mode-showroom-director");
+      const sendInputEl = $("sendInput");
+      if (sendInputEl) sendInputEl.placeholder = "跳过麦克风直接发文字给助手…";
       if (srSection) srSection.classList.add("hidden");
       const r = await fetch("/api/auth/status").catch(() => null);
       if (r && r.ok) {

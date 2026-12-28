@@ -91,11 +91,11 @@
         <form id="srArmForm" class="sr-form" novalidate>
           <div class="sr-form-row">
             <label class="sr-label" for="srArmUrl">Arm Base URL</label>
-            <input id="srArmUrl" type="url" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:5000" />
+            <input id="srArmUrl" type="url" maxlength="256" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:5000" />
           </div>
           <div class="sr-form-row">
             <label class="sr-label" for="srArmToken">外部接入码（可选）</label>
-            <input id="srArmToken" type="password" autocomplete="off" spellcheck="false" placeholder="留空表示免鉴权（或保持已存接入码）" />
+            <input id="srArmToken" type="password" maxlength="256" autocomplete="off" spellcheck="false" placeholder="留空表示免鉴权（或保持已存接入码）" />
             <label id="srClearTokenWrap" class="sr-check hidden">
               <input id="srClearToken" type="checkbox" /> 清除已保存的接入码（改为免鉴权）
             </label>
@@ -330,7 +330,7 @@
           <fieldset class="vw-group" id="wakewordGroup">
             <legend>唤醒词 <span id="wwBadge" class="vw-badge vw-badge-disabled">检测中…</span></legend>
             <label class="ms-label" for="wwPhrases">运行时短语（多个用逗号分隔）</label>
-            <input id="wwPhrases" type="text" placeholder="例：你好小智" disabled />
+            <input id="wwPhrases" type="text" maxlength="200" placeholder="例：你好小智" disabled />
             <div class="vw-btn-row">
               <button id="btnWwValidate" class="ctl-btn" type="button" disabled>验证</button>
               <button id="btnWwSave" class="ctl-btn" type="button" disabled>应用唤醒词</button>
@@ -341,15 +341,17 @@
 
           <fieldset class="vw-group">
             <legend>问候与休眠</legend>
-            <label class="ms-label" for="setWakeReply">wake_reply_text · 唤醒后问候语</label>
-            <input id="setWakeReply" type="text" placeholder="例：在呢（留空则不播报）" />
-            <label class="ms-label" for="setSleepTimeout">sleep_timeout_s · 休眠等待超时（秒）</label>
-            <input id="setSleepTimeout" type="number" step="0.5" min="0" />
-            <label class="ms-label" for="setExitReply">exit_reply_text · 休眠道别语</label>
-            <input id="setExitReply" type="text" placeholder="例：那我先退下了（留空则直接休眠）" />
+            <label class="ms-label" for="setWakeReply">wake_reply_text · 唤醒后问候语（最多 200 字符，留空不播报）</label>
+            <input id="setWakeReply" type="text" maxlength="200" placeholder="例：在呢（最多 200 字符，留空不播报）" />
+            <label class="ms-label" for="setSleepTimeout">休眠超时（秒，0–86400；0 表示不休眠）</label>
+            <input id="setSleepTimeout" type="number" step="1" min="0" max="86400" />
+            <div id="exitReplyField">
+              <label class="ms-label" for="setExitReply">exit_reply_text · 休眠道别语</label>
+              <input id="setExitReply" type="text" maxlength="200" placeholder="例：那我先退下了（留空则直接休眠）" />
+            </div>
           </fieldset>
 
-          <fieldset class="vw-group">
+          <fieldset class="vw-group" id="wordListsGroup">
             <legend>词表</legend>
             <div class="vw-grid-2">
               <div>

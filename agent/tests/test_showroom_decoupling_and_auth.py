@@ -971,9 +971,19 @@ def test_showroom_dashboard_static_cleanup_and_guidance() -> None:
     assert 'id="btnSrWake"' in html
     assert "手动唤醒" in html
 
-    # CSS hides irrelevant generic panels in showroom_director mode
+    # CSS hides irrelevant generic panels & duplicate controls in showroom_director mode
     for selector in (
         "body.mode-showroom-director #modeWrap",
+        "body.mode-showroom-director #btnWake",
+        "body.mode-showroom-director #btnSleep",
+        "body.mode-showroom-director #btnPTT",
+        "body.mode-showroom-director #btnAbort",
+        "body.mode-showroom-director #btnSrRefresh",
+        "body.mode-showroom-director #exitReplyField",
+        "body.mode-showroom-director #wordListsGroup",
+        "body.mode-showroom-director #setExitWords",
+        "body.mode-showroom-director #setExitReply",
+        "body.mode-showroom-director #setStopWords",
         'body.mode-showroom-director .tabs .tab[data-tab="history"]',
         "body.mode-showroom-director #tab-history",
         "body.mode-showroom-director #llm-health-card",
@@ -983,7 +993,17 @@ def test_showroom_dashboard_static_cleanup_and_guidance() -> None:
     ):
         assert selector in css, f"missing CSS rule for {selector}"
 
-    # JS toggles body class and calls /api/showroom/wake
+    # HTML hard bounds & unit hints for retained inputs
+    assert 'id="setSleepTimeout" type="number" step="1" min="0" max="86400"' in html
+    assert "休眠超时（秒，0–86400；0 表示不休眠）" in html
+    assert 'id="setWakeReply" type="text" maxlength="200"' in html
+    assert "最多 200 字符，留空不播报" in html
+    assert 'id="wwPhrases" type="text" maxlength="200"' in html
+    assert 'id="srArmUrl" type="url" maxlength="256"' in html
+    assert 'id="srArmToken" type="password" maxlength="256"' in html
+
+    # JS toggles body class, updates #sendInput placeholder, and calls /api/showroom/wake
     assert 'document.body.classList.add("mode-showroom-director")' in js
     assert 'document.body.classList.remove("mode-showroom-director")' in js
+    assert "模拟语音指令（如：dance / 停）…" in js
     assert 'fetch("/api/showroom/wake"' in js
