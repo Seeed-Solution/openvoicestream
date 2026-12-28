@@ -71,7 +71,7 @@ cp deploy/showroom/.env.example deploy/showroom/.env
   - `ASR_LANGUAGE=auto`、`TTS_LANGUAGE=auto`：默认每句自动识别/合成中英文；如需现场退回固定单语，在 `.env` 单独改为 `en` 或 `zh` 并重建 `director` 容器即可（无需改 YAML 或重新构建镜像）。现场若固定 `ASR_LANGUAGE`，建议 `TTS_LANGUAGE` 保持 `auto`，否则中文开场白会用英文前端合成。
   - `SHOWROOM_PRIMARY_LANGUAGE=en`：无对应用户话语的播报（如按钮错误、后台 `stop_failed` 告警）使用的默认语言（`en` 或 `zh`）。
 - **双唤醒词配置（默认英文 `HELLO ROBOT` + 中文 `你好小智`）**：
-  - `WAKEWORD_PHRASE=HELLO ROBOT`、`WAKEWORD_PHRASE_2=你好小智`（留空 `WAKEWORD_PHRASE_2=` 可停用第二个唤醒词；英文填 `Hello Robot` 也会自动转大写查词典并保留显示标签）。
+  - `WAKEWORD_PHRASE="HELLO ROBOT"`、`WAKEWORD_PHRASE_2=你好小智`（含空格的值须加双引号以兼容 `source deploy/showroom/.env`；留空 `WAKEWORD_PHRASE_2=` 可停用第二个唤醒词；英文填 `Hello Robot` 也会自动转大写查词典并保留显示标签）。
   - **优先级**：若曾通过 `PATCH /api/wakeword/runtime` 修改过唤醒词，结果会持久化到 `state_path`（默认容器卷 `/var/lib/ovs-agent/wakeword.json`），**重启后优先于 `.env`**；且运行时 `PATCH` 不会更新 `router` 构造时传入的 `wake_phrases`。要让 `.env` 新唤醒词生效并同步到路由器，需清理旧 `wakeword.json`（或未曾调用 PATCH）后执行 `docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env up -d --force-recreate director`。
   - **不可用英文词（默认 `zh-en` `en.phone` 词典限制）**：默认模型 `sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20` 对英文依赖 CMUdict `en.phone`，已知 `HEY REACHY`、`HEY SEEED` 无法编译，启动/编译会直接报错并指明具体词（不再静默丢弃或错配标签）；已知可编译组合有 `HELLO ROBOT`、`HI ROBOT`、`HELLO JARVIS`、`HEY 小智`、`你好小智`。
   - **英文优先切换 GigaSpeech BPE 模型（预装于 `director` 镜像）**：若现场以英文唤醒为主或需自定义 `HEY REACHY` / `HELLO SEEED` / `HEY JARVIS` 等任意英文短语，可在 `.env` 中覆盖以下变量并重建 `director` 容器（默认不设置时保持 `zh-en` 行为不变）：
@@ -82,7 +82,7 @@ cp deploy/showroom/.env.example deploy/showroom/.env
     WAKEWORD_JOINER_FILE=joiner-epoch-12-avg-2-chunk-16-left-64.onnx
     WAKEWORD_TOKENS_TYPE=bpe
     WAKEWORD_BPE_MODEL_FILE=bpe.model
-    WAKEWORD_PHRASE=HEY REACHY
+    WAKEWORD_PHRASE="HEY REACHY"
     WAKEWORD_PHRASE_2=
     ```
 - `OVS_AUTO_DOWNLOAD_ARTIFACTS=1`（**首次启动必须联网**以填充全新 `showroom-speech-models` 卷；离线预置见第 6 步）
@@ -170,7 +170,7 @@ docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/sho
 > **首次联网与离线预置说明（门禁 D3）**：
 > - `docker-compose.j4012.yml` 使用独立命名卷 `showroom-speech-models`（与 `deploy/docker-compose.conversation-orin-nx.yml` 一致，默认 `OVS_AUTO_DOWNLOAD_ARTIFACTS=1`），**首次启动需要外网（或 `HF_ENDPOINT=https://hf-mirror.com`）下载 ASR/TTS 模型**。
 > - **离线交付预置步骤**：
->   1. 先在有网环境完成一次启动直至 `curl -fsS http://127.0.0.1:8621/readyz` 返回 200，确认模型写入 `showroom-speech-models` 与 `showroom-voice-data`。
+>   1. 先在有网环境完成一次启动直至 `curl -fsS http://127.0.0.1:8621/health` 返回 200（且 `asr: true`、`tts: true`），确认模型写入 `showroom-speech-models` 与 `showroom-voice-data`。
 >   2. 导出模型卷并记录校验和（或在目标机挂载同结构目录）：
 >      ```bash
 >      docker run --rm -v showroom_showroom-speech-models:/data:ro -v "$PWD":/out alpine \
@@ -181,7 +181,7 @@ docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/sho
 
 ### 第 7 步：上电冒烟与受监护首次验证
 
-1. 语音服务健康检查：`curl -fsS http://127.0.0.1:8621/readyz`
+1. 语音服务健康检查：`curl -fsS http://127.0.0.1:8621/health`（确认返回 200 且 `asr: true`、`tts: true`；`director` 连上唯一 `/v2v/stream` 会话后 `/readyz` 会因 `SessionLimiter=1` 返回 `503 sessions_full`，属正常占用态）
 2. 先将 `deploy/showroom/.env` 导入当前 shell，再验证按钮停止（任何会话状态含休眠下应返回 200 且不触发唤醒）：
    ```bash
    set -a && source deploy/showroom/.env && set +a
@@ -292,6 +292,8 @@ RK3576 档不改动原 `deploy/docker-compose.rk.yml`，通过多文件覆盖组
 | 现象 | 原因与处理 |
 |---|---|
 | `showroom.sh setup` / `up` 报 `unsupported Jetson L4T release` 或缺 NVIDIA/TensorRT 路径 | J4012 GPU 语音镜像要求 **JetPack 6.2（L4T R36）** 及 `/usr/lib/aarch64-linux-gnu/nvidia`、`/usr/lib/python3.10/dist-packages/tensorrt`；执行 `head -n 1 /etc/nv_tegra_release` 确认是否为 `R36`，若为 `R35`（JetPack 5）须先重刷 JetPack 6.2。 |
+| Ubuntu 22.04（JP 6.2）升级/安装 `docker.io` 28+/29.x 后，桥接网络建容器失败（报错含 `iptable_raw` / `iptables` 表不可用） | Jetson L4T 5.15 内核不含 `iptable_raw` 模块。在 systemd drop-in（如 `/etc/systemd/system/docker.service.d/override.conf`）中为 `dockerd` 增加 `Environment="DOCKER_INSECURE_NO_IPTABLES_RAW=1"`，随后执行 `sudo systemctl daemon-reload && sudo systemctl restart docker`。 |
+| `reComputer J4012 Classic`（J401 载板）供电异常或开启高功耗档风险 | **严禁开启 `MAXN_SUPER` / `40W` 档**（仅适用于 Super 载板散热与供电规格）。现场须用 `sudo nvpmodel -q` 确认运行在 **`25W`** 档（切勿开启 40W/MAXN_SUPER）。 |
 | `ValueError: Multiple input devices found for 'Reachy Mini Audio'` 或反复 `mic 'Reachy Mini Audio' still absent` | USB Reachy Mini Lite 在 PortAudio 中同时暴露 `Reachy Mini Camera: USB Audio` 与 `Reachy Mini Audio: USB Audio`，旧版 `sounddevice` 按空格分词会同时命中两张卡。当前代码已改为优先按完整名称 / 连续子串匹配，重新构建 `director` 镜像后 `"Reachy Mini Audio"` 即可无歧义匹配；若现场临时仍使用旧镜像，可在 `.env` 中改填带尾部冒号的 `"Reachy Mini Audio:"` 规避碰撞。 |
 | `reachy-mini-daemon` 启动报串口权限拒绝或 NFC 相关报错 | 非 root / `systemd --user` 运行须确认用户已加入 `dialout` 组或已安装串口 `udev` 规则；无 NFC 配件时在启动命令中加 `--no-nfc`。 |
 | 声卡报 `Device or resource busy` | 用 Reachy 自带声卡（接法一）时，确认 `reachy-mini-daemon` 已加 `--no-media`，且宿主机 `audio` 组 GID 与 compose 中 `group_add` 一致。 |

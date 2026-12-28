@@ -416,3 +416,89 @@ def test_j4012_jetpack_version_and_host_path_preflight(tmp_path: Path) -> None:
     )
     assert res_r36_up.returncode == 0, res_r36_up.stderr
     assert "R36" in res_r36_up.stdout
+
+
+def test_j4012_healthcheck_uses_health_and_env_is_bash_sourceable(tmp_path: Path) -> None:
+    # F5: J4012 speech healthcheck and showroom.sh status probe /health (not /readyz),
+    # because SessionLimiter=1 returns 503 sessions_full once director connects.
+    j4012 = yaml.safe_load(
+        (REPO_ROOT / "deploy" / "showroom" / "docker-compose.j4012.yml").read_text(encoding="utf-8")
+    )
+    assert j4012["services"]["speech"]["healthcheck"]["test"] == [
+        "CMD",
+        "curl",
+        "-fsS",
+        "http://127.0.0.1:8621/health",
+    ]
+    script_text = SCRIPT.read_text(encoding="utf-8")
+    assert "http://127.0.0.1:8621/health" in script_text
+    assert "http://127.0.0.1:8621/readyz" not in script_text
+
+    # F8: .env.example and setup-generated .env must be cleanly sourceable by bash
+    # (no unquoted spaces like WAKEWORD_PHRASE=HELLO ROBOT causing `ROBOT: command not found`).
+    env_example = REPO_ROOT / "deploy" / "showroom" / ".env.example"
+    src_example = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'set -euo pipefail; set -a; source "$1"; set +a; printf "%s" "$WAKEWORD_PHRASE"',
+            "--",
+            str(env_example),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert src_example.returncode == 0, src_example.stderr
+    assert src_example.stdout == "HELLO ROBOT"
+
+    fx = _make_fake_env(tmp_path)
+    gen_env = fx["spaced"] / "generated.env"
+    env_j = {
+        **os.environ,
+        "DOCKER_BIN": str(fx["docker"]),
+        "FAKE_DOCKER_LOG": str(fx["log"]),
+        "PROC_NET_TCP": str(fx["empty_tcp"]),
+        "PROC_NET_TCP6": str(fx["empty_tcp"]),
+        "SND_DIR": str(fx["snd"]),
+        "SHOWROOM_TEGRA_RELEASE_FILE": str(fx["j4012"] / "tegra"),
+        "SHOWROOM_J4012_NVIDIA_LIBS_DIR": str(fx["j4012"] / "nvidia_libs"),
+        "SHOWROOM_J4012_TENSORRT_PY_DIR": str(fx["j4012"] / "tensorrt_py"),
+        "DEVICE_TREE_MODEL_PATH": str(fx["j4012"] / "model"),
+        "DEVICE_TREE_COMPAT_PATH": str(fx["missing"]),
+        "CPUINFO_PATH": str(fx["missing"]),
+        "RKNPU_PATH": str(fx["missing"]),
+    }
+    setup_res = subprocess.run(
+        [
+            str(SCRIPT),
+            "setup",
+            "--target",
+            "j4012",
+            "--env-file",
+            str(gen_env),
+            "--arm-env",
+            str(fx["arm_env"]),
+            "--reachy",
+            "--non-interactive",
+        ],
+        env=env_j,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert setup_res.returncode == 0, setup_res.stderr
+    src_gen = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'set -euo pipefail; set -a; source "$1"; set +a; printf "%s|%s" "$WAKEWORD_PHRASE" "$AUDIO_INPUT_DEVICE"',
+            "--",
+            str(gen_env),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert src_gen.returncode == 0, src_gen.stderr
+    assert src_gen.stdout == "HELLO ROBOT|Reachy Mini Audio"

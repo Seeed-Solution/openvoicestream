@@ -78,7 +78,11 @@ services:
     memswap_limit: 14g
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8621/readyz"]
+      # /health, NOT /readyz: SessionLimiter allows ONE /v2v/stream session,
+      # which `director` holds permanently — /readyz returns 503 sessions_full
+      # as soon as director connects, falsely marking `speech` (unhealthy) in
+      # `docker ps` even when ASR and TTS are both healthy.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8621/health"]
       interval: 30s
       timeout: 10s
       retries: 3

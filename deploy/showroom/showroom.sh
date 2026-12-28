@@ -365,7 +365,7 @@ cmd_setup() {
   add_if_missing "PIPELINE_MODE" "wake_word"
   add_if_missing "SLEEP_TIMEOUT_S" "90"
   add_if_missing "WAKEWORD_BACKEND" "sherpa_onnx"
-  add_if_missing "WAKEWORD_PHRASE" "HELLO ROBOT"
+  add_if_missing "WAKEWORD_PHRASE" "\"HELLO ROBOT\""
   add_if_missing "WAKEWORD_PHRASE_2" "你好小智"
   add_if_missing "WAKEWORD_THRESHOLD" "0.25"
   add_if_missing "WAKEWORD_MIC_SKIP_MS" "120"
@@ -520,10 +520,10 @@ cmd_status() {
 
   local failed=0
   if command -v curl >/dev/null 2>&1; then
-    if curl -fsS --max-time 2 "http://127.0.0.1:8621/readyz" >/dev/null 2>&1; then
-      echo "speech (:8621/readyz): OK"
+    if curl -fsS --max-time 2 "http://127.0.0.1:8621/health" >/dev/null 2>&1; then
+      echo "speech (:8621/health): OK"
     else
-      echo "speech (:8621/readyz): FAILED"
+      echo "speech (:8621/health): FAILED"
       failed=1
     fi
     if curl -fsS --max-time 2 "http://127.0.0.1:18000/health" >/dev/null 2>&1; then
