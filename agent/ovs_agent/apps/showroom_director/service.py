@@ -967,14 +967,14 @@ class ShowroomService:
                 run_id=resp.run_id,
             )
             reply = action_cfg.start
-            if speak:
+            spoken = reply if (speak and reply) else ""
+            if spoken:
                 await self._speak_text(
-                    reply,
+                    spoken,
                     ctx=ctx,
                     rearm_audio=(source == "button"),
                     best_effort=(ctx is None),
                 )
-            spoken = reply if speak else ""
             self.record_arm_result(
                 action=action_key,
                 source=source,

@@ -1973,10 +1973,40 @@ def test_catalog_field_limits_reject_only_bad_actions_and_keep_yaml() -> None:
     assert "too many items" in rejected["too_many_objects"]
     assert "1..32" in rejected["object_too_long"]
     assert "control" in rejected["object_control"]
-    assert "1..60" in rejected["start_too_long"]
+    assert "0..60" in rejected["start_too_long"]
     assert "control" in rejected["start_control"]
-    assert "1..60" in rejected["huge_start"]
+    assert "0..60" in rejected["huge_start"]
     assert set(rejected) == {key for key, _ in bad_entries}
+
+    # Optional / empty invocation.start (0..60 chars) is accepted and normalized to "".
+    opt_payload = {
+        "revision": "r-optional-start",
+        "actions": [
+            {"key": "start_omitted", "invocation": {"phrases": ["举起手"], "objects": []}},
+            {"key": "start_none", "invocation": _invocation(["招招手"], None)},
+            {"key": "start_empty", "invocation": _invocation(["点点头"], "")},
+            {"key": "start_spaces", "invocation": _invocation(["摇摇头"], "   ")},
+            {"key": "start_max", "invocation": _invocation(["转一圈"], "好" * 60)},
+        ],
+    }
+    opt_snap = catalog_module.build_catalog_snapshot(config, opt_payload)
+    assert opt_snap.rejected == ()
+    assert opt_snap.actions["start_omitted"].start == ""
+    assert opt_snap.actions["start_none"].start == ""
+    assert opt_snap.actions["start_empty"].start == ""
+    assert opt_snap.actions["start_spaces"].start == ""
+    assert opt_snap.actions["start_max"].start == "好" * 60
+
+    # Non-string start is still rejected.
+    bad_type_snap = catalog_module.build_catalog_snapshot(
+        config,
+        {
+            "revision": "r-bad-start-type",
+            "actions": [{"key": "bad_type", "invocation": _invocation(["拍拍手"], 123)}],
+        },
+    )
+    assert "bad_type" in dict(bad_type_snap.rejected)
+    assert "string" in dict(bad_type_snap.rejected)["bad_type"]
 
     # YAML behavior is unchanged: no catalog-only length/count limits.
     yaml_raw = _base()

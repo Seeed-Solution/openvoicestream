@@ -163,14 +163,16 @@ def _validate_catalog_invocation_limits(invocation: Mapping[str, Any]) -> None:
             )
 
     raw_start = invocation.get("start")
+    if raw_start is None:
+        return
     if not isinstance(raw_start, str):
-        raise ValueError("catalog.actions.start must be a non-empty string")
+        raise ValueError("catalog.actions.start must be a string")
     if _has_control_chars(raw_start):
         raise ValueError("catalog.actions.start must not contain control characters")
     stripped_start = raw_start.strip()
-    if not (1 <= len(stripped_start) <= CATALOG_MAX_START_CHARS):
+    if len(stripped_start) > CATALOG_MAX_START_CHARS:
         raise ValueError(
-            f"catalog.actions.start length must be 1..{CATALOG_MAX_START_CHARS} "
+            f"catalog.actions.start length must be 0..{CATALOG_MAX_START_CHARS} "
             f"after stripping; got {len(stripped_start)}"
         )
 
@@ -549,7 +551,12 @@ def build_catalog_snapshot(
             continue
         try:
             _validate_catalog_invocation_limits(invocation)
-            candidates[key] = parse_action_config(key, invocation, path="catalog.actions")
+            candidates[key] = parse_action_config(
+                key,
+                invocation,
+                path="catalog.actions",
+                allow_empty_start=True,
+            )
         except ValueError as exc:
             rejected[key] = str(exc)
 

@@ -433,6 +433,7 @@ def parse_action_config(
     raw_item: Any,
     *,
     path: str = "metadata.showroom.actions",
+    allow_empty_start: bool = False,
 ) -> ActionConfig:
     """Strictly validate and parse a single action entry.
 
@@ -485,12 +486,19 @@ def parse_action_config(
             clean_objects.append(obj.strip())
 
     start_text = raw_item.get("start")
-    if not isinstance(start_text, str) or not start_text.strip():
-        raise ValueError(f"{path}.{raw_key}.start must be a non-empty string")
+    if allow_empty_start and start_text is None:
+        clean_start = ""
+    elif not isinstance(start_text, str):
+        msg = "must be a string" if allow_empty_start else "must be a non-empty string"
+        raise ValueError(f"{path}.{raw_key}.start {msg}")
+    else:
+        clean_start = start_text.strip()
+        if not allow_empty_start and not clean_start:
+            raise ValueError(f"{path}.{raw_key}.start must be a non-empty string")
     return ActionConfig(
         key=raw_key,
         phrases=tuple(clean_phrases),
-        start=start_text.strip(),
+        start=clean_start,
         objects=tuple(clean_objects),
     )
 
@@ -505,7 +513,9 @@ def spoken_text_entries(
 ) -> list[tuple[str, str]]:
     """All fixed spoken texts (action start lines + every actually-spoken EN/ZH reply)."""
     entries: list[tuple[str, str]] = [
-        (f"{path}.{a_key}.start", a_cfg.start) for a_key, a_cfg in actions.items()
+        (f"{path}.{a_key}.start", a_cfg.start)
+        for a_key, a_cfg in actions.items()
+        if a_cfg.start
     ]
     for reply_field in dataclass_fields(RepliesConfig):
         entries.append(

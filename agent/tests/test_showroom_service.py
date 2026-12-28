@@ -1791,3 +1791,52 @@ async def test_B13_v18_slv_abort_hung_double_stop_delivers_two_and_stale_echo_ne
                 if t is not None and not t.done():
                     await asyncio.gather(t, return_exceptions=True)
             await app.showroom_service.close()
+
+
+@pytest.mark.asyncio
+async def test_trigger_with_empty_start_skips_tts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When action_cfg.start is '', trigger succeeds silently without calling TTS."""
+    from ovs_agent.apps.showroom_director.config import ActionConfig
+    from ovs_agent.apps.showroom_director.catalog import ActionSnapshot
+    from ovs_agent.apps.showroom_director.router import ShowroomRouter
+
+    async with FakeArmServer() as arm:
+        monkeypatch.setenv("REBOT_TRIGGER_TOKEN", TEST_TOKEN)
+        monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+        monkeypatch.delenv("OVS_DEBUG_DASHBOARD_BIND", raising=False)
+
+        app = ShowroomDirectorApp(_make_app_config(arm.base_url))
+        app.slv = FakeSLV()
+        app.audio = FakeAudio()
+        await app.modes.start("showroom")
+
+        silent_action = ActionConfig(key="wave", phrases=("挥挥手",), start="", objects=())
+        silent_snap = ActionSnapshot(
+            source="catalog",
+            revision="r-silent",
+            actions={"wave": silent_action},
+            router=ShowroomRouter(
+                {"wave": silent_action},
+                stop_phrases=app.showroom_config.stop_phrases,
+            ),
+            rejected=(),
+            warnings=(),
+        )
+        try:
+            res = await app.showroom_service.trigger(
+                "wave",
+                source="button",
+                speak=True,
+                snapshot=silent_snap,
+            )
+            assert res.ok is True
+            assert res.started is True
+            assert res.spoken_text == ""
+            assert len(arm.triggers) == 1
+            assert app.slv.spoken == []
+            assert app.showroom_service.last_arm_result is not None
+            assert app.showroom_service.last_arm_result["spoken_text"] == ""
+        finally:
+            await app.showroom_service.close()
