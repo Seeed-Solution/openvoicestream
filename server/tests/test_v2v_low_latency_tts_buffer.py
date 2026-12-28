@@ -178,7 +178,12 @@ def test_v2v_engine_low_latency_tts_buffer_options_passthrough(monkeypatch):
         "OVS_TTS_LOW_LATENCY_CJK_FIRST_MIN_CHARS",
         "OVS_TTS_LOW_LATENCY_CJK_FIRST_TARGET_CHARS",
         "OVS_TTS_LOW_LATENCY_CJK_FIRST_MAX_CHARS",
+        "OVS_TTS_LOW_LATENCY_LATIN_MIN_CHARS",
+        "OVS_TTS_LOW_LATENCY_LATIN_TARGET_CHARS",
+        "OVS_TTS_LOW_LATENCY_LATIN_MAX_CHARS",
         "OVS_TTS_LOW_LATENCY_LATIN_FIRST_MIN_CHARS",
+        "OVS_TTS_LOW_LATENCY_LATIN_FIRST_TARGET_CHARS",
+        "OVS_TTS_LOW_LATENCY_LATIN_FIRST_MAX_CHARS",
         "OVS_V2V_SERVER_LOOP",
     ):
         monkeypatch.delenv(key, raising=False)
