@@ -3124,8 +3124,7 @@
         btnAuthSwitchMode.textContent = "改用管理员密码登录";
         authTokenToggleWrap.classList.remove("hidden");
       } else {
-        btnAuthSwitchMode.textContent = "或改为注册浏览器管理员密码";
-        authTokenToggleWrap.classList.remove("hidden");
+        authTokenToggleWrap.classList.add("hidden");
       }
     } else {
       authTitle.textContent = "管理员登录";
@@ -3151,7 +3150,11 @@
       return;
     }
     btnLogout.classList.toggle("hidden", !status.authenticated);
-    btnChangePw.classList.toggle("hidden", !(status.authenticated && status.password_configured));
+    btnChangePw.classList.toggle(
+      "hidden",
+      !(status.authenticated && (status.password_configured || status.env_api_key_active)),
+    );
+    btnChangePw.textContent = status.password_configured ? "修改密码" : "设置密码";
   }
 
   async function onAuthenticated(status) {

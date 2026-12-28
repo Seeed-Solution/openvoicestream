@@ -21,9 +21,10 @@ import logging
 import os
 import secrets
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -42,6 +43,7 @@ SCRYPT_P = 1
 SCRYPT_DKLEN = 32
 RATE_LIMIT_MAX_FAILURES = 10
 RATE_LIMIT_WINDOW_S = 60.0
+RATE_LIMIT_MAX_TRACKED_IPS = 1024
 
 
 @dataclass(frozen=True)
@@ -126,6 +128,7 @@ class ShowroomAuthManager:
         session_ttl_s: int = SESSION_TTL_S,
         rate_limit_max: int = RATE_LIMIT_MAX_FAILURES,
         rate_limit_window_s: float = RATE_LIMIT_WINDOW_S,
+        max_tracked_ips: int = RATE_LIMIT_MAX_TRACKED_IPS,
     ) -> None:
         resolved = (
             Path(state_path)
@@ -137,11 +140,13 @@ class ShowroomAuthManager:
         self._session_ttl_s = max(60, int(session_ttl_s))
         self._rate_limit_max = max(1, int(rate_limit_max))
         self._rate_limit_window_s = max(1.0, float(rate_limit_window_s))
+        self._max_tracked_ips = max(1, int(max_tracked_ips))
 
+        self._state_lock = threading.Lock()
         self._cached_stat: tuple[int, int] | None = None
         self._record: AuthRecord | None = None
         self._ephemeral_token_secret: bytes = secrets.token_bytes(32)
-        self._failures_by_ip: dict[str, deque[float]] = {}
+        self._failures_by_ip: OrderedDict[str, deque[float]] = OrderedDict()
 
     @staticmethod
     def _default_env_keys() -> list[str]:
@@ -156,52 +161,53 @@ class ShowroomAuthManager:
         return raw in ("1", "true", "yes", "on")
 
     def _reload_if_changed(self) -> AuthRecord | None:
-        try:
-            st = self.state_path.stat()
-        except FileNotFoundError:
-            self._cached_stat = None
-            self._record = None
-            return None
-        except OSError:
-            logger.warning("unable to stat auth state file: %s", self.state_path, exc_info=True)
-            return self._record
+        with self._state_lock:
+            try:
+                st = self.state_path.stat()
+            except FileNotFoundError:
+                self._cached_stat = None
+                self._record = None
+                return None
+            except OSError:
+                logger.warning("unable to stat auth state file: %s", self.state_path, exc_info=True)
+                return self._record
 
-        sig = (st.st_ino, st.st_mtime_ns)
-        if sig == self._cached_stat:
-            return self._record
+            sig = (st.st_ino, st.st_mtime_ns)
+            if sig == self._cached_stat:
+                return self._record
 
-        try:
-            if st.st_size > 64 * 1024:
-                raise ValueError("auth state file exceeds 64 KiB")
-            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                raise ValueError("auth state root must be an object")
-            salt_hex = str(raw.get("salt_hex") or "")
-            hash_hex = str(raw.get("hash_hex") or "")
-            cookie_secret_hex = str(raw.get("cookie_secret_hex") or "")
-            if (
-                len(bytes.fromhex(salt_hex)) < 16
-                or len(bytes.fromhex(hash_hex)) < 16
-                or len(bytes.fromhex(cookie_secret_hex)) < 32
-            ):
-                raise ValueError("auth state fields have insufficient entropy")
-            rec = AuthRecord(
-                salt_hex=salt_hex,
-                hash_hex=hash_hex,
-                cookie_secret_hex=cookie_secret_hex,
-                scrypt_n=int(raw.get("scrypt_n", SCRYPT_N)),
-                scrypt_r=int(raw.get("scrypt_r", SCRYPT_R)),
-                scrypt_p=int(raw.get("scrypt_p", SCRYPT_P)),
-                updated_at=float(raw.get("updated_at", 0.0)),
-            )
-            self._record = rec
-            self._cached_stat = sig
-            return rec
-        except Exception:
-            logger.warning("ignoring invalid auth state file: %s", self.state_path, exc_info=True)
-            self._record = None
-            self._cached_stat = sig
-            return None
+            try:
+                if st.st_size > 64 * 1024:
+                    raise ValueError("auth state file exceeds 64 KiB")
+                raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("auth state root must be an object")
+                salt_hex = str(raw.get("salt_hex") or "")
+                hash_hex = str(raw.get("hash_hex") or "")
+                cookie_secret_hex = str(raw.get("cookie_secret_hex") or "")
+                if (
+                    len(bytes.fromhex(salt_hex)) < 16
+                    or len(bytes.fromhex(hash_hex)) < 16
+                    or len(bytes.fromhex(cookie_secret_hex)) < 32
+                ):
+                    raise ValueError("auth state fields have insufficient entropy")
+                rec = AuthRecord(
+                    salt_hex=salt_hex,
+                    hash_hex=hash_hex,
+                    cookie_secret_hex=cookie_secret_hex,
+                    scrypt_n=int(raw.get("scrypt_n", SCRYPT_N)),
+                    scrypt_r=int(raw.get("scrypt_r", SCRYPT_R)),
+                    scrypt_p=int(raw.get("scrypt_p", SCRYPT_P)),
+                    updated_at=float(raw.get("updated_at", 0.0)),
+                )
+                self._record = rec
+                self._cached_stat = sig
+                return rec
+            except Exception:
+                logger.warning("ignoring invalid auth state file: %s", self.state_path, exc_info=True)
+                self._record = None
+                self._cached_stat = sig
+                return None
 
     def has_password(self) -> bool:
         return self._reload_if_changed() is not None
@@ -235,22 +241,24 @@ class ShowroomAuthManager:
         }
         _atomic_write_json_0600(self.state_path, payload)
         # Force reload from disk so _cached_stat matches the freshly replaced inode.
-        self._cached_stat = None
+        with self._state_lock:
+            self._cached_stat = None
         rec = self._reload_if_changed()
         assert rec is not None
         return rec
 
     def reset(self) -> bool:
         """Delete persisted auth file so the server returns to first-run setup mode."""
-        existed = False
-        try:
-            self.state_path.unlink()
-            existed = True
-        except FileNotFoundError:
+        with self._state_lock:
             existed = False
-        self._cached_stat = None
-        self._record = None
-        return existed
+            try:
+                self.state_path.unlink()
+                existed = True
+            except FileNotFoundError:
+                existed = False
+            self._cached_stat = None
+            self._record = None
+            return existed
 
     def verify_password(self, password: str) -> bool:
         if not isinstance(password, str) or not password:
@@ -419,23 +427,32 @@ class ShowroomAuthManager:
             "env_api_key_active": env_active,
         }
 
-    # ── lightweight per-IP login rate limit ─────────────────────────
+    # ── lightweight per-IP login rate limit (bounded LRU) ──────────
 
-    def _prune_ip(self, ip: str, now: float) -> deque[float]:
+    def _prune_ip(self, ip: str, now: float, *, create: bool) -> deque[float] | None:
         q = self._failures_by_ip.get(ip)
         if q is None:
+            if not create:
+                return None
+            while len(self._failures_by_ip) >= self._max_tracked_ips:
+                self._failures_by_ip.popitem(last=False)
             q = deque()
             self._failures_by_ip[ip] = q
+        else:
+            self._failures_by_ip.move_to_end(ip)
         cutoff = now - self._rate_limit_window_s
         while q and q[0] <= cutoff:
             q.popleft()
+        if not create and not q:
+            self._failures_by_ip.pop(ip, None)
+            return None
         return q
 
     def check_rate_limit(self, request: Any) -> tuple[bool, int]:
         ip = _client_ip(request)
         now = time.monotonic()
-        q = self._prune_ip(ip, now)
-        if len(q) >= self._rate_limit_max:
+        q = self._prune_ip(ip, now, create=False)
+        if q is not None and len(q) >= self._rate_limit_max:
             retry_after = max(1, int(self._rate_limit_window_s - (now - q[0])))
             return False, retry_after
         return True, 0
@@ -443,7 +460,8 @@ class ShowroomAuthManager:
     def record_login_failure(self, request: Any) -> None:
         ip = _client_ip(request)
         now = time.monotonic()
-        q = self._prune_ip(ip, now)
+        q = self._prune_ip(ip, now, create=True)
+        assert q is not None
         q.append(now)
 
     def clear_login_failures(self, request: Any) -> None:

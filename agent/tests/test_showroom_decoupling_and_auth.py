@@ -657,3 +657,110 @@ async def test_dashboard_first_run_password_auth_origin_check_and_cli_hot_reload
     finally:
         await dashboard.stop()
         await app.showroom_service.close()
+
+
+@pytest.mark.asyncio
+async def test_auth_setup_blocked_when_env_key_active_and_token_user_upgrades_via_password_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Security regression:
+    1) When OVS_CONTROL_API_KEY is configured (without auth.json), unauthenticated
+       POST /api/auth/setup MUST return 409 ALREADY_CONFIGURED (cannot hijack login).
+    2) An authenticated token-mode user can upgrade to password mode via
+       POST /api/auth/password using current_password=<OVS_CONTROL_API_KEY>.
+    3) Per-IP failure tracking enforces bounded max_tracked_ips LRU eviction.
+    """
+    monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+    monkeypatch.setenv("OVS_CONTROL_API_KEY", "ops-env-secret-key")
+    monkeypatch.delenv("REBOT_TRIGGER_TOKEN", raising=False)
+    monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
+
+    auth_file = tmp_path / "auth.json"
+    app = ShowroomDirectorApp(_make_config(tmp_path, arm={"base_url": ""}))
+    dashboard, base = await _start_dashboard(app)
+    same_origin = {"Origin": base}
+
+    try:
+        async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as http:
+            # 1) Unauthenticated attacker CANNOT call POST /api/auth/setup when env key is set!
+            async with http.get(f"{base}/api/auth/status") as r:
+                assert r.status == 200
+                st = await r.json()
+                assert st["auth_mode"] == "token"
+                assert st["setup_required"] is False
+                assert st["env_api_key_active"] is True
+                assert st["password_configured"] is False
+
+            async with http.post(
+                f"{base}/api/auth/setup",
+                json={"password": "AttackerTakeover!123"},
+            ) as r:
+                assert r.status == 409
+                body = await r.json()
+                assert body["code"] == "ALREADY_CONFIGURED"
+            assert not auth_file.exists()
+
+            # Unauthenticated POST /api/auth/password is also blocked (401)
+            async with http.post(
+                f"{base}/api/auth/password",
+                json={"current_password": "ops-env-secret-key", "new_password": "AdminUpgrade!2026"},
+                headers=same_origin,
+            ) as r:
+                assert r.status == 401
+
+            # 2) Authenticated token-mode login -> upgrade to password via POST /api/auth/password
+            async with http.post(
+                f"{base}/api/auth/login",
+                json={"token": "ops-env-secret-key"},
+            ) as r:
+                assert r.status == 200
+
+            # Wrong current_password (not matching env key) -> 401
+            async with http.post(
+                f"{base}/api/auth/password",
+                json={"current_password": "wrong-env-key", "new_password": "AdminUpgrade!2026"},
+                headers=same_origin,
+            ) as r:
+                assert r.status == 401
+            assert not auth_file.exists()
+
+            # Correct env key in current_password -> upgrades to password mode & rotates cookie
+            async with http.post(
+                f"{base}/api/auth/password",
+                json={"current_password": "ops-env-secret-key", "new_password": "AdminUpgrade!2026"},
+                headers=same_origin,
+            ) as r:
+                assert r.status == 200
+                up = await r.json()
+                assert up["ok"] is True
+                assert up["auth_mode"] == "password"
+                assert up["password_configured"] is True
+                assert SESSION_COOKIE_NAME in r.headers.get("Set-Cookie", "")
+            assert auth_file.is_file()
+
+            # Newly issued password cookie works, and logging in with the new password succeeds
+            async with http.get(f"{base}/api/showroom/status") as r:
+                assert r.status == 200
+            async with http.post(f"{base}/api/auth/logout") as r:
+                assert r.status == 200
+            async with http.post(
+                f"{base}/api/auth/login",
+                json={"password": "AdminUpgrade!2026"},
+            ) as r:
+                assert r.status == 200
+    finally:
+        await dashboard.stop()
+        await app.showroom_service.close()
+
+    # 3) Bounded IP rate-limit tracker evicts oldest IPs at max_tracked_ips
+    mgr = ShowroomAuthManager(state_path=tmp_path / "lru_auth.json", max_tracked_ips=4)
+
+    class _Req:
+        def __init__(self, ip: str) -> None:
+            self.remote = ip
+
+    for i in range(10):
+        mgr.record_login_failure(_Req(f"10.0.0.{i}"))
+    assert len(mgr._failures_by_ip) == 4
+    assert list(mgr._failures_by_ip.keys()) == ["10.0.0.6", "10.0.0.7", "10.0.0.8", "10.0.0.9"]

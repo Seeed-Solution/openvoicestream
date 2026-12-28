@@ -722,21 +722,12 @@ class ShowroomDirectorApp(MultiModeApp):
     async def _api_auth_setup(self, request: Any) -> Any:
         from aiohttp import web
 
-        if self.auth_manager.is_token_only_mode() and self.auth_manager.env_keys():
-            return web.json_response(
-                {
-                    "ok": False,
-                    "code": "TOKEN_ONLY_MODE",
-                    "message": "password registration is disabled in token-only mode",
-                },
-                status=409,
-            )
-        if self.auth_manager.has_password():
+        if self.auth_manager.has_password() or self.auth_manager.env_keys():
             return web.json_response(
                 {
                     "ok": False,
                     "code": "ALREADY_CONFIGURED",
-                    "message": "admin password is already configured",
+                    "message": "authentication is already configured",
                 },
                 status=409,
             )
@@ -759,7 +750,7 @@ class ShowroomDirectorApp(MultiModeApp):
                 {"ok": False, "code": "INVALID_PASSWORD", "message": str(exc)},
                 status=422,
             )
-        self.auth_manager.set_password(password)
+        await asyncio.to_thread(self.auth_manager.set_password, password)
         self.auth_manager.clear_login_failures(request)
         cookie_val = self.auth_manager.issue_session_cookie(kind="p")
         resp = web.json_response(
@@ -805,7 +796,7 @@ class ShowroomDirectorApp(MultiModeApp):
         token = body.get("token")
         cookie_kind: str | None = None
         if isinstance(password, str) and password:
-            if self.auth_manager.verify_password(password):
+            if await asyncio.to_thread(self.auth_manager.verify_password, password):
                 cookie_kind = "p"
             elif not self.auth_manager.has_password() and self.auth_manager.verify_env_token(password):
                 cookie_kind = "t"
@@ -850,7 +841,9 @@ class ShowroomDirectorApp(MultiModeApp):
     async def _api_auth_password(self, request: Any) -> Any:
         from aiohttp import web
 
-        if not self.auth_manager.has_password():
+        has_pw = self.auth_manager.has_password()
+        has_env = bool(self.auth_manager.env_keys())
+        if not has_pw and not has_env:
             return web.json_response(
                 {
                     "ok": False,
@@ -873,7 +866,16 @@ class ShowroomDirectorApp(MultiModeApp):
             )
         current_pw = body.get("current_password")
         new_pw = body.get("new_password")
-        if not isinstance(current_pw, str) or not self.auth_manager.verify_password(current_pw):
+        if not isinstance(current_pw, str) or not current_pw:
+            return web.json_response(
+                {"ok": False, "code": "INVALID_PASSWORD", "message": "current password is incorrect"},
+                status=401,
+            )
+        if has_pw:
+            valid_current = await asyncio.to_thread(self.auth_manager.verify_password, current_pw)
+        else:
+            valid_current = self.auth_manager.verify_env_token(current_pw)
+        if not valid_current:
             return web.json_response(
                 {"ok": False, "code": "INVALID_PASSWORD", "message": "current password is incorrect"},
                 status=401,
@@ -885,9 +887,17 @@ class ShowroomDirectorApp(MultiModeApp):
                 {"ok": False, "code": "INVALID_PASSWORD", "message": str(exc)},
                 status=422,
             )
-        self.auth_manager.set_password(validated_new)
+        await asyncio.to_thread(self.auth_manager.set_password, validated_new)
         cookie_val = self.auth_manager.issue_session_cookie(kind="p")
-        resp = web.json_response({"ok": True, "message": "password updated"})
+        resp = web.json_response(
+            {
+                "ok": True,
+                "message": "password updated",
+                "auth_mode": "password",
+                "password_configured": True,
+                "env_api_key_active": has_env,
+            }
+        )
         self.auth_manager.set_cookie_on_response(resp, request, cookie_val)
         return resp
 
