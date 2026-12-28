@@ -1438,6 +1438,31 @@ def _low_latency_tts_enabled() -> bool:
     return truthy(os.environ.get("OVS_TTS_LOW_LATENCY_CHUNKING"), default=True)
 
 
+def _low_latency_tts_buffer_options(language: "str | None") -> dict:
+    """Resolve ``voxedge`` ``tts_buffer_options`` from ``OVS_TTS_LOW_LATENCY_*`` env.
+
+    Delegates to :class:`server.core.v2v.LowLatencyTTSBuffer` so the
+    ``voxedge`` engine path stays identical to the legacy handler on defaults,
+    env overrides, ``OVS_TTS_LOW_LATENCY_FIRST_CLAUSE=0``, and invalid-value
+    fallback/clamping (which guarantees compatibility with ``voxedge``'s strict
+    ``tts_buffer_options`` validator).
+    """
+    from server.core.v2v import LowLatencyTTSBuffer
+
+    buf = LowLatencyTTSBuffer(language=language)
+    opts: dict = {
+        "min_chars": int(buf.min_chars),
+        "target_chars": int(buf.target_chars),
+        "max_chars": int(buf.max_chars),
+        "first_clause_enabled": bool(buf.first_clause_enabled),
+    }
+    if buf.first_clause_enabled:
+        opts["first_min_chars"] = int(buf.first_min_chars)
+        opts["first_target_chars"] = int(buf.first_target_chars)
+        opts["first_max_chars"] = int(buf.first_max_chars)
+    return opts
+
+
 def _metrics_requires_key() -> bool:
     """Return True when ``OVS_METRICS_REQUIRE_KEY`` opts into API-key
     protection for ``/metrics``. Default-off so standard Prometheus
@@ -6761,6 +6786,11 @@ async def _v2v_stream_via_engine(
                 int(tts_speaker_id), tts_service.get_backend().model_id
             )
     low_latency_tts = _low_latency_tts_enabled()
+    tts_buffer_options = (
+        _low_latency_tts_buffer_options(tts_language_norm)
+        if low_latency_tts
+        else None
+    )
     # V1 has always auto-started on ASR final. Realtime V2 can negotiate
     # create_response=false so applications such as Reachy can update dynamic
     # visual instructions before explicitly sending response.create.
@@ -6786,6 +6816,7 @@ async def _v2v_stream_via_engine(
         tts_voice=tts_voice,
         tts_speed=tts_speed,
         low_latency_tts=low_latency_tts,
+        tts_buffer_options=tts_buffer_options,
         auto_create_response=auto_create_response,
     )
 

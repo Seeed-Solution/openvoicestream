@@ -188,6 +188,25 @@ def test_env_flag_blank_falls_back_to_default(monkeypatch):
     assert md._env_flag("SENSEVOICE_TRT_FP16", True) is True
 
 
-def test_env_int_rejects_garbage(monkeypatch):
+def test_build_spec_env_int_rejects_garbage_and_uses_shared_helper(
+    engine, monkeypatch
+):
+    onnx, _ = engine
+    assert not hasattr(md, "_env_int")
+
     monkeypatch.setenv("SENSEVOICE_TRT_WORKSPACE_GIB", "big")
-    assert md._env_int("SENSEVOICE_TRT_WORKSPACE_GIB", 3) == 3
+    monkeypatch.setenv("SENSEVOICE_TRT_OPT_LEVEL", "invalid")
+    monkeypatch.setenv("WHISPER_TRT_WORKSPACE_GIB", "nan")
+    sv_spec = md._sensevoice_build_spec(str(onnx))
+    assert sv_spec["workspace_gib"] == 3
+    assert sv_spec["opt_level"] == -1
+    wh_spec = md._whisper_trt_build_spec(str(onnx))
+    assert wh_spec["workspace_gib"] == 3
+
+    monkeypatch.setenv("SENSEVOICE_TRT_WORKSPACE_GIB", "4")
+    monkeypatch.setenv("SENSEVOICE_TRT_OPT_LEVEL", "2")
+    monkeypatch.setenv("WHISPER_TRT_WORKSPACE_GIB", "5")
+    sv_spec2 = md._sensevoice_build_spec(str(onnx))
+    assert sv_spec2["workspace_gib"] == 4
+    assert sv_spec2["opt_level"] == 2
+    assert md._whisper_trt_build_spec(str(onnx))["workspace_gib"] == 5
