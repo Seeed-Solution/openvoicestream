@@ -30,10 +30,13 @@ from ovs_agent.plugin import Plugin
 from ovs_agent.tools import ToolRegistry
 from ovs_agent.wake_sources.runtime_kws import RuntimeKwsSource
 
-from .arm_client import ArmClient
+from .arm_client import ARM_AUTH_REQUIRED_HINT, ArmClient, ArmTargetStore
+from .auth import ShowroomAuthManager, validate_password_strength
 from .catalog import CatalogSync
 from .config import (
     ShowroomConfig,
+    _is_placeholder_secret,
+    _validate_http_url,
     parse_showroom_config,
     validate_dashboard_bind_security,
     validate_runtime_guards,
@@ -302,6 +305,7 @@ class ShowroomStopBridgePlugin(Plugin):
     async def on_user_utterance(self, data: str) -> None:
         if not isinstance(data, str) or not data.strip():
             return
+        self._service.record_asr(data, language=None)
         # STOP-ONLY fast path: never trigger arm actions here, never await, never raise!
         # Also inspect accumulated pending segments (e.g. "你不要" + "跳舞") so split
         # negations trigger stop immediately before client VAD EOS arrives (M1 #3).
@@ -336,6 +340,7 @@ class ShowroomStopBridgePlugin(Plugin):
 
     async def on_user_stop_intent(self, data: str) -> None:
         logger.info("showroom_stop_bridge caught BaseApp stop intent: %r", data)
+        self._service.record_route("STOP", None, data)
         # BaseApp already cancelled _llm_turn_task and aborted TTS before broadcasting
         # on_user_stop_intent. Re-uses succeeded same-utterance early stop, retries if
         # early stop failed, and suppresses stale echoes from before a newer trigger.
@@ -368,7 +373,16 @@ class ShowroomDirectorApp(MultiModeApp):
     dashboard_control_auth_prefixes: tuple[str, ...] = ("/api/showroom/",)
     dashboard_auth_all_routes: bool = True
     dashboard_require_control_auth: bool = True
-    dashboard_auth_exempt_paths: tuple[str, ...] = ("/health", "/healthz")
+    dashboard_auth_exempt_paths: tuple[str, ...] = (
+        "/health",
+        "/healthz",
+        "/",
+        "/api/auth/status",
+        "/api/auth/setup",
+        "/api/auth/login",
+        "/api/auth/logout",
+    )
+    dashboard_auth_exempt_prefixes: tuple[str, ...] = ("/static/",)
 
     def __init__(self, config: Any) -> None:
         # 1. Fail fast BEFORE initializing pipeline / plugins.
@@ -455,8 +469,28 @@ class ShowroomDirectorApp(MultiModeApp):
         # 3. Guarantee an isolated, empty ToolRegistry (arm is NEVER an LLM tool).
         self.tool_registry = ToolRegistry()
 
-        # 4. Build arm client, optional Reachy plugin, unified service, router, and mode.
+        # 4. Build arm target store (persisted state overrides YAML/env fallback),
+        #    auth manager, arm client, optional Reachy plugin, unified service, router, and mode.
+        self.arm_target_store = ArmTargetStore(self.showroom_config.arm.state_path)
+        self.auth_manager = ShowroomAuthManager(self.showroom_config.auth_state_path)
         self.arm_client = ArmClient(self.showroom_config.arm)
+        persisted_arm = self.arm_target_store.load()
+        if persisted_arm is not None:
+            if persisted_arm.unpaired:
+                self.arm_client.unpair()
+                logger.info(
+                    "arm target loaded from %s: unpaired", self.arm_target_store.path
+                )
+            else:
+                self.arm_client.reconfigure(persisted_arm.base_url, persisted_arm.token)
+                logger.info(
+                    "arm target loaded from %s: base_url=%s has_token=%s",
+                    self.arm_target_store.path,
+                    persisted_arm.base_url,
+                    bool(persisted_arm.token),
+                )
+        elif not self.arm_client.is_paired:
+            logger.info("showroom_director starting in unpaired arm mode (configure via :18000)")
         self.reachy_plugin: ReachyPlugin | None = None
         if self.showroom_config.reachy.enabled:
             self.reachy_plugin = ReachyPlugin(
@@ -637,20 +671,392 @@ class ShowroomDirectorApp(MultiModeApp):
             return False
         return await service.is_arm_run_active()
 
+    async def on_user_utterance(
+        self, text: str, detected_language: str | None = None
+    ) -> None:
+        service = getattr(self, "showroom_service", None)
+        if service is not None:
+            service.record_asr(text, language=detected_language)
+        await super().on_user_utterance(text, detected_language)
+
+    def check_dashboard_auth(self, request: Any) -> bool:
+        """Accept valid ovs_session cookie (+ same-origin check on writes / /ws)."""
+        mgr = getattr(self, "auth_manager", None)
+        if mgr is None:
+            return False
+        return mgr.check_cookie_auth(request, enforce_origin=True)
+
     def register_dashboard_routes(self, web_app: Any, dashboard: Any) -> None:  # noqa: ARG002
-        """Mount showroom button and health endpoints onto DebugDashboardPlugin's :18000 web_app."""
+        """Mount showroom button, pairing, observability, auth, and health endpoints onto :18000."""
         # Re-verify bind security right before binding the socket.
         validate_dashboard_bind_security()
         web_app.router.add_get("/health", self._api_showroom_health)
         web_app.router.add_get("/healthz", self._api_showroom_health)
+        # First-run password & session auth endpoints
+        web_app.router.add_get("/api/auth/status", self._api_auth_status)
+        web_app.router.add_post("/api/auth/setup", self._api_auth_setup)
+        web_app.router.add_post("/api/auth/login", self._api_auth_login)
+        web_app.router.add_post("/api/auth/logout", self._api_auth_logout)
+        web_app.router.add_post("/api/auth/password", self._api_auth_password)
+        # Showroom control, observability, and runtime arm pairing endpoints
         web_app.router.add_post("/api/showroom/action", self._api_showroom_action)
         web_app.router.add_post("/api/showroom/stop", self._api_showroom_stop)
         web_app.router.add_get("/api/showroom/actions", self._api_showroom_actions)
+        web_app.router.add_get("/api/showroom/status", self._api_showroom_status)
+        web_app.router.add_post("/api/showroom/arm/test", self._api_showroom_arm_test)
+        web_app.router.add_put("/api/showroom/arm", self._api_showroom_arm_put)
+        web_app.router.add_delete("/api/showroom/arm", self._api_showroom_arm_delete)
 
     async def _api_showroom_health(self, request: Any) -> Any:  # noqa: ARG002
         from aiohttp import web
 
         return web.json_response({"ok": True, "app": "showroom_director"})
+
+    # ── /api/auth/* ─────────────────────────────────────────────────
+
+    async def _api_auth_status(self, request: Any) -> Any:
+        from aiohttp import web
+
+        return web.json_response(self.auth_manager.status_payload(request))
+
+    async def _api_auth_setup(self, request: Any) -> Any:
+        from aiohttp import web
+
+        if self.auth_manager.is_token_only_mode() and self.auth_manager.env_keys():
+            return web.json_response(
+                {
+                    "ok": False,
+                    "code": "TOKEN_ONLY_MODE",
+                    "message": "password registration is disabled in token-only mode",
+                },
+                status=409,
+            )
+        if self.auth_manager.has_password():
+            return web.json_response(
+                {
+                    "ok": False,
+                    "code": "ALREADY_CONFIGURED",
+                    "message": "admin password is already configured",
+                },
+                status=409,
+            )
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "code": "INVALID_JSON", "message": "invalid JSON body"},
+                status=400,
+            )
+        if not isinstance(body, dict):
+            return web.json_response(
+                {"ok": False, "code": "INVALID_BODY", "message": "request body must be an object"},
+                status=422,
+            )
+        try:
+            password = validate_password_strength(body.get("password"))
+        except ValueError as exc:
+            return web.json_response(
+                {"ok": False, "code": "INVALID_PASSWORD", "message": str(exc)},
+                status=422,
+            )
+        self.auth_manager.set_password(password)
+        self.auth_manager.clear_login_failures(request)
+        cookie_val = self.auth_manager.issue_session_cookie(kind="p")
+        resp = web.json_response(
+            {
+                "ok": True,
+                "auth_mode": "password",
+                "authenticated": True,
+                "setup_required": False,
+                "password_configured": True,
+                "env_api_key_active": bool(self.auth_manager.env_keys()),
+            }
+        )
+        self.auth_manager.set_cookie_on_response(resp, request, cookie_val)
+        return resp
+
+    async def _api_auth_login(self, request: Any) -> Any:
+        from aiohttp import web
+
+        allowed, retry_after = self.auth_manager.check_rate_limit(request)
+        if not allowed:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "code": "RATE_LIMITED",
+                    "message": f"too many failed login attempts; retry in {retry_after}s",
+                },
+                status=429,
+                headers={"Retry-After": str(retry_after)},
+            )
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "code": "INVALID_JSON", "message": "invalid JSON body"},
+                status=400,
+            )
+        if not isinstance(body, dict):
+            return web.json_response(
+                {"ok": False, "code": "INVALID_BODY", "message": "request body must be an object"},
+                status=422,
+            )
+        password = body.get("password")
+        token = body.get("token")
+        cookie_kind: str | None = None
+        if isinstance(password, str) and password:
+            if self.auth_manager.verify_password(password):
+                cookie_kind = "p"
+            elif not self.auth_manager.has_password() and self.auth_manager.verify_env_token(password):
+                cookie_kind = "t"
+        elif isinstance(token, str) and token.strip():
+            if self.auth_manager.verify_env_token(token):
+                cookie_kind = "t"
+        else:
+            return web.json_response(
+                {"ok": False, "code": "MISSING_CREDENTIALS", "message": "provide password or token"},
+                status=422,
+            )
+
+        if cookie_kind is None:
+            self.auth_manager.record_login_failure(request)
+            return web.json_response(
+                {"ok": False, "code": "INVALID_CREDENTIALS", "message": "invalid credentials"},
+                status=401,
+            )
+
+        self.auth_manager.clear_login_failures(request)
+        cookie_val = self.auth_manager.issue_session_cookie(kind=cookie_kind)
+        resp = web.json_response(
+            {
+                "ok": True,
+                "auth_mode": "password" if self.auth_manager.has_password() else "token",
+                "authenticated": True,
+                "setup_required": False,
+                "password_configured": self.auth_manager.has_password(),
+                "env_api_key_active": bool(self.auth_manager.env_keys()),
+            }
+        )
+        self.auth_manager.set_cookie_on_response(resp, request, cookie_val)
+        return resp
+
+    async def _api_auth_logout(self, request: Any) -> Any:  # noqa: ARG002
+        from aiohttp import web
+
+        resp = web.json_response({"ok": True, "authenticated": False})
+        self.auth_manager.clear_cookie_on_response(resp)
+        return resp
+
+    async def _api_auth_password(self, request: Any) -> Any:
+        from aiohttp import web
+
+        if not self.auth_manager.has_password():
+            return web.json_response(
+                {
+                    "ok": False,
+                    "code": "PASSWORD_NOT_CONFIGURED",
+                    "message": "password is not configured yet; use /api/auth/setup first",
+                },
+                status=409,
+            )
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "code": "INVALID_JSON", "message": "invalid JSON body"},
+                status=400,
+            )
+        if not isinstance(body, dict):
+            return web.json_response(
+                {"ok": False, "code": "INVALID_BODY", "message": "request body must be an object"},
+                status=422,
+            )
+        current_pw = body.get("current_password")
+        new_pw = body.get("new_password")
+        if not isinstance(current_pw, str) or not self.auth_manager.verify_password(current_pw):
+            return web.json_response(
+                {"ok": False, "code": "INVALID_PASSWORD", "message": "current password is incorrect"},
+                status=401,
+            )
+        try:
+            validated_new = validate_password_strength(new_pw)
+        except ValueError as exc:
+            return web.json_response(
+                {"ok": False, "code": "INVALID_PASSWORD", "message": str(exc)},
+                status=422,
+            )
+        self.auth_manager.set_password(validated_new)
+        cookie_val = self.auth_manager.issue_session_cookie(kind="p")
+        resp = web.json_response({"ok": True, "message": "password updated"})
+        self.auth_manager.set_cookie_on_response(resp, request, cookie_val)
+        return resp
+
+    # ── /api/showroom/* ─────────────────────────────────────────────
+
+    def _build_showroom_status_payload(self) -> dict[str, Any]:
+        state_obj = getattr(self, "_state", None)
+        conv_state = getattr(state_obj, "value", str(state_obj)) if state_obj is not None else "idle"
+        catalog_status = self.catalog_sync.status()
+        auth_required = bool(
+            catalog_status.get("auth_required") or self.showroom_service.arm_auth_required
+        )
+        return {
+            "ok": True,
+            "conv_state": conv_state,
+            "paired": self.arm_client.is_paired,
+            "base_url": self.arm_client.base_url,
+            "has_token": self.arm_client.has_token,
+            "auth_required": auth_required,
+            "auth_hint": ARM_AUTH_REQUIRED_HINT if auth_required else None,
+            "catalog": catalog_status,
+            "last_asr": self.showroom_service.last_asr,
+            "last_route": self.showroom_service.last_route,
+            "last_arm_result": self.showroom_service.last_arm_result,
+        }
+
+    async def _api_showroom_status(self, request: Any) -> Any:  # noqa: ARG002
+        from aiohttp import web
+
+        return web.json_response(self._build_showroom_status_payload())
+
+    async def _api_showroom_arm_test(self, request: Any) -> Any:
+        from aiohttp import web
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "code": "INVALID_JSON", "message": "invalid JSON body"},
+                status=400,
+            )
+        if not isinstance(body, dict):
+            return web.json_response(
+                {"ok": False, "code": "INVALID_BODY", "message": "request body must be an object"},
+                status=422,
+            )
+        extra = set(body.keys()) - {"base_url", "token"}
+        if extra:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "code": "UNKNOWN_FIELDS",
+                    "message": f"unexpected field(s): {', '.join(sorted(extra))}",
+                },
+                status=422,
+            )
+        try:
+            base_url = _validate_http_url(body.get("base_url"), "base_url")
+        except ValueError as exc:
+            return web.json_response(
+                {"ok": False, "code": "INVALID_URL", "message": str(exc)},
+                status=422,
+            )
+
+        raw_token = body.get("token")
+        if raw_token is None:
+            # If caller omitted token and is testing the currently paired URL, reuse stored token.
+            eff_token = (
+                self.arm_client.current_token()
+                if base_url == self.arm_client.base_url
+                else None
+            )
+        elif not isinstance(raw_token, str):
+            return web.json_response(
+                {"ok": False, "code": "INVALID_TOKEN", "message": "token must be a string"},
+                status=422,
+            )
+        else:
+            stripped = raw_token.strip()
+            if stripped and _is_placeholder_secret(stripped):
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "code": "PLACEHOLDER_TOKEN",
+                        "message": "token must not use a placeholder value ('replace-with-*' or 'REPLACE_ME_*')",
+                    },
+                    status=422,
+                )
+            eff_token = stripped or None
+
+        result = await self.arm_client.probe_catalog(base_url, eff_token)
+        return web.json_response(result, status=200)
+
+    async def _api_showroom_arm_put(self, request: Any) -> Any:
+        from aiohttp import web
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "code": "INVALID_JSON", "message": "invalid JSON body"},
+                status=400,
+            )
+        if not isinstance(body, dict):
+            return web.json_response(
+                {"ok": False, "code": "INVALID_BODY", "message": "request body must be an object"},
+                status=422,
+            )
+        extra = set(body.keys()) - {"base_url", "token"}
+        if extra:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "code": "UNKNOWN_FIELDS",
+                    "message": f"unexpected field(s): {', '.join(sorted(extra))}",
+                },
+                status=422,
+            )
+        try:
+            base_url = _validate_http_url(body.get("base_url"), "base_url")
+        except ValueError as exc:
+            return web.json_response(
+                {"ok": False, "code": "INVALID_URL", "message": str(exc)},
+                status=422,
+            )
+
+        token_present = "token" in body and body.get("token") is not None
+        if not token_present:
+            # Preserve existing stored token ONLY when keeping the same base_url.
+            eff_token = (
+                self.arm_client.current_token()
+                if base_url == self.arm_client.base_url
+                else None
+            )
+        else:
+            raw_token = body.get("token")
+            if not isinstance(raw_token, str):
+                return web.json_response(
+                    {"ok": False, "code": "INVALID_TOKEN", "message": "token must be a string"},
+                    status=422,
+                )
+            stripped = raw_token.strip()
+            if stripped and _is_placeholder_secret(stripped):
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "code": "PLACEHOLDER_TOKEN",
+                        "message": "token must not use a placeholder value ('replace-with-*' or 'REPLACE_ME_*')",
+                    },
+                    status=422,
+                )
+            eff_token = stripped or None
+
+        self.arm_target_store.save_paired(base_url, eff_token)
+        self.arm_client.reconfigure(base_url, eff_token)
+        self.showroom_service.clear_arm_auth_required()
+        self.showroom_service._clear_active_run()
+        await self.catalog_sync.on_arm_reconfigured(paired=True)
+        return web.json_response(self._build_showroom_status_payload(), status=200)
+
+    async def _api_showroom_arm_delete(self, request: Any) -> Any:  # noqa: ARG002
+        from aiohttp import web
+
+        self.arm_target_store.save_unpaired()
+        self.arm_client.unpair()
+        self.showroom_service.clear_arm_auth_required()
+        self.showroom_service._clear_active_run()
+        await self.catalog_sync.on_arm_reconfigured(paired=False)
+        return web.json_response(self._build_showroom_status_payload(), status=200)
 
     async def _api_showroom_actions(self, request: Any) -> Any:  # noqa: ARG002
         from aiohttp import web
@@ -690,7 +1096,7 @@ class ShowroomDirectorApp(MultiModeApp):
             )
         action = action.strip()
         snapshot = self.catalog_sync.current()
-        if action not in snapshot.actions:
+        if self.arm_client.is_paired and action not in snapshot.actions:
             return web.json_response(
                 {
                     "ok": False,

@@ -897,28 +897,35 @@ async def test_M3_9_head_500ms_leak_keeps_speaking_while_head_500ms_stop_fires(
 
 
 def test_L1_loopback_bind_requires_non_empty_control_api_key() -> None:
-    """L1: 127.0.0.1 回环绑定下未设置或空 OVS_CONTROL_API_KEY 也必须启动拒绝，两档 compose 用 :?。"""
-    with pytest.raises(ValueError, match="OVS_CONTROL_API_KEY"):
-        validate_dashboard_bind_security(env={"OVS_DEBUG_DASHBOARD_BIND": "127.0.0.1"})
+    """L1 (updated for first-run password auth): 未设 OVS_CONTROL_API_KEY 允许进入首次设密模式，
+    显式设置时拒绝纯逗号与占位符；两档 compose 允许留空 OVS_CONTROL_API_KEY。"""
+    # Unset / empty allowed (enters first-run browser password setup mode; all API/WS 401)
+    validate_dashboard_bind_security(env={"OVS_DEBUG_DASHBOARD_BIND": "127.0.0.1"})
+    validate_dashboard_bind_security(
+        env={"OVS_DEBUG_DASHBOARD_BIND": "127.0.0.1", "OVS_CONTROL_API_KEY": ""}
+    )
+    validate_dashboard_bind_security(env={})
 
+    # Explicit comma-only or placeholder values are still rejected
     with pytest.raises(ValueError, match="OVS_CONTROL_API_KEY"):
         validate_dashboard_bind_security(
-            env={"OVS_DEBUG_DASHBOARD_BIND": "127.0.0.1", "OVS_CONTROL_API_KEY": ""}
+            env={"OVS_DEBUG_DASHBOARD_BIND": "127.0.0.1", "OVS_CONTROL_API_KEY": " , "}
         )
-
-    with pytest.raises(ValueError, match="OVS_CONTROL_API_KEY"):
-        validate_dashboard_bind_security(env={})
+    with pytest.raises(ValueError, match="placeholder"):
+        validate_dashboard_bind_security(
+            env={"OVS_DEBUG_DASHBOARD_BIND": "127.0.0.1", "OVS_CONTROL_API_KEY": "REPLACE_ME_SECRET"}
+        )
 
     # Valid non-placeholder key succeeds on loopback
     validate_dashboard_bind_security(
         env={"OVS_DEBUG_DASHBOARD_BIND": "127.0.0.1", "OVS_CONTROL_API_KEY": TEST_CONTROL_KEY}
     )
 
-    # Both compose files must enforce :? on OVS_CONTROL_API_KEY
+    # Both compose files allow empty OVS_CONTROL_API_KEY for first-run browser password setup
     for fname in ("docker-compose.j4012.yml", "docker-compose.rk3576.yml"):
         raw = (DEPLOY_DIR / fname).read_text(encoding="utf-8")
-        assert "${OVS_CONTROL_API_KEY:?" in raw, (
-            f"L1: {fname} does not enforce required ${{OVS_CONTROL_API_KEY:?...}}"
+        assert "${OVS_CONTROL_API_KEY:-}" in raw, (
+            f"L1: {fname} should allow optional ${{OVS_CONTROL_API_KEY:-}} for browser password setup"
         )
 
 

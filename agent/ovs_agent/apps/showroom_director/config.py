@@ -11,11 +11,18 @@ from urllib.parse import urlsplit
 
 ACTION_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_PLACEHOLDER_SECRET_PREFIX = "replace-with-"
+_PLACEHOLDER_SECRET_PREFIXES = ("replace-with-", "replace_me_", "replace_me")
+DEFAULT_ARM_STATE_PATH = "/var/lib/ovs-agent/arm_target.json"
+DEFAULT_AUTH_STATE_PATH = "/var/lib/ovs-agent/auth.json"
 
 
 def _is_placeholder_secret(value: str) -> bool:
-    return value.strip().lower().startswith(_PLACEHOLDER_SECRET_PREFIX)
+    v = value.strip().lower()
+    return (
+        v.startswith("replace-with-")
+        or v.startswith("replace_me_")
+        or v == "replace_me"
+    )
 
 
 def parse_control_api_keys(raw: str) -> list[str]:
@@ -78,6 +85,7 @@ _SHOWROOM_KEYS = frozenset(
         "primary_language",
         "reachy",
         "dialogue_enabled",
+        "auth_state_path",
     }
 )
 _ARM_KEYS = frozenset(
@@ -90,6 +98,7 @@ _ARM_KEYS = frozenset(
         "azimuth_deg",
         "catalog_sync",
         "catalog_poll_s",
+        "state_path",
     }
 )
 _ACTION_ITEM_KEYS = frozenset({"phrases", "objects", "start"})
@@ -117,6 +126,7 @@ _ALL_REPLY_KEYS = _REQUIRED_REPLY_KEYS | frozenset(
         "llm_unavailable",
         "action_only_hint",
         "stop_failed",
+        "arm_unpaired",
     }
 )
 
@@ -133,6 +143,7 @@ DEFAULT_REPLIES: dict[str, str] = {
     "llm_unavailable": "我现在聊不了天，不过你可以让我控制机械臂演示。",
     "action_only_hint": "想看表演，请照着提示牌上的话跟我说。",
     "stop_failed": "机械臂没有响应，请马上按下现场红色紧急按钮。",
+    "arm_unpaired": "尚未连接机械臂，请在控制台完成配对。",
 }
 
 DEFAULT_REPLIES_ZH: dict[str, str] = {
@@ -160,6 +171,7 @@ DEFAULT_REPLIES_EN: dict[str, str] = {
     "action_only_hint": "To see a demo, try one of the phrases on the sign.",
     "unknown": "The arm did not begin that motion. Please try again later.",
     "stop_failed": "The arm did not respond. Please press the red physical emergency button right away.",
+    "arm_unpaired": "Arm is not connected yet. Please pair it in the dashboard.",
 }
 
 
@@ -239,15 +251,20 @@ def _validate_http_url(value: Any, path: str) -> str:
 
 @dataclass(frozen=True)
 class ArmConfig:
-    base_url: str
-    token_env: str
-    token: str = field(repr=False)
+    base_url: str | None = None
+    token_env: str = "REBOT_TRIGGER_TOKEN"
+    token: str | None = field(default=None, repr=False)
     connect_timeout_s: float = 1.0
     request_timeout_s: float = 3.0
     stop_timeout_s: float = 2.0
     azimuth_deg: float = 0.0
     catalog_sync: bool = False
     catalog_poll_s: float = 10.0
+    state_path: str = DEFAULT_ARM_STATE_PATH
+
+    @property
+    def is_paired(self) -> bool:
+        return bool(self.base_url)
 
 
 @dataclass(frozen=True)
@@ -284,6 +301,7 @@ class RepliesConfig:
     llm_unavailable: str = DEFAULT_REPLIES["llm_unavailable"]
     action_only_hint: str = DEFAULT_REPLIES["action_only_hint"]
     stop_failed: str = DEFAULT_REPLIES["stop_failed"]
+    arm_unpaired: str = DEFAULT_REPLIES["arm_unpaired"]
 
     def for_error_code(self, code: str | None) -> str:
         if not code:
@@ -318,6 +336,7 @@ class ShowroomConfig:
     primary_language: str = "en"
     replies_zh: RepliesConfig | None = None
     replies_en: RepliesConfig | None = None
+    auth_state_path: str = DEFAULT_AUTH_STATE_PATH
 
     def replies_for_utterance(self, utterance: str | None = None) -> RepliesConfig:
         """Select pre-built English or Chinese reply bundle from the utterance (or primary_language)."""
@@ -377,23 +396,24 @@ def validate_runtime_guards(config: Any, *, env: Mapping[str, str] | None = None
 
 
 def validate_dashboard_bind_security(*, env: Mapping[str, str] | None = None) -> None:
-    """Validate OVS_CONTROL_API_KEY and dashboard bind security (P1 #8, L1).
+    """Validate OVS_CONTROL_API_KEY and dashboard bind security.
 
-    Showroom requires authentication on ALL non-health :18000 routes, so a
-    non-empty, non-placeholder OVS_CONTROL_API_KEY is ALWAYS required — even on
-    loopback binds (127.0.0.1 / ::1 / localhost):
-      * Reject unset, blank, or comma-only values that parse to zero keys.
-      * Reject ANY key item starting with `replace-with-` (case-insensitive),
+    Showroom enforces authentication on ALL protected :18000 routes (API/WS)
+    either via first-run browser password auth (`auth.json`) or via
+    `OVS_CONTROL_API_KEY`:
+      * Unset or empty `OVS_CONTROL_API_KEY` is allowed on both loopback and
+        `0.0.0.0` — the dashboard boots in first-run password setup mode while
+        keeping every API and WebSocket route locked with 401.
+      * When `OVS_CONTROL_API_KEY` IS explicitly set (non-whitespace), it must
+        parse to at least one real key (comma-only values are rejected) and
+        must NOT contain placeholder values (`replace-with-*` / `REPLACE_ME_*`),
         without echoing the secret value in the error message.
     """
     environ = os.environ if env is None else env
-    bind_host = (environ.get("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1") or "").strip() or "127.0.0.1"
     raw_key = environ.get("OVS_CONTROL_API_KEY")
 
     if raw_key is None or not raw_key.strip():
-        raise ValueError(
-            f"OVS_CONTROL_API_KEY is required for showroom_director (OVS_DEBUG_DASHBOARD_BIND={bind_host!r})"
-        )
+        return
 
     parsed_keys = parse_control_api_keys(raw_key)
     if not parsed_keys:
@@ -403,8 +423,8 @@ def validate_dashboard_bind_security(*, env: Mapping[str, str] | None = None) ->
     for key in parsed_keys:
         if _is_placeholder_secret(key):
             raise ValueError(
-                f"OVS_CONTROL_API_KEY must not contain a placeholder value starting with "
-                f"{_PLACEHOLDER_SECRET_PREFIX!r}; set a real secret"
+                "OVS_CONTROL_API_KEY must not contain a placeholder secret value; "
+                "set a real secret or leave unset"
             )
 
 
@@ -526,62 +546,83 @@ def parse_showroom_config(
         raise ValueError("metadata.showroom must be a mapping")
     _reject_unknown_keys(raw_showroom, _SHOWROOM_KEYS, "metadata.showroom")
 
-    # ── arm ──
+    # ── arm (optional; omitting arm or leaving base_url empty starts unpaired) ──
     raw_arm = raw_showroom.get("arm")
-    if not isinstance(raw_arm, Mapping):
-        raise ValueError("metadata.showroom.arm must be a mapping")
-    _reject_unknown_keys(raw_arm, _ARM_KEYS, "metadata.showroom.arm")
+    if raw_arm is None:
+        raw_arm_map: Mapping[str, Any] = {}
+    else:
+        if not isinstance(raw_arm, Mapping):
+            raise ValueError("metadata.showroom.arm must be a mapping")
+        _reject_unknown_keys(raw_arm, _ARM_KEYS, "metadata.showroom.arm")
+        raw_arm_map = raw_arm
 
-    base_url = _validate_http_url(raw_arm.get("base_url"), "metadata.showroom.arm.base_url")
-    token_env = raw_arm.get("token_env")
-    if not isinstance(token_env, str) or not ENV_VAR_NAME_RE.match(token_env.strip()):
+    raw_base_url = raw_arm_map.get("base_url")
+    if raw_base_url is None or (isinstance(raw_base_url, str) and not raw_base_url.strip()):
+        base_url: str | None = None
+    else:
+        base_url = _validate_http_url(raw_base_url, "metadata.showroom.arm.base_url")
+
+    raw_token_env = raw_arm_map.get("token_env")
+    if raw_token_env is None:
+        token_env = "REBOT_TRIGGER_TOKEN"
+    elif not isinstance(raw_token_env, str) or not ENV_VAR_NAME_RE.match(raw_token_env.strip()):
         raise ValueError(
             "metadata.showroom.arm.token_env must be a valid environment variable name"
         )
-    token_env = token_env.strip()
-    token = (environ.get(token_env) or "").strip()
-    if not token:
-        raise ValueError(
-            f"missing arm trigger token: environment variable {token_env!r} is unset or blank"
-        )
-    if _is_placeholder_secret(token):
-        raise ValueError(
-            f"invalid arm trigger token: environment variable {token_env!r} still uses a "
-            f"placeholder value starting with {_PLACEHOLDER_SECRET_PREFIX!r}; set a real secret"
-        )
+    else:
+        token_env = raw_token_env.strip()
+
+    raw_token = (environ.get(token_env) or "").strip()
+    if raw_token:
+        if _is_placeholder_secret(raw_token):
+            raise ValueError(
+                f"invalid arm trigger token: environment variable {token_env!r} still uses a "
+                "placeholder secret value; set a real secret or leave unset for auth-free arm"
+            )
+        token: str | None = raw_token
+    else:
+        token = None
 
     connect_timeout_s = _parse_finite_float(
-        raw_arm.get("connect_timeout_s", 1.0), "metadata.showroom.arm.connect_timeout_s"
+        raw_arm_map.get("connect_timeout_s", 1.0), "metadata.showroom.arm.connect_timeout_s"
     )
     if connect_timeout_s <= 0:
         raise ValueError("metadata.showroom.arm.connect_timeout_s must be > 0")
 
     request_timeout_s = _parse_finite_float(
-        raw_arm.get("request_timeout_s", 3.0), "metadata.showroom.arm.request_timeout_s"
+        raw_arm_map.get("request_timeout_s", 3.0), "metadata.showroom.arm.request_timeout_s"
     )
     if request_timeout_s <= 0:
         raise ValueError("metadata.showroom.arm.request_timeout_s must be > 0")
 
     stop_timeout_s = _parse_finite_float(
-        raw_arm.get("stop_timeout_s", 2.0), "metadata.showroom.arm.stop_timeout_s"
+        raw_arm_map.get("stop_timeout_s", 2.0), "metadata.showroom.arm.stop_timeout_s"
     )
     if stop_timeout_s <= 0 or stop_timeout_s > 2.0:
         raise ValueError("metadata.showroom.arm.stop_timeout_s must be in (0, 2.0]")
 
     azimuth_deg = _parse_finite_float(
-        raw_arm.get("azimuth_deg", 0.0), "metadata.showroom.arm.azimuth_deg"
+        raw_arm_map.get("azimuth_deg", 0.0), "metadata.showroom.arm.azimuth_deg"
     )
     if azimuth_deg < -180.0 or azimuth_deg > 180.0:
         raise ValueError("metadata.showroom.arm.azimuth_deg must be within [-180, 180]")
 
     catalog_sync = _parse_bool(
-        raw_arm.get("catalog_sync", False), "metadata.showroom.arm.catalog_sync"
+        raw_arm_map.get("catalog_sync", False), "metadata.showroom.arm.catalog_sync"
     )
     catalog_poll_s = _parse_finite_float(
-        raw_arm.get("catalog_poll_s", 10.0), "metadata.showroom.arm.catalog_poll_s"
+        raw_arm_map.get("catalog_poll_s", 10.0), "metadata.showroom.arm.catalog_poll_s"
     )
     if catalog_poll_s < 5.0 or catalog_poll_s > 300.0:
         raise ValueError("metadata.showroom.arm.catalog_poll_s must be within [5, 300]")
+
+    raw_state_path = raw_arm_map.get("state_path")
+    if raw_state_path is None:
+        arm_state_path = (environ.get("OVS_ARM_STATE_PATH") or "").strip() or DEFAULT_ARM_STATE_PATH
+    elif not isinstance(raw_state_path, str) or not raw_state_path.strip():
+        raise ValueError("metadata.showroom.arm.state_path must be a non-empty string")
+    else:
+        arm_state_path = raw_state_path.strip()
 
     arm_cfg = ArmConfig(
         base_url=base_url,
@@ -593,6 +634,7 @@ def parse_showroom_config(
         azimuth_deg=azimuth_deg,
         catalog_sync=catalog_sync,
         catalog_poll_s=catalog_poll_s,
+        state_path=arm_state_path,
     )
 
     # ── actions ──
@@ -760,6 +802,14 @@ def parse_showroom_config(
         "metadata.showroom.dialogue_enabled",
     )
 
+    raw_auth_state_path = raw_showroom.get("auth_state_path")
+    if raw_auth_state_path is None:
+        auth_state_path = (environ.get("OVS_AUTH_STATE_PATH") or "").strip() or DEFAULT_AUTH_STATE_PATH
+    elif not isinstance(raw_auth_state_path, str) or not raw_auth_state_path.strip():
+        raise ValueError("metadata.showroom.auth_state_path must be a non-empty string")
+    else:
+        auth_state_path = raw_auth_state_path.strip()
+
     return ShowroomConfig(
         arm=arm_cfg,
         actions=actions,
@@ -770,6 +820,7 @@ def parse_showroom_config(
         primary_language=primary_language,
         replies_zh=replies_zh_cfg,
         replies_en=replies_en_cfg,
+        auth_state_path=auth_state_path,
     )
 
 
@@ -777,12 +828,16 @@ __all__ = [
     "ACTION_KEY_RE",
     "ActionConfig",
     "ArmConfig",
+    "DEFAULT_ARM_STATE_PATH",
+    "DEFAULT_AUTH_STATE_PATH",
     "DEFAULT_REPLIES",
     "DEFAULT_REPLIES_EN",
     "DEFAULT_REPLIES_ZH",
     "ReachyConfig",
     "RepliesConfig",
     "ShowroomConfig",
+    "_is_placeholder_secret",
+    "_validate_http_url",
     "detect_reply_language",
     "is_loopback_host",
     "iter_spoken_fragments",

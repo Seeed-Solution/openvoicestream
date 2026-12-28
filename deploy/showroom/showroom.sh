@@ -419,8 +419,8 @@ cmd_setup() {
         || die "REBOT_TRIGGER_TOKEN missing or placeholder in arm env file: ${arm_env}"
       info "imported REBOT_TRIGGER_TOKEN from ${arm_env} (value hidden)"
     else
-      trig_tok="replace-with-arm-trigger-token"
-      warn "REBOT_TRIGGER_TOKEN not imported; copy it from the arm repo's .env or re-run with --arm-env <path>"
+      trig_tok=""
+      info "REBOT_TRIGGER_TOKEN left empty (supports auth-free arm or pairing later in :18000 dashboard)"
     fi
     append_env_kv "${env_file}" "REBOT_TRIGGER_TOKEN" "${trig_tok}"
     added+=("REBOT_TRIGGER_TOKEN")
@@ -461,10 +461,10 @@ cmd_up() {
   agent_img="$(read_env_value "${env_file}" "AGENT_IMAGE" || true)"
   agent_img="${agent_img:-ovs-agent:showroom-director}"
 
-  [[ -n "${ctrl_key}" && "${ctrl_key}" != replace-with-* ]] \
-    || die "OVS_CONTROL_API_KEY is missing or still a placeholder in ${env_file}"
-  [[ -n "${trig_tok}" && "${trig_tok}" != replace-with-* ]] \
-    || die "REBOT_TRIGGER_TOKEN is missing or still a placeholder in ${env_file}"
+  [[ "${ctrl_key}" != replace-with-* && "${ctrl_key}" != REPLACE_ME_* && "${ctrl_key}" != REPLACE_ME ]] \
+    || die "OVS_CONTROL_API_KEY still uses a placeholder in ${env_file} (set a real key or leave empty for browser password setup)"
+  [[ "${trig_tok}" != replace-with-* && "${trig_tok}" != REPLACE_ME_* && "${trig_tok}" != REPLACE_ME ]] \
+    || die "REBOT_TRIGGER_TOKEN still uses a placeholder in ${env_file} (set a real token or leave empty for auth-free/unpaired arm)"
 
   if [[ "${target}" == "j4012" ]]; then
     check_j4012_jetpack_prereqs

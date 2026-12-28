@@ -137,6 +137,7 @@ class ShowroomMode(AppMode):
             return
 
         if decision.kind == RouteKind.STOP:
+            self.service.record_route("STOP", None, text)
             res = await self.service.finalize_utterance_stop(
                 text,
                 source="voice_mode",
@@ -157,12 +158,14 @@ class ShowroomMode(AppMode):
             return
 
         if decision.kind == RouteKind.AMBIGUOUS:
+            self.service.record_route("AMBIGUOUS", None, text)
             ambiguous_text = self.config.reply_text("ambiguous", utterance=text)
             self.service.record_spoken_text(ambiguous_text)
             await ctx.speak(ambiguous_text)
             return
 
         if decision.kind == RouteKind.ACTION and decision.action_key is not None:
+            self.service.record_route("ACTION", decision.action_key, text)
             res = await self.service.trigger(
                 decision.action_key,
                 source="voice_mode",
@@ -174,6 +177,12 @@ class ShowroomMode(AppMode):
             if not res.spoken_text:
                 self._restore_idle_if_silent()
             return
+
+        self.service.record_route(
+            "BLOCKED" if decision.kind == RouteKind.BLOCKED else "UNKNOWN",
+            None,
+            text,
+        )
 
         # BLOCKED (negation/question/reported speech) or CHAT ->
         # Action-only mode (dialogue_enabled=False): never call LLM; speak fixed

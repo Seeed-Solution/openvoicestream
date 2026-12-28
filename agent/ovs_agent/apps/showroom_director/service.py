@@ -127,8 +127,63 @@ class ShowroomService:
         # Recently spoken assistant TTS texts for own-echo suppression (P0 #1).
         self._recent_spoken_norm: deque[tuple[str, float]] = deque(maxlen=16)
 
+        # End-to-end in-memory observability snapshots for :18000 status panel.
+        self.last_asr: dict[str, Any] | None = None
+        self.last_route: dict[str, Any] | None = None
+        self.last_arm_result: dict[str, Any] | None = None
+        self._arm_auth_required: bool = False
+
         self._inflight_triggers: set[asyncio.Task[Any]] = set()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    @property
+    def arm_auth_required(self) -> bool:
+        return self._arm_auth_required
+
+    def clear_arm_auth_required(self) -> None:
+        self._arm_auth_required = False
+
+    def record_asr(self, text: str, language: str | None = None) -> None:
+        """Record the latest final ASR transcript for :18000 observability."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        self.last_asr = {
+            "text": cleaned,
+            "language": language,
+            "ts": time.time(),
+        }
+
+    def record_route(self, kind: str, action: str | None, text: str) -> None:
+        """Record the latest routing outcome (ACTION / STOP / BLOCKED / AMBIGUOUS / UNKNOWN)."""
+        self.last_route = {
+            "kind": kind,
+            "action": action,
+            "text": (text or "").strip(),
+            "ts": time.time(),
+        }
+
+    def record_arm_result(
+        self,
+        *,
+        action: str | None,
+        source: str,
+        started: bool,
+        http_status: int | None = None,
+        code: str | None = None,
+        error_kind: str | None = None,
+        spoken_text: str = "",
+    ) -> None:
+        self.last_arm_result = {
+            "action": action,
+            "source": source,
+            "started": bool(started),
+            "http_status": http_status,
+            "code": code,
+            "error_kind": error_kind,
+            "spoken_text": spoken_text,
+            "ts": time.time(),
+        }
 
     def record_spoken_text(self, text: str) -> None:
         """Record assistant TTS text so speaker-to-mic echo cannot trigger replies/loops."""
@@ -792,12 +847,52 @@ class ShowroomService:
     ) -> TriggerResult:
         """Trigger a configured arm action through the shared service."""
         request_id = self._uuid_factory()
+        if not getattr(self.arm_client, "is_paired", True):
+            reply = self.config.reply_text("arm_unpaired", utterance=utterance)
+            if speak:
+                await self._speak_text(
+                    reply,
+                    ctx=ctx,
+                    rearm_audio=(source == "button"),
+                    best_effort=(ctx is None),
+                )
+            spoken = reply if speak else ""
+            self.record_arm_result(
+                action=action_key,
+                source=source,
+                started=False,
+                http_status=503,
+                code="ARM_UNPAIRED",
+                error_kind="unpaired",
+                spoken_text=spoken,
+            )
+            return TriggerResult(
+                ok=False,
+                started=False,
+                action=action_key,
+                request_id=request_id,
+                http_status=503,
+                code="ARM_UNPAIRED",
+                spoken_text=spoken,
+                attempts=0,
+            )
+
         snap = snapshot if snapshot is not None else self._current_snapshot()
         action_cfg = snap.actions.get(action_key)
         if action_cfg is None:
             reply = self.config.error_reply("UNKNOWN_ACTION", utterance=utterance)
             if speak:
                 await self._speak_text(reply, ctx=ctx, best_effort=(ctx is None))
+            spoken = reply if speak else ""
+            self.record_arm_result(
+                action=action_key,
+                source=source,
+                started=False,
+                http_status=404,
+                code="UNKNOWN_ACTION",
+                error_kind="unknown_action",
+                spoken_text=spoken,
+            )
             return TriggerResult(
                 ok=False,
                 started=False,
@@ -805,7 +900,7 @@ class ShowroomService:
                 request_id=request_id,
                 http_status=404,
                 code="UNKNOWN_ACTION",
-                spoken_text=reply if speak else "",
+                spoken_text=spoken,
                 attempts=0,
             )
 
@@ -833,6 +928,15 @@ class ShowroomService:
             # returned without compensating yet; never double-compensate.
             if not compensated_stop and any_attempt_uncertain:
                 compensated_stop = await self._issue_compensating_stop(action_key, request_id, resp)
+            self.record_arm_result(
+                action=action_key,
+                source=source,
+                started=False,
+                http_status=resp.http_status if resp else None,
+                code=resp.code if resp else "CANCELLED_BY_STOP",
+                error_kind="cancelled_by_stop",
+                spoken_text="",
+            )
             return TriggerResult(
                 ok=False,
                 started=False,
@@ -853,6 +957,7 @@ class ShowroomService:
 
         # ONLY 202 + status == "running" may announce started.
         if resp.is_running_accepted:
+            self._arm_auth_required = False
             self._active_run_id = resp.run_id
             self._active_run_started_at = time.monotonic()
             self._active_run_expected_duration_s = resp.expected_duration_s
@@ -869,6 +974,16 @@ class ShowroomService:
                     rearm_audio=(source == "button"),
                     best_effort=(ctx is None),
                 )
+            spoken = reply if speak else ""
+            self.record_arm_result(
+                action=action_key,
+                source=source,
+                started=True,
+                http_status=202,
+                code=None,
+                error_kind=None,
+                spoken_text=spoken,
+            )
             return TriggerResult(
                 ok=True,
                 started=True,
@@ -878,12 +993,16 @@ class ShowroomService:
                 run_id=resp.run_id,
                 status="running",
                 expected_duration_s=resp.expected_duration_s,
-                spoken_text=reply if speak else "",
+                spoken_text=spoken,
                 attempts=attempts,
             )
 
         # Determine honest non-started reply.
-        if resp.http_status in (401, 403):
+        if resp.error_kind == "unpaired":
+            reply = self.config.reply_text("arm_unpaired", utterance=utterance)
+            code = "ARM_UNPAIRED"
+        elif resp.http_status in (401, 403):
+            self._arm_auth_required = True
             logger.error(
                 "arm auth error on trigger: status=%s code=%r action=%s request_id=%s source=%s",
                 resp.http_status,
@@ -930,6 +1049,16 @@ class ShowroomService:
                 rearm_audio=(source == "button"),
                 best_effort=(ctx is None),
             )
+        spoken = reply if speak else ""
+        self.record_arm_result(
+            action=action_key,
+            source=source,
+            started=False,
+            http_status=resp.http_status,
+            code=code,
+            error_kind=resp.error_kind,
+            spoken_text=spoken,
+        )
         return TriggerResult(
             ok=False,
             started=False,
@@ -940,7 +1069,7 @@ class ShowroomService:
             status=resp.status,
             expected_duration_s=resp.expected_duration_s,
             code=code,
-            spoken_text=reply if speak else "",
+            spoken_text=spoken,
             attempts=attempts,
         )
 
@@ -1025,8 +1154,12 @@ class ShowroomService:
         arm_res = await asyncio.shield(arm_stop_task)
 
         if arm_res.ok:
+            if arm_res.error_kind != "unpaired":
+                self._arm_auth_required = False
             self._clear_active_run()
             self.mark_stop_failed_alert_done()
+        elif arm_res.http_status in (401, 403):
+            self._arm_auth_required = True
 
         # Let fast local cleanup tasks advance a tick without blocking on any hung dependency.
         if cleanup_tasks:

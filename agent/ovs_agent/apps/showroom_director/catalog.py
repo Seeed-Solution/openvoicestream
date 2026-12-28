@@ -23,7 +23,7 @@ from types import MappingProxyType
 from typing import Any, Iterable, Mapping
 import unicodedata
 
-from .arm_client import ArmClient, CATALOG_MAX_ACTIONS
+from .arm_client import ARM_AUTH_REQUIRED_HINT, ArmClient, CATALOG_MAX_ACTIONS
 from .config import (
     ACTION_KEY_RE,
     ActionConfig,
@@ -702,6 +702,10 @@ class CatalogSync:
         )
         self._last_sync_ok: bool | None = None
         self._last_sync_at: float | None = None
+        self._auth_required: bool = False
+        self._last_http_status: int | None = None
+        self._last_error: str | None = None
+        self._runtime_sync_enabled: bool = bool(config.arm.catalog_sync)
         self._failing_sig: tuple[str, str | None, int | None] | None = None
         self._last_logged_revision: str | None = None
         self._task: asyncio.Task[Any] | None = None
@@ -752,10 +756,14 @@ class CatalogSync:
         if self._last_sync_at is not None:
             age = max(0.0, now - self._last_sync_at)
         return {
+            "paired": bool(getattr(self.arm_client, "is_paired", True)),
             "source": snap.source,
             "revision": snap.revision,
             "last_sync_ok": self._last_sync_ok,
             "last_sync_age_s": age,
+            "auth_required": self._auth_required,
+            "last_http_status": self._last_http_status,
+            "last_error": self._last_error,
             "active": [
                 {"key": key, "phrases": list(cfg.phrases), "start": cfg.start}
                 for key, cfg in sorted(snap.actions.items())
@@ -775,6 +783,13 @@ class CatalogSync:
         http_status: int | None = None,
     ) -> bool:
         self._last_sync_ok = False
+        self._last_http_status = http_status
+        if http_status in (401, 403):
+            self._auth_required = True
+            self._last_error = ARM_AUTH_REQUIRED_HINT
+        else:
+            self._auth_required = False
+            self._last_error = detail or error_kind
         sig = (error_kind, detail, http_status)
         if self._failing_sig != sig:
             status_part = f" status={http_status}" if http_status is not None else ""
@@ -790,10 +805,19 @@ class CatalogSync:
             self._failing_sig = sig
         return False
 
-    def _record_success(self, snapshot: ActionSnapshot, *, rebuilt: bool) -> None:
+    def _record_success(
+        self,
+        snapshot: ActionSnapshot,
+        *,
+        rebuilt: bool,
+        http_status: int | None = 200,
+    ) -> None:
         was_failing = self._failing_sig is not None
         self._failing_sig = None
         self._last_sync_ok = True
+        self._auth_required = False
+        self._last_http_status = http_status
+        self._last_error = None
         self._snapshot = snapshot
         self._last_sync_at = time.monotonic()
         if not rebuilt and not was_failing:
@@ -823,11 +847,49 @@ class CatalogSync:
                 snapshot.revision,
             )
 
-    async def sync_once(self) -> bool:
+    async def on_arm_reconfigured(self, *, paired: bool) -> bool:
+        """Reset sync state on runtime arm pairing/unpairing and refresh if paired."""
+        async with self._sync_lock:
+            self._failing_sig = None
+            self._last_logged_revision = None
+            self._auth_required = False
+            self._last_http_status = None
+            self._last_error = None
+            self._last_sync_ok = None
+            self._last_sync_at = None
+            self._snapshot = build_yaml_snapshot(
+                self.config,
+                wake_phrases=self._wake_phrases,
+                seen_phrases=list(self._seen_phrases),
+            )
+        if not paired:
+            return False
+        self._runtime_sync_enabled = True
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            self.start()
+        return await self.sync_once(force=True)
+
+    async def sync_once(self, *, force: bool = False) -> bool:
         """Perform one catalog poll/apply cycle. Never raises on bad arm data."""
-        if not self.config.arm.catalog_sync:
+        if not force and not self._runtime_sync_enabled:
+            return False
+        if not getattr(self.arm_client, "is_paired", True):
+            self._last_sync_ok = None
+            self._auth_required = False
+            self._last_http_status = None
+            self._last_error = None
             return False
         async with self._sync_lock:
+            if not getattr(self.arm_client, "is_paired", True):
+                self._last_sync_ok = None
+                self._auth_required = False
+                self._last_http_status = None
+                self._last_error = None
+                return False
             try:
                 etag = (
                     self._snapshot.revision
@@ -836,6 +898,8 @@ class CatalogSync:
                 )
                 resp = await self.arm_client.get_catalog(etag=etag)
                 if not resp.ok:
+                    if resp.error_kind == "unpaired":
+                        return False
                     return self._record_failure(
                         resp.error_kind or "error",
                         resp.error_detail,
@@ -843,7 +907,9 @@ class CatalogSync:
                     )
                 if resp.not_modified:
                     self._last_sync_at = time.monotonic()
-                    self._record_success(self._snapshot, rebuilt=False)
+                    self._record_success(
+                        self._snapshot, rebuilt=False, http_status=resp.http_status
+                    )
                     return True
                 try:
                     revision, items = _parse_catalog_envelope(resp.data)
@@ -856,7 +922,9 @@ class CatalogSync:
                     and revision == self._snapshot.revision
                 ):
                     # Revision unchanged -> do not rebuild snapshot/router.
-                    self._record_success(self._snapshot, rebuilt=False)
+                    self._record_success(
+                        self._snapshot, rebuilt=False, http_status=resp.http_status
+                    )
                     return True
 
                 catalog_phrases = _normalized_phrase_list(
@@ -888,6 +956,8 @@ class CatalogSync:
                 stop_event = self._stop_event
                 if stop_event is not None and stop_event.is_set():
                     raise asyncio.CancelledError
+                if not getattr(self.arm_client, "is_paired", True):
+                    return False
                 if not isinstance(new_snapshot, ActionSnapshot):
                     return self._record_failure(
                         "invalid_response",
@@ -895,7 +965,9 @@ class CatalogSync:
                         resp.http_status,
                     )
                 self._seen_phrases = merged_seen
-                self._record_success(new_snapshot, rebuilt=True)
+                self._record_success(
+                    new_snapshot, rebuilt=True, http_status=resp.http_status
+                )
                 return True
             except asyncio.CancelledError:
                 raise
@@ -921,7 +993,7 @@ class CatalogSync:
 
     def start(self) -> None:
         """Start the background poller (no-op when catalog_sync is disabled)."""
-        if not self.config.arm.catalog_sync:
+        if not self._runtime_sync_enabled:
             return
         if self._task is not None and not self._task.done():
             return

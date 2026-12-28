@@ -65,7 +65,21 @@ def main(argv: list[str] | None = None) -> int:
         help="path to YAML config (default: agent/apps/<app>/config.yaml)",
     )
 
+    p_auth = sub.add_parser(
+        "showroom-auth",
+        help="manage showroom_director :18000 dashboard admin password",
+    )
+    p_auth.add_argument(
+        "auth_args",
+        nargs=argparse.REMAINDER,
+        help="arguments forwarded to showroom_director.auth_cli (status|reset|set-password)",
+    )
+
     args = parser.parse_args(argv)
+    if args.cmd == "showroom-auth":
+        from .apps.showroom_director.auth_cli import main as auth_main
+
+        return auth_main(args.auth_args)
     if args.cmd != "run":  # pragma: no cover - argparse handles this
         parser.print_help()
         return 2

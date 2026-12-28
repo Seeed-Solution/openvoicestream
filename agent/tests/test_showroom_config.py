@@ -139,11 +139,11 @@ def test_B20_yaml_validation_all_failure_paths() -> None:
         lambda r: r["reachy"].__setitem__("unknown_opt", 1), match="unknown field"
     )
 
-    # 3. Missing / blank / bad token_env
-    _mutate_and_expect_error(lambda r: None, env={}, match="missing arm trigger token")
-    _mutate_and_expect_error(
-        lambda r: None, env={"REBOT_TRIGGER_TOKEN": "   "}, match="missing arm trigger token"
-    )
+    # 3. Missing / blank token_env value is allowed (auth-free arm), while bad token_env name is rejected
+    parsed_no_tok = parse_showroom_config(_valid_raw_showroom(), env={})
+    assert parsed_no_tok.arm.token is None
+    parsed_blank_tok = parse_showroom_config(_valid_raw_showroom(), env={"REBOT_TRIGGER_TOKEN": "   "})
+    assert parsed_blank_tok.arm.token is None
     _mutate_and_expect_error(
         lambda r: r["arm"].__setitem__("token_env", "bad-var-name!"),
         match="environment variable name",
@@ -352,18 +352,17 @@ def test_B08b_anti_self_trigger_rejects_action_phrases_in_spoken_texts() -> None
 
 
 def test_B16_non_loopback_bind_requires_control_api_key() -> None:
-    """B16 & L1 (config guard): 非回环与回环监听均必须配置非空有效 OVS_CONTROL_API_KEY。"""
+    """B16 & password-setup auth: 未设 OVS_CONTROL_API_KEY 允许进入首次设密保护态，显式设置时仍拒绝占位符与纯逗号。"""
     for host in ("0.0.0.0", "::", "192.168.1.50", "example.local"):
-        with pytest.raises(ValueError, match="OVS_CONTROL_API_KEY"):
-            validate_dashboard_bind_security(env={"OVS_DEBUG_DASHBOARD_BIND": host})
-        # With key set -> allowed
+        # Unset/empty enters browser password-setup protected mode (all API/WS 401)
+        validate_dashboard_bind_security(env={"OVS_DEBUG_DASHBOARD_BIND": host})
+        # With real key set -> allowed
         validate_dashboard_bind_security(
             env={"OVS_DEBUG_DASHBOARD_BIND": host, "OVS_CONTROL_API_KEY": "k-1"}
         )
 
     for loopback in ("127.0.0.1", "::1", "[::1]", "localhost", ""):
-        with pytest.raises(ValueError, match="OVS_CONTROL_API_KEY"):
-            validate_dashboard_bind_security(env={"OVS_DEBUG_DASHBOARD_BIND": loopback})
+        validate_dashboard_bind_security(env={"OVS_DEBUG_DASHBOARD_BIND": loopback})
         validate_dashboard_bind_security(
             env={"OVS_DEBUG_DASHBOARD_BIND": loopback, "OVS_CONTROL_API_KEY": "k-loopback"}
         )
@@ -746,7 +745,7 @@ def test_default_replies_zh_complete_and_eager_validation(
 
     expected_keys = {f.name for f in dataclass_fields(RepliesConfig)}
     assert expected_keys == set(DEFAULT_REPLIES_ZH.keys())
-    assert len(expected_keys) == 15
+    assert len(expected_keys) == 16
 
     # English-only replies YAML: Chinese utterances get all 15 keys without TypeError.
     monkeypatch.setenv("REBOT_TRIGGER_TOKEN", "test-trigger-tok")

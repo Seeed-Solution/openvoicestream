@@ -32,6 +32,8 @@
     <button id="btnAbort" class="ctl-btn" title="立刻中止当前 TTS 播放">中止 TTS</button>
     <input id="sendInput" type="text" placeholder="跳过麦克风直接发文字给助手…" />
     <button id="btnSend" class="ctl-btn primary">发送</button>
+    <button id="btnChangePw" class="ctl-btn hidden" title="修改管理员密码">修改密码</button>
+    <button id="btnLogout" class="ctl-btn hidden" title="退出登录">退出登录</button>
     <button id="btnMenu" class="icon-btn" title="更多">⋮</button>
     <div id="menu" class="menu hidden">
       <button id="btnClear">清空日志</button>
@@ -41,6 +43,70 @@
     </div>
   </div>
 </div>
+
+<section id="showroomSection" class="showroom-section hidden" aria-label="Showroom 语音与机械臂配对">
+  <div class="sr-card">
+    <div class="sr-head">
+      <div class="sr-title-wrap">
+        <h2 class="sr-title">Showroom 语音与机械臂配对</h2>
+        <span id="srPairBadge" class="sr-badge sr-badge-unpaired">未配对</span>
+      </div>
+      <div class="sr-head-actions">
+        <button id="btnSrRefresh" class="ctl-btn" type="button">刷新状态</button>
+        <button id="btnSrStop" class="ctl-btn sr-btn-estop" type="button">■ 一键急停</button>
+      </div>
+    </div>
+
+    <div class="sr-grid">
+      <!-- 1. 实时链路状态 -->
+      <div class="sr-pane">
+        <h3 class="sr-pane-title">实时链路状态</h3>
+        <dl class="sr-kv">
+          <dt>对话状态</dt>
+          <dd id="srConvState">–</dd>
+          <dt>最新 ASR 原文</dt>
+          <dd id="srLastAsr">–</dd>
+          <dt>路由命中</dt>
+          <dd id="srLastRoute">–</dd>
+          <dt>机械臂回执</dt>
+          <dd id="srLastArm">–</dd>
+        </dl>
+      </div>
+
+      <!-- 2. 机械臂配对与快捷动作 -->
+      <div class="sr-pane">
+        <h3 class="sr-pane-title">机械臂配对与快捷动作</h3>
+        <div id="srAuthAlert" class="sr-alert sr-alert-warn hidden" role="alert"></div>
+        <div class="sr-actions-wrap">
+          <div class="muted small">已同步动作（点击一键触发）：</div>
+          <div id="srActionBtns" class="sr-action-btns">
+            <span class="muted small">暂无动作</span>
+          </div>
+        </div>
+
+        <form id="srArmForm" class="sr-form" novalidate>
+          <div class="sr-form-row">
+            <label class="sr-label" for="srArmUrl">Arm Base URL</label>
+            <input id="srArmUrl" type="url" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:5000" />
+          </div>
+          <div class="sr-form-row">
+            <label class="sr-label" for="srArmToken">外部接入码（可选）</label>
+            <input id="srArmToken" type="password" autocomplete="off" spellcheck="false" placeholder="留空表示免鉴权（或保持已存接入码）" />
+            <label id="srClearTokenWrap" class="sr-check hidden">
+              <input id="srClearToken" type="checkbox" /> 清除已保存的接入码（改为免鉴权）
+            </label>
+          </div>
+          <div class="sr-btn-row">
+            <button id="btnSrTest" class="ctl-btn" type="button">测试连接</button>
+            <button id="btnSrSave" class="ctl-btn primary" type="submit">保存配对</button>
+            <button id="btnSrUnpair" class="ctl-btn sr-btn-danger" type="button">断开配对</button>
+          </div>
+          <div id="srTestResult" class="sr-test-result hidden" role="status" aria-live="polite"></div>
+        </form>
+      </div>
+    </div>
+  </div>
+</section>
 
 <div id="main">
   <section id="left">
@@ -417,6 +483,52 @@
       <span class="mcp-spacer"></span>
       <button id="btnMcpCancel" class="ctl-btn" type="button">取消</button>
       <button id="btnMcpSave" class="ctl-btn primary" type="submit">保存</button>
+    </div>
+  </form>
+</div>
+
+<div id="authOverlay" class="auth-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+  <div class="auth-card">
+    <h2 id="authTitle" class="auth-title">管理员登录</h2>
+    <p id="authSubtitle" class="auth-subtitle muted">请先完成身份验证以访问展厅控制台。</p>
+    <form id="authForm" class="auth-form" novalidate>
+      <div id="authPasswordGroup">
+        <label id="authPrimaryLabel" class="ms-label" for="authPassword">管理员密码</label>
+        <input id="authPassword" type="password" autocomplete="current-password" placeholder="请输入密码（8-128 位）" />
+      </div>
+      <div id="authConfirmGroup" class="hidden">
+        <label class="ms-label" for="authPasswordConfirm">确认管理员密码</label>
+        <input id="authPasswordConfirm" type="password" autocomplete="new-password" placeholder="请再次输入密码" />
+      </div>
+      <div id="authTokenToggleWrap" class="auth-toggle-row hidden">
+        <button id="btnAuthSwitchMode" class="auth-link-btn" type="button">改用 API Token 登录</button>
+      </div>
+      <div id="authError" class="auth-error hidden" role="alert"></div>
+      <button id="btnAuthSubmit" class="ctl-btn primary auth-submit" type="submit">登录</button>
+    </form>
+    <div class="auth-footer muted small">
+      <div>忘记密码？在宿主机执行以下命令重置（无需重启容器）：</div>
+      <code>docker exec showroom-director python -m ovs_agent.apps.showroom_director.auth_cli reset</code>
+    </div>
+  </div>
+</div>
+
+<div id="changePwModal" class="mode-settings-panel auth-modal hidden" role="dialog" aria-modal="true" aria-labelledby="changePwTitle">
+  <div class="ms-header">
+    <span id="changePwTitle">修改管理员密码</span>
+    <button id="btnChangePwClose" class="icon-btn" type="button" title="关闭">×</button>
+  </div>
+  <form id="changePwForm" class="ms-body" novalidate>
+    <label class="ms-label" for="cpCurrent">当前密码</label>
+    <input id="cpCurrent" type="password" autocomplete="current-password" />
+    <label class="ms-label" for="cpNew">新密码（8-128 位）</label>
+    <input id="cpNew" type="password" autocomplete="new-password" />
+    <label class="ms-label" for="cpConfirm">确认新密码</label>
+    <input id="cpConfirm" type="password" autocomplete="new-password" />
+    <div id="cpError" class="auth-error hidden" role="alert"></div>
+    <div class="ms-actions">
+      <button id="btnChangePwCancel" class="ctl-btn" type="button">取消</button>
+      <button id="btnChangePwSubmit" class="ctl-btn primary" type="submit">保存新密码</button>
     </div>
   </form>
 </div>

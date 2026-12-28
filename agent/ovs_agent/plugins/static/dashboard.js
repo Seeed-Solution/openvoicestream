@@ -142,7 +142,7 @@
       modeMenu.classList.add("hidden");
     }
   });
-  refreshModes();
+  // refreshModes() is invoked after auth bootstrap (see bootstrapDashboard below).
   // Event-driven now: on `mode_registered` event the backend tells us to
   // refresh. No periodic polling.
 
@@ -1589,6 +1589,7 @@
 
     if (ev === "on_state_change") {
       applyState((data && data.state) || "idle");
+      if (showroomAvailable) scheduleShowroomRefresh();
       return;
     }
 
@@ -1616,6 +1617,7 @@
       pendingPartialBubble = null;
       addBubble("user", String(data || ""), { role: "you" });
       pendingAssistantBubble = null; pendingAssistantText = "";
+      if (showroomAvailable) scheduleShowroomRefresh();
       return;
     }
 
@@ -1667,7 +1669,7 @@
 
     if (ev === "mode_registered") {
       // Backend says a new mode was registered after start; refresh dropdown.
-      refreshModes();
+      // refreshModes() is invoked after auth bootstrap (see bootstrapDashboard below).
       return;
     }
 
@@ -2691,17 +2693,642 @@
   msBtn.addEventListener("click", () => {
     if (!msPanel.classList.contains("hidden")) loadMcpServers({ silent: true });
   });
-  loadMcpServers({ silent: true });
+  // loadMcpServers() is invoked after auth bootstrap (see bootstrapDashboard below).
 
   // ── WS connection ────────────────────────────────────────────────
   let ws = null;
+  let wsAllowed = false;
+  let wsReconnectTimer = null;
+  function disconnectWs() {
+    wsAllowed = false;
+    if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+    if (ws) { try { ws.close(); } catch (e) {} ws = null; }
+  }
   function connect() {
+    if (!wsAllowed) return;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     const proto = location.protocol === "https:" ? "wss" : "ws";
     ws = new WebSocket(proto + "://" + location.host + "/ws");
     ws.onopen = () => { wsDot.classList.remove("closed"); /* server stats will fill */ };
-    ws.onclose = () => { setTimeout(connect, 2000); };
+    ws.onclose = () => {
+      if (wsAllowed) {
+        wsReconnectTimer = setTimeout(connect, 2000);
+      }
+    };
     ws.onerror = () => { try { ws.close(); } catch (e) {} };
     ws.onmessage = (e) => { try { handle(JSON.parse(e.data)); } catch (err) { /* ignore */ } };
   }
-  connect();
+
+  // ── Showroom 语音与机械臂配对 panel ──────────────────────────────
+  let showroomAvailable = false;
+  let showroomPollTimer = null;
+  let showroomRefreshDebounce = null;
+  let showroomArmUrlDirty = false;
+  let showroomHasToken = false;
+
+  const srSection = $("showroomSection");
+  const srPairBadge = $("srPairBadge");
+  const srConvState = $("srConvState");
+  const srLastAsr = $("srLastAsr");
+  const srLastRoute = $("srLastRoute");
+  const srLastArm = $("srLastArm");
+  const srAuthAlert = $("srAuthAlert");
+  const srActionBtns = $("srActionBtns");
+  const srArmForm = $("srArmForm");
+  const srArmUrl = $("srArmUrl");
+  const srArmToken = $("srArmToken");
+  const srClearTokenWrap = $("srClearTokenWrap");
+  const srClearToken = $("srClearToken");
+  const srTestResult = $("srTestResult");
+  const btnSrRefresh = $("btnSrRefresh");
+  const btnSrStop = $("btnSrStop");
+  const btnSrTest = $("btnSrTest");
+  const btnSrSave = $("btnSrSave");
+  const btnSrUnpair = $("btnSrUnpair");
+
+  function fmtShortTime(tsSec) {
+    if (!tsSec) return "";
+    return fmtTs(Math.round(tsSec * 1000));
+  }
+
+  function renderShowroomStatus(st) {
+    if (!srSection) return;
+    srConvState.textContent = st.conv_state || "unknown";
+
+    if (st.last_asr && st.last_asr.text) {
+      const lang = st.last_asr.language ? " [" + st.last_asr.language + "]" : "";
+      srLastAsr.textContent = st.last_asr.text + lang + " (" + fmtShortTime(st.last_asr.ts) + ")";
+    } else {
+      srLastAsr.textContent = "–";
+    }
+
+    if (st.last_route && st.last_route.kind) {
+      const act = st.last_route.action ? " → " + st.last_route.action : "";
+      srLastRoute.textContent =
+        st.last_route.kind + act + (st.last_route.text ? " · " + st.last_route.text : "");
+    } else {
+      srLastRoute.textContent = "–";
+    }
+
+    if (st.last_arm_result) {
+      const r = st.last_arm_result;
+      const outcome = r.started ? "STARTED (202)" : ((r.code || r.error_kind || "FAILED") + (r.http_status ? " (" + r.http_status + ")" : ""));
+      const parts = [(r.action || "-") + " [" + (r.source || "-") + "]: " + outcome];
+      if (r.spoken_text) parts.push("播报: " + r.spoken_text);
+      srLastArm.textContent = parts.join(" · ");
+    } else {
+      srLastArm.textContent = "–";
+    }
+
+    const cat = st.catalog || {};
+    let badgeText = "未配对";
+    let badgeCls = "sr-badge sr-badge-unpaired";
+    if (!st.paired) {
+      badgeText = "未配对";
+      badgeCls = "sr-badge sr-badge-unpaired";
+    } else if (st.auth_required) {
+      badgeText = "需填入接入码";
+      badgeCls = "sr-badge sr-badge-auth";
+    } else if (cat.last_sync_ok === true) {
+      badgeText = "已连接";
+      badgeCls = "sr-badge sr-badge-connected";
+    } else if (cat.last_sync_ok === false) {
+      badgeText = "离线";
+      badgeCls = "sr-badge sr-badge-offline";
+    } else {
+      badgeText = "已配对（待同步）";
+      badgeCls = "sr-badge sr-badge-connected";
+    }
+    srPairBadge.textContent = badgeText;
+    srPairBadge.className = badgeCls;
+
+    if (st.auth_required) {
+      srAuthAlert.textContent = st.auth_hint || "机械臂已开启鉴权，请在配对面板填入外部接入码";
+      srAuthAlert.classList.remove("hidden");
+    } else if (st.paired && cat.last_sync_ok === false && cat.last_error) {
+      srAuthAlert.textContent = "机械臂离线或目录同步失败：" + cat.last_error;
+      srAuthAlert.classList.remove("hidden");
+    } else {
+      srAuthAlert.classList.add("hidden");
+      srAuthAlert.textContent = "";
+    }
+
+    showroomHasToken = !!st.has_token;
+    srClearTokenWrap.classList.toggle("hidden", !showroomHasToken);
+    if (!showroomHasToken) srClearToken.checked = false;
+    if (!showroomArmUrlDirty) {
+      srArmUrl.value = st.base_url || "";
+    }
+    srArmToken.placeholder = showroomHasToken
+      ? "已保存接入码（留空保持不变，输入新值则替换）"
+      : "可选；若机械臂未开鉴权可留空";
+
+    // Render synced action buttons
+    const active = Array.isArray(cat.active) ? cat.active : [];
+    srActionBtns.innerHTML = "";
+    if (!active.length) {
+      const empty = document.createElement("span");
+      empty.className = "muted small";
+      empty.textContent = st.paired ? "暂无可用动作" : "未配对（配对后自动同步动作）";
+      srActionBtns.appendChild(empty);
+    } else {
+      active.forEach((act) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "sr-action-btn";
+        const hint = Array.isArray(act.phrases) && act.phrases.length ? " (" + act.phrases[0] + ")" : "";
+        btn.textContent = act.key + hint;
+        btn.title = "触发动作 " + act.key;
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          try {
+            const r = await fetch("/api/showroom/action", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: act.key }),
+            });
+            const body = await r.json().catch(() => ({}));
+            if (r.status === 401) { handleUnauthorized(); return; }
+            if (body.started) {
+              showToast("已触发动作: " + act.key, "success");
+            } else {
+              showToast("未开始: " + (body.spoken_text || body.code || ("HTTP " + r.status)), "error", 3500);
+            }
+            await refreshShowroomStatus({ silent: true });
+          } catch (e) {
+            showToast("触发失败: " + e.message, "error");
+          } finally {
+            btn.disabled = false;
+          }
+        });
+        srActionBtns.appendChild(btn);
+      });
+    }
+  }
+
+  async function refreshShowroomStatus(opts) {
+    if (!srSection) return false;
+    try {
+      const r = await fetch("/api/showroom/status");
+      if (r.status === 404) return false;
+      if (r.status === 401) { handleUnauthorized(); return false; }
+      if (!r.ok) return false;
+      const data = await r.json();
+      if (!data || !data.ok) return false;
+      showroomAvailable = true;
+      srSection.classList.remove("hidden");
+      renderShowroomStatus(data);
+      return true;
+    } catch (e) {
+      if (!(opts && opts.silent)) showToast("刷新展厅状态失败: " + e.message, "error");
+      return false;
+    }
+  }
+
+  function scheduleShowroomRefresh() {
+    if (showroomRefreshDebounce) clearTimeout(showroomRefreshDebounce);
+    showroomRefreshDebounce = setTimeout(() => { refreshShowroomStatus({ silent: true }); }, 250);
+  }
+
+  function startShowroomPolling() {
+    if (showroomPollTimer) clearInterval(showroomPollTimer);
+    showroomPollTimer = setInterval(() => {
+      if (showroomAvailable && wsAllowed) refreshShowroomStatus({ silent: true });
+    }, 4000);
+  }
+
+  function stopShowroomPolling() {
+    if (showroomPollTimer) { clearInterval(showroomPollTimer); showroomPollTimer = null; }
+  }
+
+  if (srArmUrl) {
+    srArmUrl.addEventListener("input", () => { showroomArmUrlDirty = true; });
+  }
+  if (btnSrRefresh) {
+    btnSrRefresh.addEventListener("click", () => {
+      showroomArmUrlDirty = false;
+      refreshShowroomStatus({ silent: false });
+    });
+  }
+  if (btnSrStop) {
+    btnSrStop.addEventListener("click", async () => {
+      btnSrStop.disabled = true;
+      try {
+        const r = await fetch("/api/showroom/stop", { method: "POST" });
+        const body = await r.json().catch(() => ({}));
+        if (r.status === 401) { handleUnauthorized(); return; }
+        if (r.ok && body.ok) {
+          showToast("已发送停止指令", "success");
+        } else {
+          showToast("停止失败，请立即按物理急停！", "error", 5000);
+        }
+        await refreshShowroomStatus({ silent: true });
+      } catch (e) {
+        showToast("停止请求异常，请按物理急停！", "error", 5000);
+      } finally {
+        btnSrStop.disabled = false;
+      }
+    });
+  }
+  if (btnSrTest) {
+    btnSrTest.addEventListener("click", async () => {
+      const url = srArmUrl.value.trim();
+      if (!url) {
+        srTestResult.className = "sr-test-result err";
+        srTestResult.textContent = "请先填写 Arm Base URL（例如 http://127.0.0.1:5000）";
+        return;
+      }
+      const payload = { base_url: url };
+      const rawTok = srArmToken.value.trim();
+      if (srClearToken.checked) {
+        payload.token = "";
+      } else if (rawTok) {
+        payload.token = rawTok;
+      }
+      btnSrTest.disabled = true;
+      srTestResult.className = "sr-test-result";
+      srTestResult.textContent = "正在探测机械臂 /api/catalog …";
+      try {
+        const r = await fetch("/api/showroom/arm/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (r.status === 401) { handleUnauthorized(); return; }
+        if (data.ok) {
+          const names = (data.actions || []).map((a) => a.key).join(", ");
+          srTestResult.className = "sr-test-result ok";
+          srTestResult.textContent =
+            "✓ 连接成功（HTTP " + data.http_status + "），共发现 " + data.action_count + " 个动作" +
+            (names ? "：" + names : "");
+        } else if (data.auth_required) {
+          srTestResult.className = "sr-test-result warn";
+          srTestResult.textContent = "⚠ " + (data.error || "机械臂已开启鉴权，请在配对面板填入外部接入码");
+        } else {
+          srTestResult.className = "sr-test-result err";
+          srTestResult.textContent = "✗ 测试失败：" + (data.error || data.message || ("HTTP " + r.status));
+        }
+      } catch (e) {
+        srTestResult.className = "sr-test-result err";
+        srTestResult.textContent = "✗ 请求异常：" + e.message;
+      } finally {
+        btnSrTest.disabled = false;
+      }
+    });
+  }
+  if (srArmForm) {
+    srArmForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const url = srArmUrl.value.trim();
+      if (!url) {
+        srTestResult.className = "sr-test-result err";
+        srTestResult.textContent = "请填写合法的 Arm Base URL（http:// 或 https://）";
+        return;
+      }
+      const payload = { base_url: url };
+      const rawTok = srArmToken.value.trim();
+      if (srClearToken.checked) {
+        payload.token = "";
+      } else if (rawTok) {
+        payload.token = rawTok;
+      }
+      btnSrSave.disabled = true;
+      try {
+        const r = await fetch("/api/showroom/arm", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (r.status === 401) { handleUnauthorized(); return; }
+        if (!r.ok) {
+          srTestResult.className = "sr-test-result err";
+          srTestResult.textContent = "✗ 保存失败：" + (data.message || ("HTTP " + r.status));
+          return;
+        }
+        showroomArmUrlDirty = false;
+        srArmToken.value = "";
+        srClearToken.checked = false;
+        renderShowroomStatus(data);
+        srTestResult.className = "sr-test-result ok";
+        srTestResult.textContent = "✓ 配对配置已保存并立即触发目录同步";
+        showToast("机械臂配对已保存", "success");
+      } catch (e) {
+        srTestResult.className = "sr-test-result err";
+        srTestResult.textContent = "✗ 保存异常：" + e.message;
+      } finally {
+        btnSrSave.disabled = false;
+      }
+    });
+  }
+  if (btnSrUnpair) {
+    btnSrUnpair.addEventListener("click", async () => {
+      btnSrUnpair.disabled = true;
+      try {
+        const r = await fetch("/api/showroom/arm", { method: "DELETE" });
+        const data = await r.json().catch(() => ({}));
+        if (r.status === 401) { handleUnauthorized(); return; }
+        if (!r.ok) {
+          showToast("断开配对失败: HTTP " + r.status, "error");
+          return;
+        }
+        showroomArmUrlDirty = false;
+        srArmToken.value = "";
+        srClearToken.checked = false;
+        renderShowroomStatus(data);
+        srTestResult.className = "sr-test-result";
+        srTestResult.textContent = "已断开机械臂配对（语音端保持独立运行）";
+        showToast("已断开机械臂配对", "success");
+      } catch (e) {
+        showToast("断开配对失败: " + e.message, "error");
+      } finally {
+        btnSrUnpair.disabled = false;
+      }
+    });
+  }
+
+  // ── First-run password setup / login & account controls ──────────
+  const authOverlay = $("authOverlay");
+  const authTitle = $("authTitle");
+  const authSubtitle = $("authSubtitle");
+  const authForm = $("authForm");
+  const authPrimaryLabel = $("authPrimaryLabel");
+  const authPassword = $("authPassword");
+  const authConfirmGroup = $("authConfirmGroup");
+  const authPasswordConfirm = $("authPasswordConfirm");
+  const authTokenToggleWrap = $("authTokenToggleWrap");
+  const btnAuthSwitchMode = $("btnAuthSwitchMode");
+  const authError = $("authError");
+  const btnAuthSubmit = $("btnAuthSubmit");
+  const btnChangePw = $("btnChangePw");
+  const btnLogout = $("btnLogout");
+  const changePwModal = $("changePwModal");
+  const changePwForm = $("changePwForm");
+  const cpCurrent = $("cpCurrent");
+  const cpNew = $("cpNew");
+  const cpConfirm = $("cpConfirm");
+  const cpError = $("cpError");
+
+  let authState = null;
+  let authUiMode = "login_password"; // "setup" | "login_password" | "login_token"
+
+  function showAuthError(msg) {
+    if (!msg) {
+      authError.classList.add("hidden");
+      authError.textContent = "";
+    } else {
+      authError.textContent = msg;
+      authError.classList.remove("hidden");
+    }
+  }
+
+  function renderAuthOverlay(status) {
+    authState = status;
+    showAuthError("");
+    authPassword.value = "";
+    authPasswordConfirm.value = "";
+    if (status.setup_required) {
+      authUiMode = "setup";
+    } else if (status.auth_mode === "token" && !status.password_configured) {
+      authUiMode = "login_token";
+    } else {
+      authUiMode = "login_password";
+    }
+    applyAuthUiMode();
+    authOverlay.classList.remove("hidden");
+    authPassword.focus();
+  }
+
+  function applyAuthUiMode() {
+    showAuthError("");
+    const st = authState || {};
+    if (authUiMode === "setup") {
+      authTitle.textContent = "首次访问 · 设置管理员密码";
+      authSubtitle.textContent = "请设置 8–128 位管理员密码，之后可通过浏览器管理语音与机械臂配对。";
+      authPrimaryLabel.textContent = "新管理员密码";
+      authPassword.placeholder = "请输入 8–128 位密码";
+      authPassword.autocomplete = "new-password";
+      authConfirmGroup.classList.remove("hidden");
+      btnAuthSubmit.textContent = "注册并进入控制台";
+      authTokenToggleWrap.classList.add("hidden");
+    } else if (authUiMode === "login_token") {
+      authTitle.textContent = "使用 API Token 登录";
+      authSubtitle.textContent = "输入 OVS_CONTROL_API_KEY 完成登录。";
+      authPrimaryLabel.textContent = "API Token (OVS_CONTROL_API_KEY)";
+      authPassword.placeholder = "请输入 OVS_CONTROL_API_KEY";
+      authPassword.autocomplete = "off";
+      authConfirmGroup.classList.add("hidden");
+      btnAuthSubmit.textContent = "登录";
+      if (st.password_configured) {
+        btnAuthSwitchMode.textContent = "改用管理员密码登录";
+        authTokenToggleWrap.classList.remove("hidden");
+      } else {
+        btnAuthSwitchMode.textContent = "或改为注册浏览器管理员密码";
+        authTokenToggleWrap.classList.remove("hidden");
+      }
+    } else {
+      authTitle.textContent = "管理员登录";
+      authSubtitle.textContent = "请输入管理员密码以访问展厅控制台。";
+      authPrimaryLabel.textContent = "管理员密码";
+      authPassword.placeholder = "请输入管理员密码";
+      authPassword.autocomplete = "current-password";
+      authConfirmGroup.classList.add("hidden");
+      btnAuthSubmit.textContent = "登录";
+      if (st.env_api_key_active) {
+        btnAuthSwitchMode.textContent = "改用 API Token 登录";
+        authTokenToggleWrap.classList.remove("hidden");
+      } else {
+        authTokenToggleWrap.classList.add("hidden");
+      }
+    }
+  }
+
+  function updateToolbarAuthButtons(status) {
+    if (!status) {
+      btnChangePw.classList.add("hidden");
+      btnLogout.classList.add("hidden");
+      return;
+    }
+    btnLogout.classList.toggle("hidden", !status.authenticated);
+    btnChangePw.classList.toggle("hidden", !(status.authenticated && status.password_configured));
+  }
+
+  async function onAuthenticated(status) {
+    authOverlay.classList.add("hidden");
+    updateToolbarAuthButtons(status);
+    wsAllowed = true;
+    connect();
+    refreshModes();
+    loadMcpServers({ silent: true });
+    const hasSr = await refreshShowroomStatus({ silent: true });
+    if (hasSr) startShowroomPolling();
+  }
+
+  async function handleUnauthorized() {
+    disconnectWs();
+    stopShowroomPolling();
+    try {
+      const r = await fetch("/api/auth/status");
+      if (r.ok) {
+        const st = await r.json();
+        updateToolbarAuthButtons(st);
+        if (!st.authenticated) renderAuthOverlay(st);
+      }
+    } catch (e) {}
+  }
+
+  if (btnAuthSwitchMode) {
+    btnAuthSwitchMode.addEventListener("click", () => {
+      const st = authState || {};
+      if (authUiMode === "login_password") {
+        authUiMode = "login_token";
+      } else if (authUiMode === "login_token") {
+        authUiMode = st.password_configured ? "login_password" : "setup";
+      }
+      applyAuthUiMode();
+      authPassword.focus();
+    });
+  }
+
+  if (authForm) {
+    authForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      showAuthError("");
+      const val = authPassword.value;
+      if (authUiMode === "setup") {
+        if (val.length < 8 || val.length > 128) {
+          showAuthError("密码长度需在 8–128 位之间");
+          return;
+        }
+        if (val !== authPasswordConfirm.value) {
+          showAuthError("两次输入的密码不一致");
+          return;
+        }
+      } else if (!val) {
+        showAuthError(authUiMode === "login_token" ? "请输入 API Token" : "请输入管理员密码");
+        return;
+      }
+      btnAuthSubmit.disabled = true;
+      try {
+        const endpoint = authUiMode === "setup" ? "/api/auth/setup" : "/api/auth/login";
+        const body = authUiMode === "login_token" ? { token: val } : { password: val };
+        const r = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          showAuthError(data.message || ("认证失败 (HTTP " + r.status + ")"));
+          if (r.status === 409) {
+            const stResp = await fetch("/api/auth/status");
+            if (stResp.ok) renderAuthOverlay(await stResp.json());
+          }
+          return;
+        }
+        await onAuthenticated(data);
+        showToast(authUiMode === "setup" ? "管理员密码已注册并登录" : "登录成功", "success");
+      } catch (e) {
+        showAuthError("请求失败：" + e.message);
+      } finally {
+        btnAuthSubmit.disabled = false;
+      }
+    });
+  }
+
+  if (btnLogout) {
+    btnLogout.addEventListener("click", async () => {
+      try { await fetch("/api/auth/logout", { method: "POST" }); } catch (e) {}
+      disconnectWs();
+      stopShowroomPolling();
+      showroomAvailable = false;
+      if (srSection) srSection.classList.add("hidden");
+      const r = await fetch("/api/auth/status").catch(() => null);
+      if (r && r.ok) {
+        const st = await r.json();
+        updateToolbarAuthButtons(st);
+        renderAuthOverlay(st);
+      }
+      showToast("已退出登录", "success");
+    });
+  }
+
+  function closeChangePwModal() {
+    changePwModal.classList.add("hidden");
+    cpCurrent.value = ""; cpNew.value = ""; cpConfirm.value = "";
+    cpError.classList.add("hidden"); cpError.textContent = "";
+  }
+  if (btnChangePw) {
+    btnChangePw.addEventListener("click", () => {
+      changePwModal.classList.remove("hidden");
+      cpCurrent.focus();
+    });
+  }
+  if ($("btnChangePwClose")) $("btnChangePwClose").addEventListener("click", closeChangePwModal);
+  if ($("btnChangePwCancel")) $("btnChangePwCancel").addEventListener("click", closeChangePwModal);
+  if (changePwForm) {
+    changePwForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      cpError.classList.add("hidden"); cpError.textContent = "";
+      if (!cpCurrent.value) {
+        cpError.textContent = "请输入当前密码"; cpError.classList.remove("hidden"); return;
+      }
+      if (cpNew.value.length < 8 || cpNew.value.length > 128) {
+        cpError.textContent = "新密码长度需在 8–128 位之间"; cpError.classList.remove("hidden"); return;
+      }
+      if (cpNew.value !== cpConfirm.value) {
+        cpError.textContent = "两次输入的新密码不一致"; cpError.classList.remove("hidden"); return;
+      }
+      try {
+        const r = await fetch("/api/auth/password", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ current_password: cpCurrent.value, new_password: cpNew.value }),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          cpError.textContent = data.message || ("修改失败 (HTTP " + r.status + ")");
+          cpError.classList.remove("hidden");
+          return;
+        }
+        closeChangePwModal();
+        showToast("管理员密码已更新，其余会话已失效", "success", 3000);
+      } catch (e) {
+        cpError.textContent = "请求失败：" + e.message;
+        cpError.classList.remove("hidden");
+      }
+    });
+  }
+
+  async function bootstrapDashboard() {
+    try {
+      const r = await fetch("/api/auth/status");
+      if (r.status === 404) {
+        // Non-showroom app without /api/auth/* -> preserve original open behavior.
+        updateToolbarAuthButtons(null);
+        wsAllowed = true;
+        connect();
+        refreshModes();
+        loadMcpServers({ silent: true });
+        return;
+      }
+      if (r.ok) {
+        const st = await r.json();
+        if (st.authenticated) {
+          await onAuthenticated(st);
+        } else {
+          updateToolbarAuthButtons(st);
+          renderAuthOverlay(st);
+        }
+        return;
+      }
+    } catch (e) {}
+    // Fallback if status probe failed unexpectedly
+    wsAllowed = true;
+    connect();
+    refreshModes();
+    loadMcpServers({ silent: true });
+  }
+  bootstrapDashboard();
 })();

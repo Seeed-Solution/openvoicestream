@@ -212,6 +212,12 @@ class DebugDashboardPlugin(Plugin):
                 if isinstance(raw_exempt, (tuple, list, set, frozenset))
                 else set()
             )
+            raw_exempt_prefixes = getattr(self.app, "dashboard_auth_exempt_prefixes", ())
+            exempt_prefixes = (
+                tuple(raw_exempt_prefixes)
+                if isinstance(raw_exempt_prefixes, (tuple, list, set, frozenset))
+                else ()
+            )
             require_auth = getattr(self.app, "dashboard_require_control_auth", False) is True
             raw_prefixes = getattr(self.app, "dashboard_control_auth_prefixes", ())
             extra_prefixes = (
@@ -220,20 +226,27 @@ class DebugDashboardPlugin(Plugin):
                 else ()
             )
             if auth_all:
-                protected = request.path not in exempt_paths
+                is_exempt = False
+                if request.path in exempt_paths:
+                    # Root shell "/" is exempt only for read methods.
+                    is_exempt = request.path != "/" or request.method in ("GET", "HEAD")
+                elif request.method in ("GET", "HEAD") and any(
+                    request.path.startswith(prefix) for prefix in exempt_prefixes
+                ):
+                    is_exempt = True
+                protected = not is_exempt
             else:
                 protected = request.path.startswith("/api/control/") or any(
                     request.path.startswith(prefix) for prefix in extra_prefixes
                 )
             if protected:
                 keys = self._get_control_api_keys()
-                if keys:
-                    if not self._check_control_auth(request, keys):
-                        return web.json_response(
-                            {"ok": False, "error": "unauthorized"},
-                            status=401,
-                        )
-                elif require_auth:
+                authed = bool(keys and self._check_control_auth(request, keys))
+                if not authed:
+                    custom_auth = getattr(self.app, "check_dashboard_auth", None)
+                    if callable(custom_auth) and custom_auth(request) is True:
+                        authed = True
+                if not authed and (keys or require_auth):
                     return web.json_response(
                         {"ok": False, "error": "unauthorized"},
                         status=401,
@@ -337,7 +350,8 @@ class DebugDashboardPlugin(Plugin):
         logger.info("debug_dashboard listening on http://%s:%d", bind_host, self._port)
         if bind_host != "127.0.0.1":
             auth_all = getattr(self.app, "dashboard_auth_all_routes", False) is True
-            if auth_all and self._get_control_api_keys():
+            require_auth = getattr(self.app, "dashboard_require_control_auth", False) is True
+            if auth_all and (self._get_control_api_keys() or require_auth):
                 logger.info(
                     "debug_dashboard bound to %s with authentication enforced "
                     "on all non-exempt routes.",
@@ -435,7 +449,17 @@ class DebugDashboardPlugin(Plugin):
             text = _INDEX_HTML.read_text(encoding="utf-8")
         except FileNotFoundError:
             return web.Response(status=500, text="dashboard.html not found")
-        token = self._mcp_admin_token or ""
+        auth_all = getattr(self.app, "dashboard_auth_all_routes", False) is True
+        include_admin_token = True
+        if auth_all:
+            keys = self._get_control_api_keys()
+            authed = bool(keys and self._check_control_auth(request, keys))
+            if not authed:
+                custom_auth = getattr(self.app, "check_dashboard_auth", None)
+                if callable(custom_auth) and custom_auth(request) is True:
+                    authed = True
+            include_admin_token = authed
+        token = (self._mcp_admin_token or "") if include_admin_token else ""
         meta_tag = f'<meta name="ovs-admin-token" content="{token}">'
         if "<head>" in text:
             text = text.replace("<head>", f"<head>\n    {meta_tag}", 1)
@@ -566,9 +590,10 @@ class DebugDashboardPlugin(Plugin):
             token = self._extract_bearer_token(auth_header)
             if token:
                 candidates.append(token)
-        alt_header = request.headers.get("X-OVS-Control-Token")
-        if alt_header and alt_header.strip():
-            candidates.append(alt_header.strip())
+        for hdr_name in ("X-OVS-Control-Token", "X-API-Key"):
+            alt_header = request.headers.get(hdr_name)
+            if alt_header and alt_header.strip():
+                candidates.append(alt_header.strip())
         if not candidates:
             return False
 
