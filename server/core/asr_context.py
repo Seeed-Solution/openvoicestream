@@ -34,13 +34,16 @@ Environment variables
 
 from __future__ import annotations
 
+import difflib
 import inspect
+import io
 import logging
 import os
 import re
 import threading
+import wave
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from server.core.env_helpers import env_int
 from server.core.language import normalize_auto_language
@@ -106,6 +109,16 @@ _LANG_ALIASES: dict[str, str] = {
 }
 
 _SAFE_LANG_KEY_RE = re.compile(r"^[a-z0-9_]+$")
+_CONTEXT_TERM_SPLIT_RE = re.compile(r"[,，、;；\r\n]+")
+_ECHO_STRIP_RE = re.compile(r"[^\w]+|_")
+
+_MIN_CONTEXT_TERMS_FOR_ECHO = 4
+_ECHO_MIN_MATCHED_TERMS = 4
+_ECHO_MIN_TERM_RATIO = 0.40
+_ECHO_DENSE_MIN_MATCHED_TERMS = 5
+_ECHO_DENSE_CHAR_COVERAGE = 0.70
+_ECHO_LCS_MIN_CHARS = 40
+_ECHO_LCS_MIN_TEXT_RATIO = 0.50
 
 _FILE_CACHE_LOCK = threading.Lock()
 _FILE_CACHE: dict[str, tuple[int, int, str]] = {}
@@ -362,6 +375,110 @@ def _warn_unsupported_once(backend: Any, method: str) -> None:
     )
 
 
+def _normalize_for_echo_check(text: str) -> str:
+    """Lowercase and strip whitespace, punctuation, and underscores."""
+    return _ECHO_STRIP_RE.sub("", text.lower())
+
+
+def is_context_echo_leak(text: str, context: Optional[str]) -> bool:
+    """Detect whether ASR output is a verbatim/near-verbatim recitation of ``context``.
+
+    Purely domain-agnostic guard for autoregressive ASR models (e.g. Qwen3-ASR)
+    that can echo their ``system`` hotword prompt on language-mismatched or
+    low-energy audio.
+
+    Returns ``False`` when:
+      * ``text`` or ``context`` is empty, or
+      * ``context`` splits into fewer than 4 unique non-empty normalized terms
+        (never false-positives on short hotword lists).
+
+    Returns ``True`` when ANY of these recitation signatures holds:
+      1. ``text`` matches >= 4 distinct ``context`` terms AND >= 40% of all
+         ``context`` terms.
+      2. ``text`` matches >= 5 distinct ``context`` terms AND > 70% of
+         normalized ``text`` characters are covered by those matched terms.
+      3. Normalized ``text`` shares a contiguous common substring of >= 40
+         characters with normalized ``context`` covering >= 50% of normalized
+         ``text``.
+    """
+    if not text or not context:
+        return False
+
+    norm_text = _normalize_for_echo_check(text)
+    if not norm_text:
+        return False
+
+    raw_terms = _CONTEXT_TERM_SPLIT_RE.split(context)
+    terms: list[str] = []
+    seen: set[str] = set()
+    for raw_term in raw_terms:
+        norm_term = _normalize_for_echo_check(raw_term)
+        if norm_term and norm_term not in seen:
+            seen.add(norm_term)
+            terms.append(norm_term)
+
+    if len(terms) < _MIN_CONTEXT_TERMS_FOR_ECHO:
+        return False
+
+    matched = [term for term in terms if term in norm_text]
+    matched_count = len(matched)
+    if matched_count >= _ECHO_MIN_MATCHED_TERMS and (
+        matched_count / len(terms)
+    ) >= _ECHO_MIN_TERM_RATIO:
+        return True
+
+    if matched_count >= _ECHO_DENSE_MIN_MATCHED_TERMS:
+        covered = [False] * len(norm_text)
+        for term in matched:
+            start = 0
+            tlen = len(term)
+            while True:
+                pos = norm_text.find(term, start)
+                if pos == -1:
+                    break
+                for idx in range(pos, pos + tlen):
+                    covered[idx] = True
+                start = pos + 1
+        if (sum(covered) / len(norm_text)) > _ECHO_DENSE_CHAR_COVERAGE:
+            return True
+
+    norm_ctx = _normalize_for_echo_check(context)
+    if len(norm_text) >= _ECHO_LCS_MIN_CHARS and len(norm_ctx) >= _ECHO_LCS_MIN_CHARS:
+        match = difflib.SequenceMatcher(
+            None, norm_text, norm_ctx, autojunk=False
+        ).find_longest_match(0, len(norm_text), 0, len(norm_ctx))
+        if (
+            match.size >= _ECHO_LCS_MIN_CHARS
+            and (match.size / len(norm_text)) >= _ECHO_LCS_MIN_TEXT_RATIO
+        ):
+            return True
+
+    return False
+
+
+def float_samples_to_wav_bytes(
+    chunks: Sequence[Any],
+    sample_rate: int,
+) -> bytes:
+    """Encode float32 [-1, 1] mono audio chunks into a PCM16 WAV byte payload."""
+    import numpy as np
+
+    if not chunks:
+        return b""
+    audio = np.concatenate(chunks) if len(chunks) > 1 else np.asarray(chunks[0])
+    audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if len(audio) == 0:
+        return b""
+    pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate) or 16000)
+        wf.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
 def transcribe_with_context(
     backend: Any,
     audio_bytes: bytes,
@@ -369,12 +486,100 @@ def transcribe_with_context(
     language: str = "auto",
     context: Optional[str] = None,
 ) -> Any:
-    """Call ``backend.transcribe`` with ``context`` only when supported."""
-    if context and callable_accepts_kwarg(backend.transcribe, "context"):
-        return backend.transcribe(audio_bytes, language=language, context=context)
-    if context:
-        _warn_unsupported_once(backend, "transcribe")
-    return backend.transcribe(audio_bytes, language=language)
+    """Call ``backend.transcribe`` with ``context`` only when supported.
+
+    When a non-empty ``context`` is supplied and the returned text triggers
+    :func:`is_context_echo_leak`, logs a warning and retries once with
+    ``context=""`` so leaked hotword recitations never reach callers.
+    """
+    accepts_context = callable_accepts_kwarg(backend.transcribe, "context")
+    if context is not None and accepts_context:
+        result = backend.transcribe(audio_bytes, language=language, context=context)
+    else:
+        if context:
+            _warn_unsupported_once(backend, "transcribe")
+        result = backend.transcribe(audio_bytes, language=language)
+
+    if context and is_context_echo_leak(getattr(result, "text", "") or "", context):
+        logger.warning(
+            "ASR context echo leak detected; retrying without context "
+            "(backend=%s, language=%s)",
+            getattr(backend, "name", type(backend).__name__),
+            language,
+        )
+        if accepts_context:
+            return backend.transcribe(audio_bytes, language=language, context="")
+        return backend.transcribe(audio_bytes, language=language)
+    return result
+
+
+def recover_stream_context_echo_leak(
+    backend: Any,
+    final_text: str,
+    detected_language: Optional[str],
+    *,
+    context: Optional[str],
+    language: str,
+    audio_chunks: Sequence[Any],
+    sample_rate: int,
+) -> tuple[str, Optional[str]]:
+    """Fallback guard for streaming ASR finals that recite their ``context``.
+
+    If ``final_text`` triggers :func:`is_context_echo_leak` under a non-empty
+    ``context``:
+      1. When buffered utterance audio and ``backend.transcribe`` are available,
+         retries offline once with ``context=""`` and returns the clean text
+         (unless the retry also leaks or raises, in which case ``""`` is
+         returned).
+      2. Otherwise clears ``final_text`` to ``""`` so leaked hotword prompts
+         are never emitted to clients.
+    """
+    if not context or not is_context_echo_leak(final_text or "", context):
+        return final_text, detected_language
+
+    backend_name = getattr(backend, "name", type(backend).__name__)
+    transcribe_fn = getattr(backend, "transcribe", None)
+    if audio_chunks and callable(transcribe_fn):
+        wav_bytes = float_samples_to_wav_bytes(audio_chunks, sample_rate)
+        if wav_bytes:
+            logger.warning(
+                "ASR context echo leak detected; retrying without context "
+                "(backend=%s, language=%s)",
+                backend_name,
+                language,
+            )
+            try:
+                retry_res = transcribe_with_context(
+                    backend, wav_bytes, language=language, context=""
+                )
+                retry_text = getattr(retry_res, "text", "") or ""
+                retry_lang = getattr(retry_res, "language", None) or detected_language
+                if not is_context_echo_leak(retry_text, context):
+                    return retry_text, retry_lang
+                logger.warning(
+                    "ASR context echo leak persisted after retry; clearing final text "
+                    "(backend=%s, language=%s)",
+                    backend_name,
+                    language,
+                )
+                return "", detected_language
+            except Exception as exc:
+                logger.warning(
+                    "ASR context echo leak retry failed (%s); clearing final text "
+                    "(backend=%s, language=%s)",
+                    exc,
+                    backend_name,
+                    language,
+                )
+                return "", detected_language
+
+    logger.warning(
+        "ASR context echo leak detected; clearing leaked final text "
+        "(backend=%s, language=%s)",
+        backend_name,
+        language,
+    )
+    return "", detected_language
 
 
 def create_stream_with_options(

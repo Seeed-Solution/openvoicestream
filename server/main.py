@@ -6109,6 +6109,8 @@ async def _asr_stream_backend(
     from server.core import diarization as _diar_mod_be
     from server.core.asr_context import (
         create_stream_with_options,
+        is_context_echo_leak,
+        recover_stream_context_echo_leak,
         resolve_asr_context,
         resolve_min_single_segment_s,
     )
@@ -6159,6 +6161,40 @@ async def _asr_stream_backend(
     # Per-utterance audio buffer for speaker embedding. Only populated when
     # spk_on; cleared after every finalize / reset (see _augment_final_payload).
     _seg: list = []
+
+    # Bounded per-utterance audio buffer for context echo-leak fallback retry.
+    # Only populated when ``effective_context`` is non-empty (zero overhead
+    # otherwise); cleared on every finalize / reset / config / busy.
+    _ctx_retry_seg: list = []
+    _ctx_retry_samples: int = 0
+    _ctx_retry_max_samples: int = max(16000, int(sample_rate or 16000) * 60)
+
+    def _append_ctx_retry(seg_arr) -> None:
+        nonlocal _ctx_retry_samples
+        if not effective_context or len(seg_arr) == 0:
+            return
+        if _ctx_retry_samples >= _ctx_retry_max_samples:
+            return
+        remaining = _ctx_retry_max_samples - _ctx_retry_samples
+        piece = seg_arr[:remaining] if len(seg_arr) > remaining else seg_arr
+        _ctx_retry_seg.append(piece)
+        _ctx_retry_samples += int(len(piece))
+
+    def _clear_ctx_retry() -> None:
+        nonlocal _ctx_retry_samples
+        _ctx_retry_seg.clear()
+        _ctx_retry_samples = 0
+
+    def _recover_context_echo(text_val: str, lang_val, retry_chunks: list):
+        return recover_stream_context_echo_leak(
+            asr_be,
+            text_val,
+            lang_val,
+            context=effective_context,
+            language=session_language,
+            audio_chunks=retry_chunks,
+            sample_rate=sample_rate,
+        )
 
     # P0b/P1: session-relative timeline. ``_t_samples`` counts every sample fed
     # to the buffer; a segment spans [_t_samples - len(_seg), _t_samples] / sr.
@@ -6250,6 +6286,7 @@ async def _asr_stream_backend(
                     if changed:
                         _rearm_stream("ASR config")
                         _seg.clear()
+                        _clear_ctx_retry()
                         if vad_session is not None:
                             try:
                                 vad_session.reset()
@@ -6269,6 +6306,7 @@ async def _asr_stream_backend(
                 elif cmd.get("command") == "reset":
                     _rearm_stream("ASR reset")
                     _seg.clear()
+                    _clear_ctx_retry()
                     await ws.send_json({
                         "type": "reset",
                         "text": "",
@@ -6290,6 +6328,13 @@ async def _asr_stream_backend(
                                 await _jobs.run(stream.prepare_finalize)
                                 raw_final = await _jobs.run(stream.finalize)
                                 final_text, detected_language = _unpack_finalize_result(raw_final)
+                            if effective_context and is_context_echo_leak(final_text or "", effective_context):
+                                final_text, detected_language = await _jobs.run(
+                                    _recover_context_echo,
+                                    final_text or "",
+                                    detected_language,
+                                    list(_ctx_retry_seg),
+                                )
                     except InferenceQueueFull:
                         # Same cleanup as the VAD rejection path: without it the
                         # rejected audio stays in the stream and in _seg, and
@@ -6299,6 +6344,7 @@ async def _asr_stream_backend(
                         await _send_asr_busy(ws, "end_utterance")
                         _rearm_stream("ASR busy re-arm")
                         _seg.clear()
+                        _clear_ctx_retry()
                         if vad_session is not None:
                             try:
                                 vad_session.reset()
@@ -6319,6 +6365,7 @@ async def _asr_stream_backend(
                         diarizer=_diarizer, seg_start=_st, seg_end=_en,
                     )
                     _seg.clear()
+                    _clear_ctx_retry()
                     await ws.send_json(payload)
                     # Re-arm the stream after finalize() (mirrors the VAD
                     # endpoint path): streams like Qwen3 true-streaming enter
@@ -6357,10 +6404,17 @@ async def _asr_stream_backend(
                     async with _cm:
                         await _jobs.run(stream.prepare_finalize)
                         raw_final = await _jobs.run(stream.finalize)
+                        final_text, detected_language = _unpack_finalize_result(raw_final)
+                        if effective_context and is_context_echo_leak(final_text or "", effective_context):
+                            final_text, detected_language = await _jobs.run(
+                                _recover_context_echo,
+                                final_text or "",
+                                detected_language,
+                                list(_ctx_retry_seg),
+                            )
                 except InferenceQueueFull:
                     await _send_asr_busy(ws, "eos")
                     break
-                final_text, detected_language = _unpack_finalize_result(raw_final)
                 payload = {
                     "type": "final",
                     "text": final_text,
@@ -6375,6 +6429,7 @@ async def _asr_stream_backend(
                     diarizer=_diarizer, seg_start=_st, seg_end=_en,
                 )
                 _seg.clear()
+                _clear_ctx_retry()
                 await ws.send_json(payload)
                 # P1: optional session-end blind-diarization summary (relabel()).
                 if _diarizer is not None:
@@ -6406,6 +6461,7 @@ async def _asr_stream_backend(
                     _seg.append(segment)
                     _t_samples += int(len(segment))
                 if len(segment):
+                    _append_ctx_retry(segment)
                     await asyncio.wrap_future(
                         _submit_asr_tracked(
                             _conn_id, "accept_waveform", stream.accept_waveform,
@@ -6423,6 +6479,14 @@ async def _asr_stream_backend(
                     async with _cm:
                         await _jobs.run(stream.prepare_finalize)
                         raw_final = await _jobs.run(stream.finalize)
+                        final_text, detected_language = _unpack_finalize_result(raw_final)
+                        if effective_context and is_context_echo_leak(final_text or "", effective_context):
+                            final_text, detected_language = await _jobs.run(
+                                _recover_context_echo,
+                                final_text or "",
+                                detected_language,
+                                list(_ctx_retry_seg),
+                            )
                 except InferenceQueueFull:
                     # Backlog full: drop this utterance rather than grow an
                     # unbounded queue. Re-arm the stream exactly as the
@@ -6431,13 +6495,13 @@ async def _asr_stream_backend(
                     await _send_asr_busy(ws, "vad")
                     _rearm_stream("ASR busy re-arm")
                     _seg.clear()
+                    _clear_ctx_retry()
                     if segment_index == len(segments) - 1:
                         try:
                             vad_session.reset()
                         except Exception:
                             logger.debug("VAD reset after busy raised", exc_info=True)
                     continue
-                final_text, detected_language = _unpack_finalize_result(raw_final)
                 try:
                     payload = {
                         "type": "final",
@@ -6464,6 +6528,7 @@ async def _asr_stream_backend(
                 # process_events, so only reset after the final segment.
                 _rearm_stream("ASR VAD endpoint")
                 _seg.clear()
+                _clear_ctx_retry()
                 if segment_index == len(segments) - 1:
                     try:
                         vad_session.reset()
@@ -6477,18 +6542,34 @@ async def _asr_stream_backend(
             partial_text, is_endpoint = stream.get_partial()
             if partial_text:
                 if is_endpoint:
+                    be_detected_language = None
+                    if effective_context and is_context_echo_leak(partial_text, effective_context):
+                        _cm, _jobs = _slot()
+                        try:
+                            async with _cm:
+                                partial_text, be_detected_language = await _jobs.run(
+                                    _recover_context_echo,
+                                    partial_text,
+                                    None,
+                                    list(_ctx_retry_seg),
+                                )
+                        except InferenceQueueFull:
+                            partial_text = ""
                     payload = {
                         "type": "final",
                         "text": partial_text,
                         "is_final": True,
                         "is_stable": True,
                     }
+                    if be_detected_language:
+                        payload["language"] = be_detected_language
                     _st, _en = _seg_window()
                     await _augment_final_payload(
                         payload, partial_text, _seg, punct_on, spk_on, sample_rate,
                         diarizer=_diarizer, seg_start=_st, seg_end=_en,
                     )
                     _seg.clear()
+                    _clear_ctx_retry()
                     await ws.send_json(payload)
                     # Re-arm exactly like the frontend-VAD endpoint path above.
                     # Backends with sticky endpoint results (RK chunk-confirm's
@@ -6503,7 +6584,7 @@ async def _asr_stream_backend(
                         logger.debug(
                             "VAD reset after backend endpoint raised", exc_info=True
                         )
-                else:
+                elif not (effective_context and is_context_echo_leak(partial_text, effective_context)):
                     await ws.send_json({
                         "type": "partial",
                         "text": partial_text,
@@ -7493,6 +7574,7 @@ async def v2v_stream(ws: WebSocket):
         # ── Stage 2: bring up the backends ──────────────────────────────
         asr_be = None
         asr_manager = None  # ASRSessionManager — owns per-utterance lifecycle.
+        _v2v_asr_context = None
         asr_enabled = False
         vad = None
         if asr_language:
@@ -7515,6 +7597,10 @@ async def v2v_stream(ws: WebSocket):
                 ASRSessionManager,
                 ASRSessionUnavailable,
             )
+            _v2v_asr_stream_opts = _v2v_asr_stream_options(
+                cfg, language=asr_language or "auto"
+            )
+            _v2v_asr_context = _v2v_asr_stream_opts.get("context")
             asr_manager = ASRSessionManager(
                 backend=asr_be,
                 language=asr_language,
@@ -7524,9 +7610,7 @@ async def v2v_stream(ws: WebSocket):
                 # legacy path is what the shipped RK/Jetson composes actually
                 # run (no OVS_V2V_ENGINE=voxedge), so ignoring the documented
                 # override here would make it silently dead.
-                stream_options=_v2v_asr_stream_options(
-                    cfg, language=asr_language or "auto"
-                ),
+                stream_options=_v2v_asr_stream_opts,
             )
             asr_enabled = True
             # VAD init runs in executor: silero ONNX first-load takes ~500ms and
@@ -7657,6 +7741,8 @@ async def v2v_stream(ws: WebSocket):
             # populated when spk_on; cleared after each finalize). sample_rate
             # captured here so the finalize closure needn't reach for it.
             "spk_seg": [],
+            "ctx_retry_seg": [],
+            "ctx_retry_samples": 0,
             "sample_rate": sample_rate,
             # P0b/P1: session-cumulative speech-sample counter for diarization
             # timestamps. NOT reset per turn (unlike asr_audio_samples_accepted)
@@ -8151,6 +8237,8 @@ async def v2v_stream(ws: WebSocket):
                                         state["asr_active"] = True
                                         state["asr_active_gen"] = new_gen
                                         state["asr_audio_samples_accepted"] = 0
+                                        state["ctx_retry_seg"] = []
+                                        state["ctx_retry_samples"] = 0
                                         state["asr_turn_started_at"] = loop.time()
                                         state["asr_started_once"] = True
                                         speech_started_now = True
@@ -8171,6 +8259,9 @@ async def v2v_stream(ws: WebSocket):
                                             if spk_on:
                                                 state["spk_seg"].append(pre)
                                                 state["diar_samples"] += int(len(pre))
+                                            if _v2v_asr_context and state["ctx_retry_samples"] < max(16000, int(sample_rate or 16000) * 60):
+                                                state["ctx_retry_seg"].append(pre)
+                                                state["ctx_retry_samples"] += int(len(pre))
                                         state["preroll"] = []
                                         state["preroll_samples"] = 0
                                 elif event == vad_mod.VADSession.SPEECH_END:
@@ -8220,6 +8311,8 @@ async def v2v_stream(ws: WebSocket):
                                 state["asr_active"] = True
                                 state["asr_active_gen"] = new_gen
                                 state["asr_audio_samples_accepted"] = 0
+                                state["ctx_retry_seg"] = []
+                                state["ctx_retry_samples"] = 0
                                 state["asr_turn_started_at"] = loop.time()
                                 state["asr_started_once"] = True
                             if state["asr_active"]:
@@ -8229,6 +8322,9 @@ async def v2v_stream(ws: WebSocket):
                                 if spk_on:
                                     state["spk_seg"].append(samples)
                                     state["diar_samples"] += int(len(samples))
+                                if _v2v_asr_context and state["ctx_retry_samples"] < max(16000, int(sample_rate or 16000) * 60):
+                                    state["ctx_retry_seg"].append(samples)
+                                    state["ctx_retry_samples"] += int(len(samples))
                             # Now safe to flag the endpoint — audio chunk that
                             # carried the speech-end has been delivered to the
                             # stream. asr_out_task will pick this up on the next
@@ -8502,6 +8598,8 @@ async def v2v_stream(ws: WebSocket):
                 state["asr_active"] = True
                 state["asr_active_gen"] = new_gen
                 state["asr_audio_samples_accepted"] = 0
+                state["ctx_retry_seg"] = []
+                state["ctx_retry_samples"] = 0
                 state["asr_turn_started_at"] = loop.time()
                 state["asr_started_once"] = True
                 state["preroll"] = []
@@ -8513,6 +8611,9 @@ async def v2v_stream(ws: WebSocket):
                         async with coord.acquire("asr"):
                             await asr_manager.accept_audio(segment)
                         state["asr_audio_samples_accepted"] += int(len(segment))
+                        if _v2v_asr_context and state["ctx_retry_samples"] < max(16000, int(sample_rate or 16000) * 60):
+                            state["ctx_retry_seg"].append(segment)
+                            state["ctx_retry_samples"] += int(len(segment))
                     index += 1
                 if turn["ended"]:
                     _schedule_asr_prepare("pending_vad_speech_end")
@@ -8655,8 +8756,10 @@ async def v2v_stream(ws: WebSocket):
                         partial, is_endpoint, partial_gen = "", False, 0
                     if partial and partial_gen == asr_manager.current_generation \
                             and partial_gen == state["asr_active_gen"]:
-                        await send_json({"type": v2v_proto.SERVER_ASR_PARTIAL,
-                                         "text": partial, "is_stable": bool(is_endpoint)})
+                        from server.core.asr_context import is_context_echo_leak as _v2v_is_echo
+                        if not (_v2v_asr_context and _v2v_is_echo(partial, _v2v_asr_context)):
+                            await send_json({"type": v2v_proto.SERVER_ASR_PARTIAL,
+                                             "text": partial, "is_stable": bool(is_endpoint)})
     
                 endpoint_reason = state["endpoint_pending"]
                 # Gen-race gate: if endpoint_pending was stamped against a
@@ -8877,6 +8980,34 @@ async def v2v_stream(ws: WebSocket):
                     # Optional, default-off final enrichments. No-op (and no
                     # buffered audio) unless a flag is on, so the default v2v
                     # path is byte-identical. Punctuation rewrites final_text
+                    # Context echo-leak fallback: if an autoregressive ASR model
+                    # recites the injected hotword prompt on mismatched/quiet
+                    # audio, retry offline without context (using buffered audio)
+                    # or clear the leaked final text so garbage is never emitted.
+                    if _v2v_asr_context and final_text:
+                        from server.core.asr_context import (
+                            is_context_echo_leak as _v2v_is_echo,
+                            recover_stream_context_echo_leak as _v2v_recover_echo,
+                        )
+                        if _v2v_is_echo(final_text, _v2v_asr_context):
+                            _retry_chunks = list(state.get("ctx_retry_seg") or state.get("spk_seg") or [])
+                            _retry_sr = int(state.get("sample_rate", sample_rate) or 16000)
+                            async with coord.acquire("asr"):
+                                final_text, detected_language = await loop.run_in_executor(
+                                    _get_asr_executor(),
+                                    lambda: _v2v_recover_echo(
+                                        asr_be,
+                                        final_text,
+                                        detected_language,
+                                        context=_v2v_asr_context,
+                                        language=asr_language or "auto",
+                                        audio_chunks=_retry_chunks,
+                                        sample_rate=_retry_sr,
+                                    ),
+                                )
+                    state["ctx_retry_seg"] = []
+                    state["ctx_retry_samples"] = 0
+
                     # (also improves downstream LLM input); speaker embedding
                     # is computed once from the per-utterance audio buffer and
                     # merged into whichever final_payload is sent below.

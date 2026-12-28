@@ -660,3 +660,307 @@ def test_v2v_asr_stream_options_context_and_auto_isolation(monkeypatch):
         "context": "session_ctx"
     }
     assert _v2v_asr_stream_options({"asr_context": ""}, language="zh") == {}
+
+
+# ── 6. Context Echo-Leak Detection & Deterministic Fallbacks ────────────────
+
+_SAMPLE_HOTWORDS_217 = (
+    "螺母 M4，伺服电机 400W，步进电机 42BYGH，Jetson Orin NX 16G，"
+    "拖链电缆 4x0.75，树莓派 CM4 模组，螺栓 M4x12，深沟球轴承 6204，"
+    "圆锥滚子轴承 30206，直线导轨 HGR15，滚珠丝杠 SFU1605，减速箱 PLF60，"
+    "光电传感器 E3Z，接近开关 LJ12A3，温湿度传感器 SHT30，工业电源 24V 5A，"
+    "继电器模块 8路，网线 Cat6 305m，出库，入库，移库，库存。"
+)
+
+# Real on-device J4012 (18:37:25) echo leak with minor first-term mutation ("螺丝母 M4")
+_REAL_J4012_ECHO_LEAK = (
+    "螺丝母 M4，伺服电机 400W，步进电机 42BYGH，Jetson Orin NX 16G，"
+    "拖链电缆 4x0.75，树莓派 CM4 模组，螺栓 M4x12，深沟球轴承 6204，"
+    "圆锥滚子轴承 30206，直线导轨 HGR15，滚珠丝杠 SFU1605，减速箱 PLF60，"
+    "光电传感器 E3Z，接近开关 LJ12A3，温湿度传感器 SHT30，工业电源 24V 5A，"
+    "继电器模块 8路，网线 Cat6 305m，出库，入库，移库，库存。"
+)
+
+
+def test_is_context_echo_leak_detects_recitation_and_preserves_normal_queries():
+    # 1. Empty inputs and short (<4 terms) hotword lists MUST return False.
+    assert asr_context.is_context_echo_leak("", _SAMPLE_HOTWORDS_217) is False
+    assert asr_context.is_context_echo_leak(_REAL_J4012_ECHO_LEAK, None) is False
+    assert asr_context.is_context_echo_leak(_REAL_J4012_ECHO_LEAK, "") is False
+    short_ctx = "螺母 M4, 伺服电机 400W, 出库"
+    assert asr_context.is_context_echo_leak("螺母 M4 伺服电机 400W 出库", short_ctx) is False
+
+    # 2. Real J4012 217-char recitation leak MUST return True.
+    assert asr_context.is_context_echo_leak(_REAL_J4012_ECHO_LEAK, _SAMPLE_HOTWORDS_217) is True
+
+    # 3. Partial recitation (>=5 terms, >70% char coverage) MUST return True.
+    partial_echo = "伺服电机 400W，步进电机 42BYGH，拖链电缆 4x0.75，树莓派 CM4 模组，螺栓 M4x12"
+    assert asr_context.is_context_echo_leak(partial_echo, _SAMPLE_HOTWORDS_217) is True
+
+    # 4. Contiguous LCS >= 40 chars covering >= 50% of normalized text MUST return True.
+    lcs_echo = (
+        "嗯 拖链电缆 4x0.75 树莓派 CM4 模组 螺栓 M4x12 深沟球轴承 6204 "
+        "圆锥滚子轴承 30206 直线导轨 HGR15"
+    )
+    assert asr_context.is_context_echo_leak(lcs_echo, _SAMPLE_HOTWORDS_217) is True
+
+    # 5. Normal utterances containing 1-3 hotwords MUST NEVER be flagged.
+    for normal in (
+        "查一下螺母M4和伺服电机400W",
+        "帮我出库一个螺栓 M4x12",
+        "Jetson Orin NX 16G 还有多少",
+        "帮我查一下拖链电缆 4x0.75、树莓派 CM4 模组和工业电源 24V 5A的库存情况",
+        "Hello, can you check the status for me?",
+    ):
+        assert asr_context.is_context_echo_leak(normal, _SAMPLE_HOTWORDS_217) is False, normal
+
+
+def test_http_asr_and_v1_asr_retry_without_context_on_echo_leak(monkeypatch, caplog):
+    from server.core import session_limiter
+
+    calls: list[tuple[str, str | None]] = []
+
+    class _LeakingBackend:
+        name = "trt_edgellm"
+        model_id = "qwen3-asr"
+
+        def is_ready(self):
+            return True
+
+        def transcribe(self, audio, language="auto", context=None):
+            calls.append((language, context))
+            if context:
+                return TranscriptionResult(text=_REAL_J4012_ECHO_LEAK, language="Chinese")
+            return TranscriptionResult(text="hello world", language="English")
+
+    client = _install_http_asr_fake(monkeypatch, _LeakingBackend())
+    wav = _make_wav(0.3)
+    try:
+        with caplog.at_level(logging.WARNING, logger="server.core.asr_context"):
+            r1 = client.post(
+                "/asr?language=zh",
+                data={"context": _SAMPLE_HOTWORDS_217},
+                files={"file": ("a.wav", wav, "audio/wav")},
+            )
+        assert r1.status_code == 200
+        assert r1.json()["text"] == "hello world"
+        assert calls == [("zh", _SAMPLE_HOTWORDS_217), ("zh", "")]
+        assert "ASR context echo leak detected; retrying without context" in caplog.text
+
+        calls.clear()
+        r2 = client.post(
+            "/v1/asr?model=qwen3-asr&language=zh",
+            data={"context": _SAMPLE_HOTWORDS_217},
+            files={"file": ("a.wav", wav, "audio/wav")},
+        )
+        assert r2.status_code == 200
+        assert r2.json()["text"] == "hello world"
+        assert calls == [("zh", _SAMPLE_HOTWORDS_217), ("zh", "")]
+    finally:
+        session_limiter._reset_for_tests()
+
+
+def test_asr_segmenter_retries_leaking_segment_without_context():
+    from server.core import asr_segmenter
+
+    seen: list[tuple[str, str | None]] = []
+
+    class _SenseVoiceLeak:
+        name = "sensevoice_trt"
+
+        def transcribe(self, audio_bytes: bytes, language: str = "auto", context: str | None = None):
+            seen.append((language, context))
+            if context and len(seen) == 1:
+                return TranscriptionResult(text=_REAL_J4012_ECHO_LEAK, language="Chinese")
+            return TranscriptionResult(text="clean", language=language)
+
+    long_wav = _make_wav(3.0)
+    res = asr_segmenter.maybe_transcribe_segmented(
+        _SenseVoiceLeak(),
+        long_wav,
+        language="zh",
+        env={
+            "OVS_ASR_AUTO_SEGMENT": "1",
+            "OVS_ASR_MAX_SEGMENT_SECONDS": "1.2",
+            "OVS_ASR_SEGMENT_VAD": "none",
+        },
+        context=_SAMPLE_HOTWORDS_217,
+    )
+    assert res is not None
+    assert "螺丝母" not in res.text
+    assert seen[0] == ("zh", _SAMPLE_HOTWORDS_217)
+    assert seen[1] == ("zh", "")
+
+
+def test_ws_asr_stream_echo_leak_retry_and_clear_fallback_with_slot_safety(monkeypatch, caplog):
+    from server.core import session_limiter
+
+    active_slots = {"count": 0, "max_seen": 0}
+    transcribe_calls: list[tuple[str, str | None, int]] = []
+
+    class _LeakingStream:
+        def __init__(self, leak_text: str):
+            self._leak_text = leak_text
+            self.closed = False
+            active_slots["count"] += 1
+            active_slots["max_seen"] = max(active_slots["max_seen"], active_slots["count"])
+
+        def accept_waveform(self, sr: int, samples: np.ndarray) -> None:
+            pass
+
+        def get_partial(self):
+            return "", False
+
+        def prepare_finalize(self) -> None:
+            pass
+
+        def finalize(self):
+            return self._leak_text, "Chinese"
+
+        def close(self) -> None:
+            if not self.closed:
+                self.closed = True
+                active_slots["count"] -= 1
+
+    class _RetryCapableBackend:
+        name = "trt_edgellm"
+        sample_rate = 16000
+
+        def is_ready(self):
+            return True
+
+        def has_capability(self, cap):
+            return cap in (ASRCapability.STREAMING, ASRCapability.OFFLINE)
+
+        def create_stream(self, language: str = "auto", stream_options: dict | None = None):
+            assert active_slots["count"] == 0, "slot leak: previous stream not closed"
+            return _LeakingStream(_REAL_J4012_ECHO_LEAK)
+
+        def transcribe(self, audio_bytes: bytes, language: str = "auto", context: str | None = None):
+            transcribe_calls.append((language, context, len(audio_bytes)))
+            return TranscriptionResult(text="hello from retry", language="English")
+
+    class _StreamOnlyBackend:
+        name = "stream_only_no_transcribe"
+        sample_rate = 16000
+
+        def is_ready(self):
+            return True
+
+        def has_capability(self, cap):
+            return cap == ASRCapability.STREAMING
+
+        def create_stream(self, language: str = "auto", stream_options: dict | None = None):
+            assert active_slots["count"] == 0, "slot leak: previous stream not closed"
+            return _LeakingStream(_REAL_J4012_ECHO_LEAK)
+
+    # Case 1: Backend supports offline transcribe -> retries with context="" and returns clean text.
+    client = _setup_ws_asr(monkeypatch, _RetryCapableBackend())
+    try:
+        with caplog.at_level(logging.WARNING, logger="server.core.asr_context"):
+            with client.websocket_connect("/asr/stream?language=zh&vad=none") as ws:
+                ws.send_json({"type": "config", "context": _SAMPLE_HOTWORDS_217})
+                assert ws.receive_json()["type"] == "config_ack"
+                ws.send_bytes(_pcm16_bytes(0.25))
+                ws.send_json({"type": "eou"})
+                f1 = ws.receive_json()
+                assert f1["type"] == "final"
+                assert f1["text"] == "hello from retry"
+                assert f1["language"] == "English"
+
+                # Follow-up utterance via EOS b"" also recovers cleanly.
+                ws.send_bytes(_pcm16_bytes(0.25))
+                ws.send_bytes(b"")
+                f2 = ws.receive_json()
+                assert f2["type"] == "final"
+                assert f2["text"] == "hello from retry"
+
+        assert len(transcribe_calls) == 2
+        assert all(lang == "zh" and ctx == "" and nbytes > 44 for lang, ctx, nbytes in transcribe_calls)
+        assert active_slots["max_seen"] == 1
+        assert active_slots["count"] == 0
+        assert "ASR context echo leak detected; retrying without context" in caplog.text
+    finally:
+        session_limiter._reset_for_tests()
+
+    # Case 2: Stream-only backend (no transcribe) -> clears leaked final to "" (never emits hotwords).
+    active_slots["count"] = 0
+    active_slots["max_seen"] = 0
+    client2 = _setup_ws_asr(monkeypatch, _StreamOnlyBackend())
+    try:
+        with caplog.at_level(logging.WARNING, logger="server.core.asr_context"):
+            with client2.websocket_connect("/asr/stream?language=zh&vad=none") as ws:
+                ws.send_json({"type": "config", "context": _SAMPLE_HOTWORDS_217})
+                assert ws.receive_json()["type"] == "config_ack"
+                ws.send_bytes(_pcm16_bytes(0.25))
+                ws.send_bytes(b"")
+                f_cleared = ws.receive_json()
+                assert f_cleared["type"] == "final"
+                assert f_cleared["text"] == ""
+        assert active_slots["max_seen"] == 1
+        assert active_slots["count"] == 0
+        assert "clearing leaked final text" in caplog.text
+    finally:
+        session_limiter._reset_for_tests()
+
+    # Case 3: Normal query containing 2 hotwords MUST NOT trigger retry or clearing.
+    active_slots["count"] = 0
+    transcribe_calls.clear()
+
+    class _NormalSentenceBackend(_RetryCapableBackend):
+        def create_stream(self, language: str = "auto", stream_options: dict | None = None):
+            assert active_slots["count"] == 0
+            return _LeakingStream("查一下螺母M4和伺服电机400W")
+
+    client3 = _setup_ws_asr(monkeypatch, _NormalSentenceBackend())
+    try:
+        with client3.websocket_connect("/asr/stream?language=zh&vad=none") as ws:
+            ws.send_json({"type": "config", "context": _SAMPLE_HOTWORDS_217})
+            assert ws.receive_json()["type"] == "config_ack"
+            ws.send_bytes(_pcm16_bytes(0.25))
+            ws.send_bytes(b"")
+            f_ok = ws.receive_json()
+            assert f_ok["type"] == "final"
+            assert f_ok["text"] == "查一下螺母M4和伺服电机400W"
+        assert transcribe_calls == []
+        assert active_slots["count"] == 0
+    finally:
+        session_limiter._reset_for_tests()
+
+
+def test_recover_stream_context_echo_leak_handles_retry_failure_or_persistent_leak():
+    class _FailingBackend:
+        name = "failing_retry_be"
+
+        def transcribe(self, audio_bytes, language="auto", context=None):
+            raise RuntimeError("retry boom")
+
+    class _PersistentLeakBackend:
+        name = "persistent_leak_be"
+
+        def transcribe(self, audio_bytes, language="auto", context=None):
+            return TranscriptionResult(text=_REAL_J4012_ECHO_LEAK, language="Chinese")
+
+    chunk = np.ones(3200, dtype=np.float32) * 0.1
+    text1, _ = asr_context.recover_stream_context_echo_leak(
+        _FailingBackend(),
+        _REAL_J4012_ECHO_LEAK,
+        "Chinese",
+        context=_SAMPLE_HOTWORDS_217,
+        language="zh",
+        audio_chunks=[chunk],
+        sample_rate=16000,
+    )
+    assert text1 == ""
+
+    text2, _ = asr_context.recover_stream_context_echo_leak(
+        _PersistentLeakBackend(),
+        _REAL_J4012_ECHO_LEAK,
+        "Chinese",
+        context=_SAMPLE_HOTWORDS_217,
+        language="zh",
+        audio_chunks=[chunk],
+        sample_rate=16000,
+    )
+    assert text2 == ""
+
