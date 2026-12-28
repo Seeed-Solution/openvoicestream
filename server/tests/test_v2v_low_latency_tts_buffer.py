@@ -158,3 +158,131 @@ def test_wyoming_and_v2v_buffers_pure_punct_and_max_chars_bounds():
             b3 = cls(language="zh")
             chunks = list(b3.add(long_txt)) + list(b3.flush())
             assert len(chunks[0]) <= 22 and "".join(chunks) == long_txt
+
+
+def test_v2v_engine_low_latency_tts_buffer_options_passthrough(monkeypatch):
+    """_v2v_stream_via_engine resolves OVS_TTS_LOW_LATENCY_* env vars into
+    ConversationEngine(tts_buffer_options=...), including FIRST_CLAUSE=0,
+    custom overrides, invalid/negative fallback, and CHUNKING=0."""
+    import asyncio
+    from voxedge.engine import conversation as vx_conv
+    from voxedge.engine.tts_buffer import LowLatencyTTSBuffer as VoxLowLatencyTTSBuffer
+    from server import main as server_main
+
+    for key in (
+        "OVS_TTS_LOW_LATENCY_CHUNKING",
+        "OVS_TTS_LOW_LATENCY_FIRST_CLAUSE",
+        "OVS_TTS_LOW_LATENCY_CJK_MIN_CHARS",
+        "OVS_TTS_LOW_LATENCY_CJK_TARGET_CHARS",
+        "OVS_TTS_LOW_LATENCY_CJK_MAX_CHARS",
+        "OVS_TTS_LOW_LATENCY_CJK_FIRST_MIN_CHARS",
+        "OVS_TTS_LOW_LATENCY_CJK_FIRST_TARGET_CHARS",
+        "OVS_TTS_LOW_LATENCY_CJK_FIRST_MAX_CHARS",
+        "OVS_TTS_LOW_LATENCY_LATIN_FIRST_MIN_CHARS",
+        "OVS_V2V_SERVER_LOOP",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    captured: list[dict] = []
+    real_validate = vx_conv._validate_tts_buffer_options
+
+    class _FakeEngine:
+        def __init__(self, **kwargs):
+            # Validate against real voxedge strict contract and buffer ctor.
+            opts = kwargs.get("tts_buffer_options")
+            real_validate(opts)
+            if kwargs.get("low_latency_tts") and opts is not None:
+                VoxLowLatencyTTSBuffer(
+                    language=kwargs.get("tts_language"), **opts
+                )
+            captured.append(kwargs)
+
+        async def run(self, transport):
+            return None
+
+    class _FakeWS:
+        async def send_json(self, data):
+            pass
+
+        async def close(self, code=1000):
+            pass
+
+    class _FakeCoord:
+        mode = "concurrent"
+
+    monkeypatch.setattr(vx_conv, "ConversationEngine", _FakeEngine)
+
+    async def _invoke(lang: str):
+        await server_main._v2v_stream_via_engine(
+            _FakeWS(),
+            {},
+            asr_language=None,
+            tts_language=None,
+            tts_language_norm=lang,
+            sample_rate=16000,
+            vad_backend=None,
+            vad_silence_ms=500,
+            multi_utterance=False,
+            coord=_FakeCoord(),
+        )
+
+    # 1. Default CJK: 15/24/40 steady + 6/22/22 first clause
+    asyncio.run(_invoke("zh"))
+    assert captured[-1]["low_latency_tts"] is True
+    assert captured[-1]["tts_buffer_options"] == {
+        "min_chars": 15,
+        "target_chars": 24,
+        "max_chars": 40,
+        "first_clause_enabled": True,
+        "first_min_chars": 6,
+        "first_target_chars": 22,
+        "first_max_chars": 22,
+    }
+
+    # 2. Default Latin: 24/48/80 steady + 12/24/40 first clause
+    asyncio.run(_invoke("en"))
+    assert captured[-1]["tts_buffer_options"] == {
+        "min_chars": 24,
+        "target_chars": 48,
+        "max_chars": 80,
+        "first_clause_enabled": True,
+        "first_min_chars": 12,
+        "first_target_chars": 24,
+        "first_max_chars": 40,
+    }
+
+    # 3. FIRST_CLAUSE=0 disables first-clause split without emitting invalid first_*
+    monkeypatch.setenv("OVS_TTS_LOW_LATENCY_FIRST_CLAUSE", "0")
+    monkeypatch.setenv("OVS_TTS_LOW_LATENCY_CJK_FIRST_MIN_CHARS", "bad")
+    asyncio.run(_invoke("zh"))
+    assert captured[-1]["tts_buffer_options"] == {
+        "min_chars": 15,
+        "target_chars": 24,
+        "max_chars": 40,
+        "first_clause_enabled": False,
+    }
+
+    # 4. Custom + invalid/negative/contradictory env values safely fall back & clamp
+    monkeypatch.setenv("OVS_TTS_LOW_LATENCY_FIRST_CLAUSE", "1")
+    monkeypatch.setenv("OVS_TTS_LOW_LATENCY_CJK_MIN_CHARS", "-5")
+    monkeypatch.setenv("OVS_TTS_LOW_LATENCY_CJK_TARGET_CHARS", "not_int")
+    monkeypatch.setenv("OVS_TTS_LOW_LATENCY_CJK_MAX_CHARS", "10")
+    monkeypatch.setenv("OVS_TTS_LOW_LATENCY_CJK_FIRST_MIN_CHARS", "9")
+    monkeypatch.setenv("OVS_TTS_LOW_LATENCY_CJK_FIRST_TARGET_CHARS", "5")
+    monkeypatch.setenv("OVS_TTS_LOW_LATENCY_CJK_FIRST_MAX_CHARS", "3")
+    asyncio.run(_invoke("zh"))
+    assert captured[-1]["tts_buffer_options"] == {
+        "min_chars": 2,
+        "target_chars": 24,
+        "max_chars": 24,
+        "first_clause_enabled": True,
+        "first_min_chars": 9,
+        "first_target_chars": 9,
+        "first_max_chars": 9,
+    }
+
+    # 5. Master switch off -> low_latency_tts=False and tts_buffer_options=None
+    monkeypatch.setenv("OVS_TTS_LOW_LATENCY_CHUNKING", "0")
+    asyncio.run(_invoke("zh"))
+    assert captured[-1]["low_latency_tts"] is False
+    assert captured[-1]["tts_buffer_options"] is None
