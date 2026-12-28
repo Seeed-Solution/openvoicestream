@@ -615,6 +615,8 @@ def maybe_transcribe_segmented(
     language: str = "auto",
     env: Optional[Mapping[str, str]] = None,
     vad_factory: Optional[Callable[[], object]] = None,
+    *,
+    context: Optional[str] = None,
 ) -> Optional[SegmentedTranscription]:
     """Segment-and-decode ``audio_bytes`` when it is too long for one pass.
 
@@ -671,11 +673,15 @@ def maybe_transcribe_segmented(
         ", ".join(f"{s:.2f}-{e:.2f}s ({e - s:.2f}s)" for s, e in bounds),
     )
 
+    from server.core.asr_context import transcribe_with_context
+
     decoded: List[DecodedSegment] = []
     languages: List[str] = []
     for idx, (start, end) in enumerate(bounds):
         chunk = clip.slice_wav(start, end)
-        result = backend.transcribe(chunk, language=language)
+        result = transcribe_with_context(
+            backend, chunk, language=language, context=context
+        )
         text = getattr(result, "text", "") or ""
         lang = getattr(result, "language", None)
         if lang:

@@ -1508,37 +1508,57 @@ def _coerce_vad_endpoint_ms(raw: "object", *, source: str) -> "int | None":
     return value
 
 
-def _v2v_asr_stream_options(cfg: "dict[str, object]") -> dict:
+def _v2v_asr_stream_options(
+    cfg: "dict[str, object]",
+    *,
+    language: str = "auto",
+) -> dict:
     """Session-scoped ASR stream options from the parsed v2v config.
 
-    Today this is just ``vad_endpoint_silence_ms`` — the backend endpoint
-    threshold for ASR backends that own their own endpoint VAD (RK Qwen3).
-    Without a per-session channel the only lever was the profile, which then
-    stamped the env value back at startup, so a client could not tune it at
-    all (see server/core/rk_profile_contract.py for the measured cost: 400 ms
-    cut a 1.5 s mid-sentence pause into two turns).
-
-    Precedence: the client's session value wins; otherwise the operator default
-    ``OVS_V2V_VAD_ENDPOINT_SILENCE_MS`` applies. The operator variable is
-    deliberately NOT named ``VAD_ENDPOINT_SILENCE_MS``: that key is part of the
-    baked profile and the profile loader re-stamps it at startup, so a compose
-    ``environment:`` entry for it is silently ignored (measured 2026-09-13).
-    The operator default must stay above the client VAD's silence window (the
-    shipped agent uses 600 ms) or the backend wins the endpoint race and cuts
-    utterances in half — see docs/CONFIGURATION.md "Streaming ASR
-    endpointing".
+    Supports:
+      * ``vad_endpoint_silence_ms`` — backend endpoint threshold for ASR
+        backends that own their own endpoint VAD (RK Qwen3 — see
+        docs/CONFIGURATION.md "Streaming ASR endpointing"). Precedence:
+        session config → ``OVS_V2V_VAD_ENDPOINT_SILENCE_MS`` → backend default.
+      * ``asr_context`` (or ``context``) — per-session ASR hotword / prompt
+        bias. Precedence: session config → language-scoped server default
+        (never injected when ``language="auto"``).
     """
+    from server.core.asr_context import (
+        resolve_asr_context,
+        resolve_min_single_segment_s,
+    )
+
+    opts: dict = {}
     explicit = _coerce_vad_endpoint_ms(
         cfg.get("vad_endpoint_silence_ms"), source="session config"
     )
     if explicit is not None:
-        return {"vad_endpoint_silence_ms": explicit}
-    operator = _coerce_vad_endpoint_ms(
-        os.environ.get(_VAD_ENDPOINT_OPERATOR_ENV), source=_VAD_ENDPOINT_OPERATOR_ENV
-    )
-    if operator is not None:
-        return {"vad_endpoint_silence_ms": operator}
-    return {}
+        opts["vad_endpoint_silence_ms"] = explicit
+    else:
+        operator = _coerce_vad_endpoint_ms(
+            os.environ.get(_VAD_ENDPOINT_OPERATOR_ENV), source=_VAD_ENDPOINT_OPERATOR_ENV
+        )
+        if operator is not None:
+            opts["vad_endpoint_silence_ms"] = operator
+
+    explicit_ctx = None
+    if "asr_context" in cfg and cfg.get("asr_context") is not None:
+        explicit_ctx = str(cfg.get("asr_context"))
+    elif "context" in cfg and cfg.get("context") is not None:
+        explicit_ctx = str(cfg.get("context"))
+    try:
+        resolved_ctx = resolve_asr_context(language, explicit_ctx, strict=True)
+    except ValueError as exc:
+        logger.warning("ignoring invalid v2v ASR context: %s", exc)
+        resolved_ctx = None
+    if resolved_ctx:
+        opts["context"] = resolved_ctx
+
+    min_single_seg = resolve_min_single_segment_s()
+    if min_single_seg is not None:
+        opts["min_single_segment_s"] = min_single_seg
+    return opts
 
 
 def _endpoint_detector_conflict(vad_backend: "str | None", asr_be) -> "str | None":
@@ -5343,16 +5363,47 @@ async def tts_clone_stream(
 
 # ── ASR ──────────────────────────────────────────────────────────
 
+def _extract_http_asr_context(request: Request, form_context: Optional[str]) -> Optional[str]:
+    """Extract optional per-request ASR context (Form → Query → Header)."""
+    if form_context is not None:
+        return form_context
+    if "context" in request.query_params:
+        return request.query_params.get("context")
+    header_ctx = request.headers.get("x-ovs-asr-context")
+    if header_ctx is not None:
+        return header_ctx
+    return None
+
+
 @app.post("/asr")
 async def asr(
+    request: Request,
     file: UploadFile = File(...),
     language: str = Query("auto"),
+    context: Optional[str] = Form(None),
     _: None = Depends(_require_api_key),
 ):
+    from server.core.asr_context import resolve_asr_context
     from server.core.session_limiter import acquire_http
+
+    explicit_context = _extract_http_asr_context(request, context)
+    try:
+        resolved_context = resolve_asr_context(
+            language, explicit_context, strict=True
+        )
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": "invalid_request",
+                "message": str(exc),
+                "param": "context",
+            },
+        )
+
     async with acquire_http("/asr"):
         try:
-            return await _asr_impl(file, language)
+            return await _asr_impl(file, language, context=resolved_context)
         except Exception as exc:
             saturated, max_slots = _is_pool_saturated(exc)
             if not saturated:
@@ -5372,10 +5423,15 @@ async def asr(
             )
 
 
-async def _asr_impl(file: UploadFile, language: str):
+async def _asr_impl(
+    file: UploadFile,
+    language: str,
+    *,
+    context: Optional[str] = None,
+):
     audio_bytes = await file.read()
     try:
-        result = await _execute_asr_core(audio_bytes, language)
+        result = await _execute_asr_core(audio_bytes, language, context=context)
     except Exception as exc:
         from server.core.api_execution import BackendNotReadyError
         if isinstance(exc, BackendNotReadyError):
@@ -5392,7 +5448,14 @@ async def _asr_impl(file: UploadFile, language: str):
     }
 
 
-async def _execute_asr_core(audio_bytes: bytes, language: str, *, prepare=None, manager_override=None):
+async def _execute_asr_core(
+    audio_bytes: bytes,
+    language: str,
+    *,
+    prepare=None,
+    manager_override=None,
+    context: Optional[str] = None,
+):
     """Run the shared transport-neutral non-streaming ASR execution core."""
     from server.core.api_execution import execute_asr
     from server.core.coordinator import get_coordinator
@@ -5412,6 +5475,7 @@ async def _execute_asr_core(audio_bytes: bytes, language: str, *, prepare=None, 
         coordinator=get_coordinator(),
         metrics_module=_metrics,
         prepare=prepare,
+        context=context,
     )
 
 
@@ -5430,16 +5494,32 @@ def _v1_active_asr_model(backend: object) -> str:
 
 @app.post("/v1/asr")
 async def v1_asr(
+    request: Request,
     file: UploadFile = File(...),
     model: str = Query(...),
     language: str = Query("auto"),
+    context: Optional[str] = Form(None),
     _: None = Depends(_require_api_key),
 ):
     """Strict native v1 ASR alias with a decoded-byte bounded upload reader."""
     from server.core.api_execution import APIExecutionError, read_bounded_upload
+    from server.core.asr_context import resolve_asr_context
     from server.core.session_limiter import acquire_http
 
     try:
+        explicit_context = _extract_http_asr_context(request, context)
+        try:
+            resolved_context = resolve_asr_context(
+                language, explicit_context, strict=True
+            )
+        except ValueError as exc:
+            raise APIExecutionError(
+                str(exc),
+                status_code=400,
+                code="invalid_request",
+                param="context",
+            ) from exc
+
         async with acquire_http("/v1/asr"):
             manager = _get_asr_manager()
             audio = await read_bounded_upload(
@@ -5463,6 +5543,7 @@ async def v1_asr(
                 language,
                 prepare=_prepare,
                 manager_override=manager,
+                context=resolved_context,
             )
         return {
             "text": result.text,
@@ -5588,6 +5669,7 @@ async def asr_stream(
     punctuate: Optional[str] = None,          # default from OVS_PUNCT
     speaker_embedding: Optional[str] = None,  # default from OVS_SPEAKER_EMB
     diarize: Optional[str] = None,            # default from OVS_DIARIZE
+    context: Optional[str] = None,            # optional per-session hotword bias
 ):
     """Streaming ASR via WebSocket.
 
@@ -5657,6 +5739,29 @@ async def asr_stream(
                 "error": f"invalid sample_rate: {sample_rate!r} (expected 1..192000)",
             })
             await ws.close(code=1008, reason="invalid sample_rate")
+        except Exception:
+            pass
+        reset_request_context(_ws_ctx_tokens)
+        return
+
+    from server.core.asr_context import resolve_asr_context
+    _ws_headers = getattr(ws, "headers", None)
+    explicit_context = (
+        context
+        if context is not None
+        else (_ws_headers.get("x-ovs-asr-context") if _ws_headers is not None else None)
+    )
+    try:
+        resolve_asr_context(language, explicit_context, strict=True)
+    except ValueError as exc:
+        try:
+            await ws.send_json({
+                "type": "error",
+                "error": str(exc),
+                "code": "invalid_request",
+                "param": "context",
+            })
+            await ws.close(code=1008, reason="invalid context")
         except Exception:
             pass
         reset_request_context(_ws_ctx_tokens)
@@ -5757,6 +5862,7 @@ async def asr_stream(
                     ws, asr_be, language, sample_rate, vad_session,
                     punct_on=punct_on, spk_on=spk_on, diarize_on=diarize_on,
                     per_utterance_slot=True, conn_id=_ws_request_id,
+                    context=explicit_context,
                 )
             else:
                 async with get_coordinator().acquire("asr"):
@@ -5764,6 +5870,7 @@ async def asr_stream(
                         ws, asr_be, language, sample_rate, vad_session,
                         punct_on=punct_on, spk_on=spk_on, diarize_on=diarize_on,
                         conn_id=_ws_request_id,
+                        context=explicit_context,
                     )
         else:
             await ws.send_json({"error": "no streaming ASR available"})
@@ -5975,12 +6082,20 @@ async def _asr_stream_backend(
     diarize_on: bool = False,
     per_utterance_slot: bool = False,
     conn_id: str | None = None,
+    context: Optional[str] = None,
 ):
     """Streaming ASR using ASR backend (accumulate-then-transcribe).
 
-    Supports a ``reset`` control command: the client may send a JSON text
-    message ``{"command": "reset"}`` at any time.  This discards the
-    current stream and creates a fresh one without closing the WebSocket.
+    Supports JSON text control commands:
+      * ``{"type": "config", "context": "...", "language": "zh"}`` (or
+        ``{"command": "config", ...}``) updates session-scoped hotword bias
+        and/or language, re-arming the stream cleanly and replying with
+        ``{"type": "config_ack", ...}``. Passing ``"context": ""`` disables
+        server-side language defaults for this session.
+      * ``{"command": "reset"}`` discards the current stream and creates a
+        fresh one without closing the WebSocket.
+      * ``{"command": "end_utterance"}`` / ``{"type": "eou"}`` forces an
+        utterance finalize and re-arms the stream.
 
     When ``spk_on`` is set, raw utterance audio is buffered ("one utterance,
     cleared on each finalize") so a speaker embedding can be computed per final.
@@ -5992,9 +6107,33 @@ async def _asr_stream_backend(
 
     from server.core import asr_inflight
     from server.core import diarization as _diar_mod_be
+    from server.core.asr_context import (
+        create_stream_with_options,
+        resolve_asr_context,
+        resolve_min_single_segment_s,
+    )
     from server.core.asr_infer_gate import InferenceQueueFull
 
     _conn_id = conn_id or f"asr-{id(ws):x}"
+    session_language = language
+    session_explicit_context = context
+    effective_context = resolve_asr_context(session_language, session_explicit_context)
+
+    def _current_stream_options() -> dict:
+        opts: dict = {}
+        if effective_context:
+            opts["context"] = effective_context
+        min_single_seg = resolve_min_single_segment_s()
+        if min_single_seg is not None:
+            opts["min_single_segment_s"] = min_single_seg
+        return opts
+
+    def _open_stream():
+        return create_stream_with_options(
+            asr_be,
+            language=session_language,
+            stream_options=_current_stream_options(),
+        )
 
     # ``per_utterance_slot``: the caller did NOT take the coordinator slot for
     # the connection, so each finalize below must take it (plus the bounded
@@ -6014,7 +6153,7 @@ async def _asr_stream_backend(
             with asr_inflight.track(_conn_id, "close"):
                 _close()
 
-    stream = asr_be.create_stream(language=language)
+    stream = _open_stream()
     logger.info("ASR stream opened (backend=%s)", asr_be.name)
 
     # Per-utterance audio buffer for speaker embedding. Only populated when
@@ -6051,7 +6190,7 @@ async def _asr_stream_backend(
                 _close_stream_tracked(old_stream)
             except Exception:
                 logger.exception("%s: stream close raised", label)
-        stream = asr_be.create_stream(language=language)
+        stream = _open_stream()
 
     try:
         while True:
@@ -6063,7 +6202,71 @@ async def _asr_stream_backend(
                     cmd = _json.loads(msg["text"])
                 except (ValueError, TypeError):
                     continue
-                if cmd.get("command") == "reset":
+                if not isinstance(cmd, dict):
+                    continue
+                if (cmd.get("type") or "").lower() == "config" or cmd.get("command") == "config":
+                    next_language = session_language
+                    if "language" in cmd and cmd["language"] is not None:
+                        if not isinstance(cmd["language"], str) or not cmd["language"].strip():
+                            await ws.send_json({
+                                "type": "error",
+                                "error": "language must be a non-empty string",
+                                "code": "invalid_request",
+                                "param": "language",
+                            })
+                            continue
+                        next_language = cmd["language"].strip()
+                    next_explicit_context = session_explicit_context
+                    if "context" in cmd:
+                        raw_ctx = cmd["context"]
+                        if raw_ctx is not None and not isinstance(raw_ctx, str):
+                            await ws.send_json({
+                                "type": "error",
+                                "error": "context must be a string or null",
+                                "code": "invalid_request",
+                                "param": "context",
+                            })
+                            continue
+                        next_explicit_context = raw_ctx
+                    try:
+                        next_effective_context = resolve_asr_context(
+                            next_language, next_explicit_context, strict=True
+                        )
+                    except ValueError as exc:
+                        await ws.send_json({
+                            "type": "error",
+                            "error": str(exc),
+                            "code": "invalid_request",
+                            "param": "context",
+                        })
+                        continue
+                    changed = (
+                        next_language != session_language
+                        or next_effective_context != effective_context
+                    )
+                    session_language = next_language
+                    session_explicit_context = next_explicit_context
+                    effective_context = next_effective_context
+                    if changed:
+                        _rearm_stream("ASR config")
+                        _seg.clear()
+                        if vad_session is not None:
+                            try:
+                                vad_session.reset()
+                            except Exception:
+                                logger.debug("VAD reset after config raised", exc_info=True)
+                    await ws.send_json({
+                        "type": "config_ack",
+                        "language": session_language,
+                        "context_applied": bool(effective_context),
+                    })
+                    logger.debug(
+                        "ASR stream config updated (backend=%s, language=%s, context_chars=%d)",
+                        asr_be.name,
+                        session_language,
+                        len(effective_context or ""),
+                    )
+                elif cmd.get("command") == "reset":
                     _rearm_stream("ASR reset")
                     _seg.clear()
                     await ws.send_json({
@@ -7268,7 +7471,9 @@ async def v2v_stream(ws: WebSocket):
                     vad_silence_ms=vad_silence_ms,
                     multi_utterance=multi_utterance,
                     coord=coord,
-                    asr_stream_options=_v2v_asr_stream_options(cfg),
+                    asr_stream_options=_v2v_asr_stream_options(
+                        cfg, language=asr_language or "auto"
+                    ),
                 )
             finally:
                 # Same admission/teardown bookkeeping the legacy finally does:
@@ -7319,7 +7524,9 @@ async def v2v_stream(ws: WebSocket):
                 # legacy path is what the shipped RK/Jetson composes actually
                 # run (no OVS_V2V_ENGINE=voxedge), so ignoring the documented
                 # override here would make it silently dead.
-                stream_options=_v2v_asr_stream_options(cfg),
+                stream_options=_v2v_asr_stream_options(
+                    cfg, language=asr_language or "auto"
+                ),
             )
             asr_enabled = True
             # VAD init runs in executor: silero ONNX first-load takes ~500ms and

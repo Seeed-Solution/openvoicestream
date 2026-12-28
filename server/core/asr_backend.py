@@ -144,17 +144,23 @@ class ASRBackend(ABC):
     def preload(self) -> None: ...
 
     @abstractmethod
-    def transcribe(self, audio_bytes: bytes, language: str = "auto") -> TranscriptionResult: ...
+    def transcribe(
+        self,
+        audio_bytes: bytes,
+        language: str = "auto",
+        context: Optional[str] = None,
+    ) -> TranscriptionResult: ...
 
     def create_stream(
         self, language: str = "auto", stream_options: Optional[dict] = None
     ) -> ASRStream:
         """Create a streaming ASR session. Requires STREAMING capability.
 
-        ``stream_options`` is session-scoped and optional; backends that own
-        their own endpoint VAD may consume ``vad_endpoint_silence_ms`` from it
-        (see ``docs/CONFIGURATION.md`` "Streaming ASR endpointing"). Legacy
-        backends ignore the argument.
+        ``stream_options`` is session-scoped and optional; backends may consume
+        keys such as ``vad_endpoint_silence_ms`` (backend-owned endpoint VAD;
+        see ``docs/CONFIGURATION.md`` "Streaming ASR endpointing") or
+        ``context`` (per-session hotword / prompt bias). Legacy backends ignore
+        unsupported keys or omit the argument.
         """
         raise NotImplementedError(f"{self.name} does not support streaming")
 
