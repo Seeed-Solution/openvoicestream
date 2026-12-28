@@ -101,7 +101,10 @@ def _device_signature(device_index: int | str | None) -> tuple[int, str]:
             raise RuntimeError("no suitable physical input device is connected")
     if sd is None:
         raise RuntimeError("sounddevice unavailable")
-    info = sd.query_devices(device_index, kind="input")
+    from .devices import resolve_portaudio_device
+
+    resolved = resolve_portaudio_device(device_index, kind="input", sd_module=sd)
+    info = sd.query_devices(resolved, kind="input")
     return int(info.get("max_input_channels", 0) or 0), str(info.get("name", "") or "")
 
 
@@ -144,7 +147,9 @@ def _match_profile(profiles: list[dict], max_in_ch: int, name: str) -> dict | No
     return None
 
 
-def resolve_mic_profile(device_index: int | None, config_dir: str | None = None) -> MicProfile:
+def resolve_mic_profile(
+    device_index: int | str | None, config_dir: str | None = None
+) -> MicProfile:
     """Pick the mic channel config for the connected input device.
 
     Queries the device's native channel count + name, matches it against
@@ -230,7 +235,7 @@ def _is_auto(value: Any) -> bool:
 
 
 def resolve_mic_setup(
-    device_index: int | None,
+    device_index: int | str | None,
     channels_cfg: Any = "auto",
     channel_select_cfg: Any = None,
     config_dir: str | None = None,

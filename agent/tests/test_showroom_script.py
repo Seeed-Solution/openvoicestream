@@ -58,7 +58,16 @@ exit 0
     unknown = tmp_path / "chip-unknown"
     for d in (j4012, rk3576, rk3588, unknown):
         d.mkdir()
-    (j4012 / "tegra").touch()
+    (j4012 / "tegra").write_text(
+        "# R36 (release), REVISION: 4.3, GCID: 38968081, BOARD: generic, EABI: aarch64\n",
+        encoding="utf-8",
+    )
+    (j4012 / "tegra_r35").write_text(
+        "# R35 (release), REVISION: 5.0, GCID: 35550185, BOARD: t186ref, EABI: aarch64\n",
+        encoding="utf-8",
+    )
+    (j4012 / "nvidia_libs").mkdir()
+    (j4012 / "tensorrt_py").mkdir()
     (j4012 / "model").write_bytes(b"NVIDIA Orin NX Developer Kit\0")
     (rk3576 / "rknpu").touch()
     (rk3576 / "compat").write_bytes(b"rockchip,rk3576\0")
@@ -104,6 +113,8 @@ def test_setup_reachy_defaults_no_reachy_warns_and_preserves_existing(tmp_path: 
         "PROC_NET_TCP6": str(fx["empty_tcp"]),
         "SND_DIR": str(fx["snd"]),
         "TEGRA_RELEASE_PATH": str(fx["j4012"] / "tegra"),
+        "SHOWROOM_J4012_NVIDIA_LIBS_DIR": str(fx["j4012"] / "nvidia_libs"),
+        "SHOWROOM_J4012_TENSORRT_PY_DIR": str(fx["j4012"] / "tensorrt_py"),
         "DEVICE_TREE_MODEL_PATH": str(fx["j4012"] / "model"),
         "DEVICE_TREE_COMPAT_PATH": str(fx["missing"]),
         "CPUINFO_PATH": str(fx["missing"]),
@@ -228,11 +239,18 @@ def test_target_detection_compose_selection_and_down_no_volumes(tmp_path: Path) 
     assert "docker-compose.rk3576.yml" in rk_log
     assert "config -q" in rk_log
 
-    # J4012 uses docker-compose.j4012.yml
+    # J4012 uses docker-compose.j4012.yml (requires JetPack 6.2 / R36 + host libs)
     fx["log"].write_text("", encoding="utf-8")
+    env_j = {
+        **base_env,
+        "SHOWROOM_TEGRA_RELEASE_FILE": str(fx["j4012"] / "tegra"),
+        "SHOWROOM_J4012_NVIDIA_LIBS_DIR": str(fx["j4012"] / "nvidia_libs"),
+        "SHOWROOM_J4012_TENSORRT_PY_DIR": str(fx["j4012"] / "tensorrt_py"),
+        "DEVICE_TREE_MODEL_PATH": str(fx["j4012"] / "model"),
+    }
     j_up = subprocess.run(
         [str(SCRIPT), "up", "--target", "j4012", "--env-file", str(rk_env)],
-        env=env_rk,
+        env=env_j,
         capture_output=True,
         text=True,
         check=False,
@@ -280,3 +298,121 @@ def test_rk3576_speech_healthcheck_override_and_env_ignored() -> None:
     dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
     assert "deploy/" in dockerignore
     assert not any(line.startswith("!deploy/showroom") for line in dockerignore)
+
+
+def test_j4012_jetpack_version_and_host_path_preflight(tmp_path: Path) -> None:
+    fx = _make_fake_env(tmp_path)
+    base_env = {
+        **os.environ,
+        "DOCKER_BIN": str(fx["docker"]),
+        "FAKE_DOCKER_LOG": str(fx["log"]),
+        "PROC_NET_TCP": str(fx["empty_tcp"]),
+        "PROC_NET_TCP6": str(fx["empty_tcp"]),
+        "SND_DIR": str(fx["snd"]),
+        "DEVICE_TREE_MODEL_PATH": str(fx["j4012"] / "model"),
+        "DEVICE_TREE_COMPAT_PATH": str(fx["missing"]),
+        "CPUINFO_PATH": str(fx["missing"]),
+        "RKNPU_PATH": str(fx["missing"]),
+    }
+
+    # 1. JetPack 5 / L4T R35 must be rejected by both setup and up with clear JetPack 6.2 message.
+    env_r35 = {
+        **base_env,
+        "SHOWROOM_TEGRA_RELEASE_FILE": str(fx["j4012"] / "tegra_r35"),
+        "SHOWROOM_J4012_NVIDIA_LIBS_DIR": str(fx["j4012"] / "nvidia_libs"),
+        "SHOWROOM_J4012_TENSORRT_PY_DIR": str(fx["j4012"] / "tensorrt_py"),
+    }
+    r35_env_file = fx["spaced"] / "r35.env"
+    res_r35_setup = subprocess.run(
+        [str(SCRIPT), "setup", "--target", "j4012", "--env-file", str(r35_env_file), "--non-interactive"],
+        env=env_r35,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_r35_setup.returncode != 0
+    assert "JetPack 6.2" in res_r35_setup.stderr
+    assert "R36" in res_r35_setup.stderr
+    assert "R35" in res_r35_setup.stderr
+    assert not r35_env_file.exists()
+
+    # Valid env file for testing `up` rejection on R35.
+    valid_env_file = fx["spaced"] / "valid.env"
+    env_r36_ok = {
+        **base_env,
+        "SHOWROOM_TEGRA_RELEASE_FILE": str(fx["j4012"] / "tegra"),
+        "SHOWROOM_J4012_NVIDIA_LIBS_DIR": str(fx["j4012"] / "nvidia_libs"),
+        "SHOWROOM_J4012_TENSORRT_PY_DIR": str(fx["j4012"] / "tensorrt_py"),
+    }
+    res_r36_setup = subprocess.run(
+        [
+            str(SCRIPT),
+            "setup",
+            "--target",
+            "j4012",
+            "--env-file",
+            str(valid_env_file),
+            "--arm-env",
+            str(fx["arm_env"]),
+            "--reachy",
+            "--non-interactive",
+        ],
+        env=env_r36_ok,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_r36_setup.returncode == 0, res_r36_setup.stderr
+    assert "R36" in res_r36_setup.stdout
+
+    res_r35_up = subprocess.run(
+        [str(SCRIPT), "up", "--target", "j4012", "--env-file", str(valid_env_file)],
+        env=env_r35,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_r35_up.returncode != 0
+    assert "JetPack 6.2" in res_r35_up.stderr
+    assert "R35" in res_r35_up.stderr
+
+    # 2. R36 with missing NVIDIA or TensorRT host paths must also be rejected.
+    env_missing_trt = {
+        **env_r36_ok,
+        "SHOWROOM_J4012_TENSORRT_PY_DIR": str(fx["missing"]),
+    }
+    res_missing_trt = subprocess.run(
+        [str(SCRIPT), "up", "--target", "j4012", "--env-file", str(valid_env_file)],
+        env=env_missing_trt,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_missing_trt.returncode != 0
+    assert "JetPack 6.2" in res_missing_trt.stderr
+    assert str(fx["missing"]) in res_missing_trt.stderr
+
+    env_missing_nv = {
+        **env_r36_ok,
+        "SHOWROOM_J4012_NVIDIA_LIBS_DIR": str(fx["missing"]),
+    }
+    res_missing_nv = subprocess.run(
+        [str(SCRIPT), "setup", "--target", "j4012", "--env-file", str(fx["spaced"] / "missing_nv.env"), "--non-interactive"],
+        env=env_missing_nv,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_missing_nv.returncode != 0
+    assert "JetPack 6.2" in res_missing_nv.stderr
+
+    # 3. R36 + both required paths present succeeds on `up`.
+    res_r36_up = subprocess.run(
+        [str(SCRIPT), "up", "--target", "j4012", "--env-file", str(valid_env_file)],
+        env=env_r36_ok,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_r36_up.returncode == 0, res_r36_up.stderr
+    assert "R36" in res_r36_up.stdout

@@ -59,6 +59,9 @@ class _FakeSD:
                 if device.lower() in item["name"].lower():
                     return item
             raise RuntimeError(f"device not found: {device}")
+        all_devs = [*self.input_devices.values(), *self.output_devices.values()]
+        if isinstance(device, int) and 0 <= device < len(all_devs):
+            return all_devs[device]
         return next(iter(self.input_devices.values()))
 
     def RawInputStream(self, **kwargs):
@@ -308,7 +311,8 @@ async def test_auto_output_unplug_replug_resolves_and_reopens_output_stream(
     audio._ensure_output()
     first = audio._output_stream
     assert first is not None
-    assert fake_sd.output_opens == ["XVF3800"]
+    assert audio.output_device == "auto"
+    assert fake_sd.output_opens == [1]
 
     state["device"] = None
 
@@ -319,11 +323,20 @@ async def test_auto_output_unplug_replug_resolves_and_reopens_output_stream(
     await audio._reopen_streams()
     assert audio._output_stream is None
 
+    # Replug at a shifted PortAudio index (2 instead of 1) to prove AudioIO
+    # re-resolves from the stable name token rather than pinning an old index.
     state["device"] = "XVF3800"
+    fake_sd.input_devices["extra"] = {
+        "name": "Dummy USB Mic",
+        "max_input_channels": 1,
+        "max_output_channels": 0,
+        "default_samplerate": 16000,
+    }
     fake_sd.output_devices["xvf"]["name"] = "reSpeaker XVF3800 Playback"
     audio._ensure_output()
     assert audio._output_stream is not None
-    assert fake_sd.output_opens == ["XVF3800", "XVF3800"]
+    assert audio.output_device == "auto"
+    assert fake_sd.output_opens == [1, 2]
 
 
 def test_base_app_keeps_auto_selector_for_all_shared_apps(monkeypatch):

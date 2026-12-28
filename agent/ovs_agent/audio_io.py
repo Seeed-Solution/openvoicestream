@@ -383,6 +383,10 @@ class AudioIO:
         if sd is None:
             return self.input_sr
 
+        from .audio.devices import resolve_portaudio_device
+
+        device = resolve_portaudio_device(device, kind="input", sd_module=sd)
+
         # 1. Check if requested rate is supported
         try:
             sd.check_input_settings(
@@ -443,17 +447,25 @@ class AudioIO:
         return self.input_sr
 
     def _resolve_input_device(self):
-        if not self._input_device_auto:
-            return self.input_device
-        from .audio.devices import resolve_input_index
+        from .audio.devices import resolve_input_index, resolve_portaudio_device
 
-        resolved = resolve_input_index(
+        if not self._input_device_auto:
+            resolved = resolve_portaudio_device(
+                self.input_device, kind="input", sd_module=sd
+            )
+            self._resolved_input_device = resolved
+            return resolved
+
+        selector = resolve_input_index(
             "auto", wait_s=0.0, require_device=True
         )
-        if resolved is None or str(resolved).strip() == "":
+        if selector is None or (
+            isinstance(selector, str) and selector.strip() == ""
+        ):
             raise AudioDeviceUnavailable(
                 "no suitable physical input device is connected"
             )
+        resolved = resolve_portaudio_device(selector, kind="input", sd_module=sd)
         self._resolved_input_device = resolved
         return resolved
 
@@ -718,8 +730,7 @@ class AudioIO:
             except Exception:  # pragma: no cover
                 pass
             self._input_stream = None
-        if self._input_device_auto:
-            self._resolved_input_device = None
+        self._resolved_input_device = None
 
     # ── playback ────────────────────────────────────────────────────
 
@@ -756,7 +767,7 @@ class AudioIO:
         # Query the device's preferred sample rate. macOS Bluetooth in HFP
         # profile is mono 16k; pushing 24k into it produces silent playback.
         # Use whatever the device wants, and let play() resample to it.
-        device_sr = self._resolve_output_sample_rate()
+        device_sr = self._resolve_output_sample_rate(device)
         if device_sr != self.output_sr:
             logger.info(
                 "output stream sample rate %d -> %d (device-preferred)",
@@ -782,18 +793,29 @@ class AudioIO:
             pass
 
     def _resolve_output_device(self):
+        from .audio.devices import resolve_output_index, resolve_portaudio_device
+
         if not self._output_device_auto:
-            return self.output_device
-        from .audio.devices import resolve_output_index
+            resolved = resolve_portaudio_device(
+                self.output_device, kind="output", sd_module=sd
+            )
+            self._resolved_output_device = resolved
+            return resolved
 
         # Output may safely use the host default when no USB speaker exists;
         # the input selector is the one that must fail closed instead of
         # landing on a HDMI/APE capture alias.
-        resolved = resolve_output_index("auto", wait_s=0.0)
-        self._resolved_output_device = resolved or None
-        return self._resolved_output_device
+        selector = resolve_output_index("auto", wait_s=0.0)
+        if selector is None or (
+            isinstance(selector, str) and selector.strip() == ""
+        ):
+            self._resolved_output_device = None
+            return None
+        resolved = resolve_portaudio_device(selector, kind="output", sd_module=sd)
+        self._resolved_output_device = resolved
+        return resolved
 
-    def _resolve_output_sample_rate(self) -> int:
+    def _resolve_output_sample_rate(self, device=None) -> int:
         """Pick a sample rate the current default output device accepts.
 
         macOS Bluetooth in HFP/SCO profile only supports its native rate
@@ -803,12 +825,18 @@ class AudioIO:
         the query fails.
         """
         try:
-            device = (
-                self._resolved_output_device
-                if self._output_device_auto
-                else self.output_device
-            )
+            from .audio.devices import resolve_portaudio_device
+
+            if device is None:
+                device = (
+                    self._resolved_output_device
+                    if self._resolved_output_device is not None
+                    else (None if self._output_device_auto else self.output_device)
+                )
             if device is not None:
+                device = resolve_portaudio_device(
+                    device, kind="output", sd_module=sd
+                )
                 info = sd.query_devices(device, kind="output")
             else:
                 info = sd.query_devices(kind="output")

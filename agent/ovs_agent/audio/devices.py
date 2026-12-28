@@ -370,6 +370,86 @@ def _resolve(
     return ""
 
 
+def resolve_portaudio_device(
+    device: "int | str | None",
+    *,
+    kind: str,
+    sd_module=None,
+) -> "int | str | None":
+    """Deterministically resolve a PortAudio string device name to an int index.
+
+    ``sounddevice.query_devices(str, kind=...)`` splits the query on whitespace
+    and requires every word to appear anywhere in the device name. On USB
+    Reachy Mini Lite, PortAudio exposes both:
+      - ``[0] Reachy Mini Camera: USB Audio (hw:0,0)`` (2 in, 0 out)
+      - ``[25] Reachy Mini Audio: USB Audio (hw:3,0)`` (2 in, 2 out)
+    so ``"Reachy Mini Audio"`` matches both devices via word-splitting and
+    raises ``ValueError: Multiple input devices found``.
+
+    For string selectors, inspect the live PortAudio device list (filtered to
+    devices supporting ``kind``):
+      1. Unique case-insensitive exact name match -> return ``int`` index.
+      2. Unique case-insensitive contiguous substring match -> return ``int``
+         index (``"Reachy Mini Audio"`` matches only ``[25]``).
+      3. Zero or multiple contiguous matches (or PortAudio query error) ->
+         return ``device`` unchanged so ``sounddevice`` retains its original
+         error/fallback semantics without silently guessing.
+    """
+    if kind not in ("input", "output"):
+        raise ValueError(f"unsupported audio device kind: {kind!r}")
+    if device is None or isinstance(device, bool) or isinstance(device, int):
+        return device
+    query = str(device).strip()
+    if not query:
+        return device
+    if _is_numeric(query):
+        return int(query)
+
+    if sd_module is None:
+        try:
+            import sounddevice as sd_module
+        except Exception:
+            return device
+
+    try:
+        raw_devices = sd_module.query_devices()
+    except Exception:
+        return device
+
+    if isinstance(raw_devices, dict):
+        return device
+
+    ch_key = "max_input_channels" if kind == "input" else "max_output_channels"
+    query_lower = query.lower()
+    exact_matches: list[int] = []
+    substring_matches: list[int] = []
+
+    for index, info in enumerate(raw_devices):
+        try:
+            channels = int(info.get(ch_key, 0) or 0)
+            name = str(info.get("name", "") or "")
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if channels <= 0:
+            continue
+        dev_idx = info.get("index", index)
+        try:
+            dev_idx = int(dev_idx)
+        except (TypeError, ValueError):
+            dev_idx = index
+        name_lower = name.lower()
+        if name_lower == query_lower:
+            exact_matches.append(dev_idx)
+        if query_lower in name_lower:
+            substring_matches.append(dev_idx)
+
+    if len(exact_matches) == 1:
+        return exact_matches[0]
+    if len(substring_matches) == 1:
+        return substring_matches[0]
+    return device
+
+
 def resolve_input_index(
     value: "str | int | None", *, wait_s: float | None = None,
     require_device: bool = False,

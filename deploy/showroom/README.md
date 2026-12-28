@@ -38,12 +38,17 @@
 
 ## 2. 首场从零启动步骤（J4012 + B2 + 仅动作模式，严格按顺序执行）
 
-### 第 1 步：硬件接线、清场与宿主机声卡初查（上电前）
+### 第 1 步：硬件接线、清场、系统版本与宿主机声卡初查（上电前）
 
 1. **物理急停就位**：独立硬件急停开关接在机械臂 24 V 供电回路且触手可及；清空机械臂下方与运动包络内的所有杂物（断 24 V 时重力关节下坠，回零与过渡段无碰撞检测）。
-2. **连接机械臂从臂**：USB 串口接入 J4012，记录稳定路径 `/dev/serial/by-id/...`（不要用会漂移的 `/dev/ttyUSB*`）。
-3. **连接有线 Reachy Mini**：USB 接入 J4012，确认 USB 权限 udev 规则（`1a86:55d3` 与 `38fb:1001`，见官方 `pollen-robotics/reachy_mini` `docs/source/SDK/installation.md`）。
-4. **在宿主机列出声卡**（接法一找 `Reachy Mini Audio`；接法二先接好独立 USB 麦克风与扬声器）：
+2. **确认 J4012 系统版本（JetPack 6.2 / L4T R36）**：
+   ```bash
+   head -n 1 /etc/nv_tegra_release
+   ```
+   输出必须包含 **`R36`**（JetPack 6.2），且宿主机存在 `/usr/lib/aarch64-linux-gnu/nvidia` 与 `/usr/lib/python3.10/dist-packages/tensorrt`；JetPack 5（`R35`）无法运行 `docker-compose.j4012.yml` 中的 JP 6.2 / TensorRT 10.3 GPU 语音镜像（`deploy/showroom/showroom.sh setup` / `up` 会自动预检并在非 `R36` 或缺路径时直接报错拦截）。
+3. **连接机械臂从臂**：USB 串口接入 J4012，记录稳定路径 `/dev/serial/by-id/...`（不要用会漂移的 `/dev/ttyUSB*`）。
+4. **连接有线 Reachy Mini**：USB 接入 J4012，确认 USB 权限 udev 规则（`1a86:55d3` 与 `38fb:1001`，见官方 `pollen-robotics/reachy_mini` `docs/source/SDK/installation.md`）；若以非 root 或 `systemd --user` 运行 `reachy-mini-daemon`，须确认运行用户已加入 `dialout` 组或已配置对应串口 `udev` 规则。
+5. **在宿主机列出声卡**（接法一找 `Reachy Mini Audio`；接法二先接好独立 USB 麦克风与扬声器）：
    ```bash
    arecord -l
    aplay -l
@@ -72,7 +77,7 @@ cp deploy/showroom/.env.example deploy/showroom/.env
 - `OVS_AUTO_DOWNLOAD_ARTIFACTS=1`（**首次启动必须联网**以填充全新 `showroom-speech-models` 卷；离线预置见第 6 步）
 - `SLEEP_TIMEOUT_S=90`（建议设 `90`–`120` 秒，须长于最长动作总时长；详见 §6 安全须知）
 - `ARM_AZIMUTH_DEG=<Reachy 看向机械臂的方位角，度；正左负右：正值为 Reachy 左侧/逆时针，负值为 Reachy 右侧/顺时针，0 为正前方>`
-- `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE`：先按第 1 步记下设备名填入，待第 3 步构建完成后可在容器内用 `sounddevice` 进一步核实并固定。**格式注意**：设备名含空格或括号时**务必加双引号**（接法一两项都填 `"Reachy Mini Audio"`；接法二如 `XVF3800`），否则第 7 步执行 `source deploy/showroom/.env` 会因 bash 语法报错。
+- `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE`：先按第 1 步记下设备名填入，待第 3 步构建完成后可在容器内用 `sounddevice` 进一步核实并固定。**格式注意**：设备名含空格或括号时**务必加双引号**（接法一两项都填 `"Reachy Mini Audio"`，当前版本已按连续子串无歧义匹配；若现场仍跑旧镜像则用 `"Reachy Mini Audio:"` 避开摄像头声卡；接法二如 `XVF3800`），否则第 7 步执行 `source deploy/showroom/.env` 会因 bash 语法报错。
 
 ### 第 3 步：在 J4012 上本地构建 `director` 镜像并核实 PortAudio 声卡名
 
@@ -116,10 +121,10 @@ docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/sho
 
 ### 第 5 步：启动宿主机有线 `reachy-mini-daemon`（`:8000`）并唤醒电机（启动 `director` 前必做）
 
-1. **固定 Reachy 串口并在单独终端前台运行（避免误打开其它机械臂串口）**：启动前拔掉无关的 CH343 串口设备，确认 Reachy 的稳定串口路径 `/dev/serial/by-id/<reachy>`，并显式传入 `--serialport`（**不要依赖默认 `auto`**，默认会按 `1a86:55d3` 自动扫描，可能误打开其它 CH343 机械臂串口；接法一**必须加 `--no-media`**，接法二不加；并确认 `:8000` 未被占用）。**注意：`reachy-mini-daemon` 默认在前台阻塞运行，请保持该终端打开（或使用 `tmux`/systemd 托管），以下第 2、3 小步的 `curl` 命令请在另一个新终端执行**：
+1. **固定 Reachy 串口并在单独终端前台运行（避免误打开其它机械臂串口）**：启动前拔掉无关的 CH343 串口设备，确认 Reachy 的稳定串口路径 `/dev/serial/by-id/<reachy>`，并显式传入 `--serialport`（**不要依赖默认 `auto`**，默认会按 `1a86:55d3` 自动扫描，可能误打开其它 CH343 机械臂串口；接法一**必须加 `--no-media`**，接法二不加；建议同时加 **`--no-nfc`** 避免无 NFC 配件时报错；非 root / `systemd --user` 运行须先赋予串口权限，即加入 `dialout` 组或配置 `udev` 规则；并确认 `:8000` 未被占用）。**注意：`reachy-mini-daemon` 默认在前台阻塞运行，请保持该终端打开（或使用 `tmux`/systemd 托管），以下第 2、3 小步的 `curl` 命令请在另一个新终端执行**：
    ```bash
    # 接法一（用 Reachy 自带声卡）；接法二去掉 --no-media
-   reachy-mini-daemon --serialport /dev/serial/by-id/<reachy> --no-media
+   reachy-mini-daemon --serialport /dev/serial/by-id/<reachy> --no-media --no-nfc
    ```
 2. **按官方顺序确认运行并唤醒电机**：
    1. 轮询 `GET /api/daemon/status` 直到 `"state": "running"`：
@@ -268,3 +273,14 @@ RK3576 档不改动原 `deploy/docker-compose.rk.yml`，通过多文件覆盖组
 - 切断 24 V 时重力关节会下坠；回零和过渡路径是关节空间直接插值、无碰撞检测，触发前必须人工清场。
 - 停止后机械臂**带力矩就地保持当前姿态，不会自动回零**（下次触发自动先回零）。
 - **真机未验证**：门禁 **D1–D5**（D5 仅 RK3576）尚未在真机执行，正式布展前必须逐项验证。
+
+---
+
+## 7. 常见故障排查
+
+| 现象 | 原因与处理 |
+|---|---|
+| `showroom.sh setup` / `up` 报 `unsupported Jetson L4T release` 或缺 NVIDIA/TensorRT 路径 | J4012 GPU 语音镜像要求 **JetPack 6.2（L4T R36）** 及 `/usr/lib/aarch64-linux-gnu/nvidia`、`/usr/lib/python3.10/dist-packages/tensorrt`；执行 `head -n 1 /etc/nv_tegra_release` 确认是否为 `R36`，若为 `R35`（JetPack 5）须先重刷 JetPack 6.2。 |
+| `ValueError: Multiple input devices found for 'Reachy Mini Audio'` 或反复 `mic 'Reachy Mini Audio' still absent` | USB Reachy Mini Lite 在 PortAudio 中同时暴露 `Reachy Mini Camera: USB Audio` 与 `Reachy Mini Audio: USB Audio`，旧版 `sounddevice` 按空格分词会同时命中两张卡。当前代码已改为优先按完整名称 / 连续子串匹配，重新构建 `director` 镜像后 `"Reachy Mini Audio"` 即可无歧义匹配；若现场临时仍使用旧镜像，可在 `.env` 中改填带尾部冒号的 `"Reachy Mini Audio:"` 规避碰撞。 |
+| `reachy-mini-daemon` 启动报串口权限拒绝或 NFC 相关报错 | 非 root / `systemd --user` 运行须确认用户已加入 `dialout` 组或已安装串口 `udev` 规则；无 NFC 配件时在启动命令中加 `--no-nfc`。 |
+| 声卡报 `Device or resource busy` | 用 Reachy 自带声卡（接法一）时，确认 `reachy-mini-daemon` 已加 `--no-media`，且宿主机 `audio` 组 GID 与 compose 中 `group_add` 一致。 |

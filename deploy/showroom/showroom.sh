@@ -18,7 +18,9 @@ MIN_COMPOSE_VERSION="2.20.0"
 
 # Testable / overridable environment hooks.
 DOCKER_BIN="${DOCKER_BIN:-docker}"
-TEGRA_RELEASE_PATH="${TEGRA_RELEASE_PATH:-/etc/nv_tegra_release}"
+TEGRA_RELEASE_PATH="${SHOWROOM_TEGRA_RELEASE_FILE:-${TEGRA_RELEASE_PATH:-/etc/nv_tegra_release}}"
+J4012_NVIDIA_LIBS_DIR="${SHOWROOM_J4012_NVIDIA_LIBS_DIR:-${J4012_NVIDIA_LIBS_DIR:-/usr/lib/aarch64-linux-gnu/nvidia}}"
+J4012_TENSORRT_PY_DIR="${SHOWROOM_J4012_TENSORRT_PY_DIR:-${J4012_TENSORRT_PY_DIR:-/usr/lib/python3.10/dist-packages/tensorrt}}"
 DEVICE_TREE_MODEL_PATH="${DEVICE_TREE_MODEL_PATH:-/proc/device-tree/model}"
 DEVICE_TREE_COMPAT_PATH="${DEVICE_TREE_COMPAT_PATH:-/proc/device-tree/compatible}"
 CPUINFO_PATH="${CPUINFO_PATH:-/proc/cpuinfo}"
@@ -235,6 +237,29 @@ check_arch() {
   esac
 }
 
+check_j4012_jetpack_prereqs() {
+  if [[ ! -r "${TEGRA_RELEASE_PATH}" ]]; then
+    die "J4012 GPU speech image requires JetPack 6.2 (L4T R36), but ${TEGRA_RELEASE_PATH} was not found or is not readable"
+  fi
+  local first_line="" l4t_major=""
+  first_line="$(head -n 1 "${TEGRA_RELEASE_PATH}" 2>/dev/null || true)"
+  first_line="$(trim_cr "${first_line}")"
+  if [[ "${first_line}" =~ R([0-9]+) ]]; then
+    l4t_major="${BASH_REMATCH[1]}"
+  fi
+  if [[ "${l4t_major}" != "36" ]]; then
+    die "unsupported Jetson L4T release (${first_line:-empty}); J4012 GPU speech image requires JetPack 6.2 (L4T R36)"
+  fi
+
+  local -a missing_paths=()
+  [[ -d "${J4012_NVIDIA_LIBS_DIR}" ]] || missing_paths+=("${J4012_NVIDIA_LIBS_DIR}")
+  [[ -d "${J4012_TENSORRT_PY_DIR}" ]] || missing_paths+=("${J4012_TENSORRT_PY_DIR}")
+  if (( ${#missing_paths[@]} > 0 )); then
+    die "J4012 GPU speech image requires JetPack 6.2 (L4T R36), but required host path(s) are missing: ${missing_paths[*]}"
+  fi
+  info "J4012 JetPack/L4T verified (R36): ${first_line}"
+}
+
 check_target_prereqs() {
   local target="$1" env_file="$2"
   if [[ -d "${SND_DIR}" ]]; then
@@ -278,6 +303,9 @@ cmd_setup() {
   check_docker_compose
   check_arch
   info "target board: ${target}"
+  if [[ "${target}" == "j4012" ]]; then
+    check_j4012_jetpack_prereqs
+  fi
 
   local port_name
   for port_name in 8621 18000; do
@@ -402,6 +430,9 @@ cmd_setup() {
   umask "${prev_umask}"
 
   chmod 600 "${env_file}"
+  if [[ "${target}" == "j4012" ]]; then
+    check_j4012_jetpack_prereqs
+  fi
   check_target_prereqs "${target}" "${env_file}"
 
   if (( existing == 1 && ${#added[@]} == 0 )); then
@@ -435,6 +466,9 @@ cmd_up() {
   [[ -n "${trig_tok}" && "${trig_tok}" != replace-with-* ]] \
     || die "REBOT_TRIGGER_TOKEN is missing or still a placeholder in ${env_file}"
 
+  if [[ "${target}" == "j4012" ]]; then
+    check_j4012_jetpack_prereqs
+  fi
   check_target_prereqs "${target}" "${env_file}"
   check_reachy_hint "${env_file}"
 
