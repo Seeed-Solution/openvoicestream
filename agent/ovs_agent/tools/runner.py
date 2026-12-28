@@ -232,8 +232,14 @@ async def stream_with_tools(
     messages_offset = max(0, len(messages) - rollback_anchor)
 
     # Wrap the backend so the driver's ``llm.stream_events(...)`` works
-    # even for legacy ``stream``-only test backends.
-    llm_for_driver = _ShimLLM(llm)
+    # even for legacy ``stream``-only test backends, and enforce per-token
+    # timeouts in-task (avoiding Python 3.10 asyncio.wait_for child Tasks).
+    llm_for_driver = _ShimLLM(
+        llm,
+        first_token_timeout_s=first_token_timeout_s,
+        idle_timeout_s=idle_timeout_s,
+        on_timeout=on_timeout,
+    )
 
     base_kwargs: dict[str, Any] = dict(llm_kwargs or {})
     base_kwargs["session"] = session
@@ -280,6 +286,9 @@ async def stream_with_tools(
         )
 
     try:
+        # ``_ShimLLM`` enforces ``first_token_timeout_s`` / ``idle_timeout_s``
+        # in the current task so Python 3.10 cancellation does not hit
+        # ``asyncio.wait_for``'s child-Task exception-drop bug (bpo-32751).
         final = await run_turn(
             llm=llm_for_driver,
             registry=_AgentRegistryAdapter(registry),
@@ -300,9 +309,9 @@ async def stream_with_tools(
                 _wrap_tool_completed(on_tool_completed)
                 if on_tool_completed is not None else None
             ),
-            first_token_timeout_s=first_token_timeout_s,
-            idle_timeout_s=idle_timeout_s,
-            on_timeout=on_timeout,
+            first_token_timeout_s=None,
+            idle_timeout_s=None,
+            on_timeout=None,
             reraise_errors=True,
             record_template_text=True,
             completion_text_cb=(
@@ -363,16 +372,133 @@ def _wrap_completion_text(cb: "ToolCompletionTextCB") -> "ToolCompletionTextCB":
     return _fn
 
 
+async def _await_with_timeout(awaitable: Awaitable[Any], timeout: float) -> Any:
+    """Await ``awaitable`` with a timeout inside the current task (no child Task).
+
+    Python >=3.11 delegates to ``asyncio.timeout``. On Python 3.10,
+    ``asyncio.wait_for`` wraps the coroutine in a child ``Task`` and drops any
+    non-cancel exception it raises when the outer task is cancelled (CPython
+    bpo-32751), triggering ``Task exception was never retrieved`` and masking
+    business exceptions during shielded stream cleanup.
+    """
+    if hasattr(asyncio, "timeout"):
+        async with asyncio.timeout(timeout):
+            return await awaitable
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    expired = False
+
+    def _on_expire() -> None:
+        nonlocal expired
+        expired = True
+        if task is not None and not task.done():
+            task.cancel()
+
+    handle = loop.call_later(max(0.0, float(timeout)), _on_expire)
+    try:
+        return await awaitable
+    except asyncio.CancelledError:
+        if expired:
+            raise asyncio.TimeoutError from None
+        raise
+    finally:
+        handle.cancel()
+
+
 class _ShimLLM:
-    """Wrap a backend so ``stream_events`` always exists.
+    """Wrap a backend so ``stream_events`` always exists and per-token
+    timeouts run inside the current task (safe under Python 3.10 cancellation).
 
     The driver only calls ``stream_events(messages, tools=..., **params)``.
     Legacy/test backends that implement only ``stream`` (text deltas as
     ``str``) get adapted here (mirrors the old ``_open_stream`` helper)."""
 
-    def __init__(self, llm: Any):
+    def __init__(
+        self,
+        llm: Any,
+        *,
+        first_token_timeout_s: float | None = None,
+        idle_timeout_s: float | None = None,
+        on_timeout: Callable[[str, float, str], BaseException] | None = None,
+    ):
         self._llm = llm
+        self._first_token_timeout_s = first_token_timeout_s
+        self._idle_timeout_s = idle_timeout_s
+        self._on_timeout = on_timeout
 
     def stream_events(self, messages: list[dict[str, Any]], **kwargs: Any):
-        return _open_stream(self._llm, messages, kwargs)
+        stream = _open_stream(self._llm, messages, kwargs)
+        if self._first_token_timeout_s is None and self._idle_timeout_s is None:
+            return stream
+        return self._watch_stream(stream)
+
+    async def _watch_stream(self, stream: Any):
+        received_payload = False
+        text_chunks: list[str] = []
+        it = stream.__aiter__()
+        closed = False
+
+        async def _close_stream() -> None:
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            aclose = getattr(stream, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:  # pragma: no cover - best effort
+                    logger.debug(
+                        "stream aclose during timeout/cleanup failed",
+                        exc_info=True,
+                    )
+
+        try:
+            while True:
+                use_first = (
+                    self._first_token_timeout_s is not None
+                    and not received_payload
+                )
+                use_idle = (
+                    self._idle_timeout_s is not None and received_payload
+                )
+                try:
+                    if use_first:
+                        ev = await _await_with_timeout(
+                            it.__anext__(), self._first_token_timeout_s
+                        )
+                    elif use_idle:
+                        ev = await _await_with_timeout(
+                            it.__anext__(), self._idle_timeout_s
+                        )
+                    else:
+                        ev = await it.__anext__()
+                except StopAsyncIteration:
+                    return
+                except asyncio.TimeoutError:
+                    kind = (
+                        "first_token" if not received_payload
+                        else "stream_idle"
+                    )
+                    t_used = (
+                        float(self._first_token_timeout_s)
+                        if not received_payload
+                        else float(self._idle_timeout_s)
+                    )
+                    await _close_stream()
+                    if self._on_timeout is not None:
+                        raise self._on_timeout(
+                            kind, t_used, "".join(text_chunks)
+                        )
+                    raise asyncio.TimeoutError(
+                        f"LLM {kind} timeout after {t_used:.1f}s"
+                    )
+                if ev.kind == "text" and ev.text:
+                    received_payload = True
+                    text_chunks.append(ev.text)
+                elif ev.kind == "tool_call_delta":
+                    received_payload = True
+                yield ev
+        finally:
+            await _close_stream()
 

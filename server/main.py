@@ -1427,23 +1427,15 @@ _HEALTH_DEPRECATION_HEADERS = {
 
 
 def _env_truthy(value: "str | None") -> bool:
-    """Truthy check for an env-flag value, tolerant of ``--env-file`` quoting.
+    """Truthy check for an env-flag value, tolerant of ``--env-file`` quoting."""
+    from server.core.env_helpers import truthy
+    return truthy(value)
 
-    Production injects flags via ``--env-file`` whose values can carry literal
-    quotes, so ``FLAG="1"`` arrives in ``os.environ`` as the 3-char string
-    ``"1"``. A plain ``.strip().lower()`` leaves the quotes in place, so a
-    quoted truthy value silently reads as False — exactly the 2026-05-31
-    server-loop activation bug (agent-side fix in
-    ``ovs_agent/config.py``). Strip a single matched outer quote
-    pair (after whitespace) before comparing; the ``1``/``true`` semantics are
-    unchanged for unquoted values.
-    """
-    if value is None:
-        return False
-    v = value.strip()
-    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("\"", "'"):
-        v = v[1:-1].strip()
-    return v.lower() in ("1", "true", "yes", "on")
+
+def _low_latency_tts_enabled() -> bool:
+    """Whether ``OVS_TTS_LOW_LATENCY_CHUNKING`` is enabled (default True)."""
+    from server.core.env_helpers import truthy
+    return truthy(os.environ.get("OVS_TTS_LOW_LATENCY_CHUNKING"), default=True)
 
 
 def _metrics_requires_key() -> bool:
@@ -6026,6 +6018,16 @@ async def _asr_stream_backend(
     _asr_close_reason: str | None = None
     connection_failed = False
 
+    def _rearm_stream(label: str) -> None:
+        nonlocal stream
+        old_stream, stream = stream, None
+        if old_stream is not None:
+            try:
+                _close_stream_tracked(old_stream)
+            except Exception:
+                logger.exception("%s: stream close raised", label)
+        stream = asr_be.create_stream(language=language)
+
     try:
         while True:
             msg = await ws.receive()
@@ -6037,13 +6039,7 @@ async def _asr_stream_backend(
                 except (ValueError, TypeError):
                     continue
                 if cmd.get("command") == "reset":
-                    # Release per-stream GPU resources from the old stream
-                    # before swapping (no-op for backends without close()).
-                    try:
-                        _close_stream_tracked(stream)
-                    except Exception:
-                        logger.exception("ASR reset: old stream close raised")
-                    stream = asr_be.create_stream(language=language)
+                    _rearm_stream("ASR reset")
                     _seg.clear()
                     await ws.send_json({
                         "type": "reset",
@@ -6073,11 +6069,7 @@ async def _asr_stream_backend(
                         # together (and the buffer would keep growing under
                         # sustained overload).
                         await _send_asr_busy(ws, "end_utterance")
-                        try:
-                            _close_stream_tracked(stream)
-                        except Exception:
-                            logger.exception("ASR busy re-arm: stream close raised")
-                        stream = asr_be.create_stream(language=language)
+                        _rearm_stream("ASR busy re-arm")
                         _seg.clear()
                         if vad_session is not None:
                             try:
@@ -6100,6 +6092,17 @@ async def _asr_stream_backend(
                     )
                     _seg.clear()
                     await ws.send_json(payload)
+                    # Re-arm the stream after finalize() (mirrors the VAD
+                    # endpoint path): streams like Qwen3 true-streaming enter
+                    # terminal finalized state after finalize() and silently
+                    # drop subsequent audio if reused.
+                    if force_endpoint is None:
+                        _rearm_stream("ASR manual EOU")
+                    if vad_session is not None:
+                        try:
+                            vad_session.reset()
+                        except Exception:
+                            logger.debug("VAD reset after manual EOU raised", exc_info=True)
                     logger.debug("ASR utterance endpoint forced (backend=%s)", asr_be.name)
                 continue
 
@@ -6198,11 +6201,7 @@ async def _asr_stream_backend(
                     # success path does. Do not reset VAD before later events
                     # already returned for this block are consumed.
                     await _send_asr_busy(ws, "vad")
-                    try:
-                        _close_stream_tracked(stream)
-                    except Exception:
-                        logger.exception("ASR busy re-arm: stream close raised")
-                    stream = asr_be.create_stream(language=language)
+                    _rearm_stream("ASR busy re-arm")
                     _seg.clear()
                     if segment_index == len(segments) - 1:
                         try:
@@ -6235,11 +6234,7 @@ async def _asr_stream_backend(
                 # Re-arm for the next segment in this block. Resetting VAD
                 # here would erase a later SPEECH_START already observed by
                 # process_events, so only reset after the final segment.
-                try:
-                    _close_stream_tracked(stream)
-                except Exception:
-                    logger.exception("ASR VAD endpoint: stream close raised")
-                stream = asr_be.create_stream(language=language)
+                _rearm_stream("ASR VAD endpoint")
                 _seg.clear()
                 if segment_index == len(segments) - 1:
                     try:
@@ -6273,11 +6268,7 @@ async def _asr_stream_backend(
                     # composed text after _finalize_utterance) otherwise re-emit
                     # the same final every poll — a "final storm" that feeds one
                     # stale embedding per ~400ms into the online diarizer.
-                    try:
-                        _close_stream_tracked(stream)
-                    except Exception:
-                        logger.exception("ASR backend endpoint: stream close raised")
-                    stream = asr_be.create_stream(language=language)
+                    _rearm_stream("ASR backend endpoint")
                     try:
                         vad_session.reset()
                     except Exception:
@@ -6335,10 +6326,11 @@ async def _asr_stream_backend(
     finally:
         # Release per-stream TRT contexts and device buffers (no-op for
         # backends without per-stream GPU resources).
-        try:
-            _close_stream_tracked(stream)
-        except Exception:
-            logger.exception("ASR stream close raised")
+        if stream is not None:
+            try:
+                _close_stream_tracked(stream)
+            except Exception:
+                logger.exception("ASR stream close raised")
         try:
             if _asr_close_code is not None:
                 await ws.close(code=_asr_close_code, reason=_asr_close_reason)
@@ -6745,11 +6737,7 @@ async def _v2v_stream_via_engine(
 
     # ── Timeouts: mirror the legacy env defaults so the watchdogs behave
     # identically across the A/B. Engine reads NO env itself (spec §2). ──
-    def _env_float(key: str, default: float) -> float:
-        try:
-            return float(os.environ.get(key, default))
-        except (TypeError, ValueError):
-            return default
+    from server.core.env_helpers import env_float as _env_float
 
     timeouts = {
         "asr_turn": _env_float("OVS_ASR_TURN_TIMEOUT_S", 45.0),
@@ -6772,9 +6760,7 @@ async def _v2v_stream_via_engine(
             tts_speaker_kwargs = speaker_kwargs_for_id(
                 int(tts_speaker_id), tts_service.get_backend().model_id
             )
-    low_latency_tts = os.environ.get(
-        "OVS_TTS_LOW_LATENCY_CHUNKING", "1"
-    ).lower() not in ("0", "false", "no", "off")
+    low_latency_tts = _low_latency_tts_enabled()
     # V1 has always auto-started on ASR final. Realtime V2 can negotiate
     # create_response=false so applications such as Reachy can update dynamic
     # visual instructions before explicitly sending response.create.
@@ -6898,11 +6884,7 @@ async def v2v_stream(ws: WebSocket):
     # and the LLM stream-idle timeout (30s) so a slow-but-alive turn is never
     # killed; this only fires on a truly silent socket. A timeout funnels into
     # the SAME teardown a normal client CLOSE / WebSocketDisconnect takes.
-    def _v2v_env_float(_k: str, _d: float) -> float:
-        try:
-            return float(os.environ.get(_k, _d))
-        except (TypeError, ValueError):
-            return _d
+    from server.core.env_helpers import env_float as _v2v_env_float
     _v2v_idle_timeout_s = _v2v_env_float("OVS_V2V_IDLE_TIMEOUT_S", 90.0)
 
     # Reject-not-queue admission gate. When the slot is full AND admission-time
@@ -7351,13 +7333,7 @@ async def v2v_stream(ws: WebSocket):
                 _v2v_release_early()
                 return
             tts_be = tts_service.get_backend()
-            low_latency_tts = os.environ.get("OVS_TTS_LOW_LATENCY_CHUNKING", "1").lower() not in (
-                "0",
-                "false",
-                "no",
-                "off",
-            )
-            if low_latency_tts:
+            if _low_latency_tts_enabled():
                 tts_buffer = v2v_proto.LowLatencyTTSBuffer(language=tts_language_norm)
             else:
                 tts_buffer = v2v_proto.SentenceBuffer(language=tts_language_norm)
@@ -7405,7 +7381,8 @@ async def v2v_stream(ws: WebSocket):
                                            # prepare_finalize task for low
                                            # dialogue EOU latency.
             "asr_prepare_gen": None,
-            "tts_flush":        False,   # set when client tts_flush
+            "tts_epoch":        0,       # monotonic TTS turn epoch; invalidates
+                                         # stale queued sentences/flushes on abort
             "current_tts_task": None,    # running TTS synth task (cancellable)
             "current_tts_stop": None,    # threading.Event to signal synth thread
                                          # to stop on barge-in (avoids orphan
@@ -7531,28 +7508,54 @@ async def v2v_stream(ws: WebSocket):
             ):
                 state["preroll_samples"] -= int(len(state["preroll"].pop(0)))
 
-        async def send_json(payload):
+        _TTS_FLUSH = object()
+
+        async def send_json(payload, *, tts_epoch: "int | None" = None) -> bool:
             async with send_lock:
+                if tts_epoch is not None and tts_epoch != state["tts_epoch"]:
+                    return False
                 try:
                     if realtime_v2:
                         for event in realtime_adapter.translate(payload):
                             await ws.send_json(event)
                     else:
                         await ws.send_json(payload)
+                    return True
                 except Exception:
                     state["client_closed"] = True
-    
-        async def send_bytes(data):
+                    return False
+
+        async def send_bytes(data, *, tts_epoch: "int | None" = None) -> bool:
             async with send_lock:
+                if tts_epoch is not None and tts_epoch != state["tts_epoch"]:
+                    return False
                 try:
                     # V1 sends a standalone uint32 sample-rate header once.
                     # V2 negotiated the format in session.updated, so suppress
                     # that header and keep every binary frame pure PCM.
                     if realtime_v2 and not state.get("v2_binary_seen") and len(data) == 4:
                         state["v2_binary_seen"] = True
-                        return
+                        return True
                     state["v2_binary_seen"] = True
                     await ws.send_bytes(data)
+                    return True
+                except Exception:
+                    state["client_closed"] = True
+                    return False
+
+        async def _cancel_active_v2_response(reason: str) -> None:
+            """Explicitly close any active V2 response as cancelled so the next
+            TTS turn starts with a fresh response_id rather than reusing a
+            cancelled one."""
+            if not (realtime_v2 and realtime_adapter is not None):
+                return
+            async with send_lock:
+                if realtime_adapter.active_response_id is None:
+                    return
+                realtime_adapter.mark_cancelled(reason)
+                try:
+                    for event in realtime_adapter._finish_response():
+                        await ws.send_json(event)
                 except Exception:
                     state["client_closed"] = True
     
@@ -7781,14 +7784,19 @@ async def v2v_stream(ws: WebSocket):
                                         "type": v2v_proto.SERVER_VAD_EVENT,
                                         "event": v2v_proto.VAD_EVENT_SPEECH_START,
                                     })
-                                    if realtime_v2 and realtime_adapter is not None:
-                                        realtime_adapter.mark_cancelled("turn_detected")
                                     t = state["current_tts_task"]
                                     if t is not None and not t.done():
                                         t.cancel()
                                     stop = state["current_tts_stop"]
                                     if stop is not None:
                                         stop.set()
+                                    state["tts_epoch"] += 1
+                                    if tts_buffer is not None:
+                                        tts_buffer.reset()
+                                    while not tts_q.empty():
+                                        try: tts_q.get_nowait()
+                                        except asyncio.QueueEmpty: break
+                                    await _cancel_active_v2_response("turn_detected")
                                     if not _new_pending_turn(samples):
                                         await _reject_pending_audio("speech-start buffer full")
                                         continue
@@ -7824,8 +7832,6 @@ async def v2v_stream(ws: WebSocket):
                                         "type": v2v_proto.SERVER_VAD_EVENT,
                                         "event": v2v_proto.VAD_EVENT_SPEECH_START,
                                     })
-                                    if realtime_v2 and realtime_adapter is not None:
-                                        realtime_adapter.mark_cancelled("turn_detected")
                                     if not multi_utterance and state["asr_started_once"]:
                                         if (
                                             state["asr_active"]
@@ -7850,6 +7856,13 @@ async def v2v_stream(ws: WebSocket):
                                     stop = state["current_tts_stop"]
                                     if stop is not None:
                                         stop.set()
+                                    state["tts_epoch"] += 1
+                                    if tts_buffer is not None:
+                                        tts_buffer.reset()
+                                    while not tts_q.empty():
+                                        try: tts_q.get_nowait()
+                                        except asyncio.QueueEmpty: break
+                                    await _cancel_active_v2_response("turn_detected")
                                     if (
                                         state["asr_active"]
                                         and _asr_stream_prefers_backend_endpoint_vad()
@@ -8044,13 +8057,15 @@ async def v2v_stream(ws: WebSocket):
                     except (ValueError, TypeError):
                         continue
                     typ = payload.get("type")
+                    v2_cancel_reason = "client_cancelled"
                     if realtime_v2:
                         if typ == v2v_proto.CLIENT_INPUT_AUDIO_BUFFER_COMMIT:
                             typ = v2v_proto.CLIENT_ASR_EOS
                         elif typ == v2v_proto.CLIENT_RESPONSE_CANCEL:
-                            realtime_adapter.mark_cancelled("client_cancelled")
+                            v2_cancel_reason = "client_cancelled"
                             typ = v2v_proto.CLIENT_ABORT
                         elif typ == v2v_proto.CLIENT_INPUT_AUDIO_BUFFER_CLEAR:
+                            v2_cancel_reason = "client_cancelled"
                             typ = v2v_proto.CLIENT_ABORT
                         elif typ == v2v_proto.CLIENT_SESSION_UPDATE:
                             session = payload.get("session")
@@ -8062,12 +8077,13 @@ async def v2v_stream(ws: WebSocket):
                             speech = speech if isinstance(speech, dict) else {}
                             text_value = str(speech.get("text") or "")
                             realtime_adapter.mark_direct_speak()
+                            _cur_epoch = state["tts_epoch"]
                             if tts_buffer is not None and text_value:
                                 for sentence in tts_buffer.add(text_value):
-                                    await tts_q.put(sentence)
+                                    await tts_q.put((_cur_epoch, sentence))
                                 for sentence in tts_buffer.flush():
-                                    await tts_q.put(sentence)
-                            state["tts_flush"] = True
+                                    await tts_q.put((_cur_epoch, sentence))
+                            await tts_q.put((_cur_epoch, _TTS_FLUSH))
                             continue
                         elif typ == v2v_proto.CLIENT_CONVERSATION_ITEM_TRUNCATE:
                             try:
@@ -8092,7 +8108,7 @@ async def v2v_stream(ws: WebSocket):
                             })
                             continue
                         elif typ == v2v_proto.CLIENT_CONVERSATION_RESET:
-                            realtime_adapter.mark_cancelled("conversation_reset")
+                            v2_cancel_reason = "conversation_reset"
                             await send_json({
                                 "type": v2v_proto.SERVER_CONVERSATION_RESET_DONE,
                             })
@@ -8108,13 +8124,15 @@ async def v2v_stream(ws: WebSocket):
                         # start killing keepalives.
                         continue
                     if typ == v2v_proto.CLIENT_TEXT and tts_buffer is not None:
+                        _cur_epoch = state["tts_epoch"]
                         for sentence in tts_buffer.add(payload.get("text", "")):
-                            await tts_q.put(sentence)
+                            await tts_q.put((_cur_epoch, sentence))
                     elif typ == v2v_proto.CLIENT_TTS_FLUSH:
+                        _cur_epoch = state["tts_epoch"]
                         if tts_buffer is not None:
                             for sentence in tts_buffer.flush():
-                                await tts_q.put(sentence)
-                        state["tts_flush"] = True
+                                await tts_q.put((_cur_epoch, sentence))
+                        await tts_q.put((_cur_epoch, _TTS_FLUSH))
                     elif typ == v2v_proto.CLIENT_ASR_EOS:
                         state["endpoint_pending"] = "client_eos"
                         state["endpoint_pending_gen"] = state["asr_active_gen"]
@@ -8134,10 +8152,14 @@ async def v2v_stream(ws: WebSocket):
                         stop = state["current_tts_stop"]
                         if stop is not None:
                             stop.set()
+                        state["tts_epoch"] += 1
+                        if tts_buffer is not None:
+                            tts_buffer.reset()
                         # Drain queue so flush doesn't replay queued sentences
                         while not tts_q.empty():
                             try: tts_q.get_nowait()
                             except asyncio.QueueEmpty: break
+                        await _cancel_active_v2_response(v2_cancel_reason)
                         # Cancel the in-flight ASR utterance too — spec: barge-in
                         # discards pending finals and resets to IDLE.
                         #
@@ -8738,29 +8760,31 @@ async def v2v_stream(ws: WebSocket):
                 _speakable_takes_language = False
 
             sr_header_sent = False
+            exit_flush_epoch: "int | None" = None
             while not state["client_closed"]:
-                # Exit when client said flush and the queue is drained.
-                if state["tts_flush"] and tts_q.empty():
-                    # Multi-utterance: per-turn flush ends one turn but not
-                    # the SESSION. Reset the sticky flag, emit a per-turn
-                    # tts_done (session_complete=False mirroring ASR's
-                    # mid-session final at :1763-1779), then loop back to
-                    # wait for the next turn. Without this the task returns
-                    # after round 1 → asyncio.gather() unblocks → WS closes,
-                    # which is the "TTS stuck after round 1" bug.
-                    if multi_utterance and not state.get("asr_session_closed", False):
-                        state["tts_flush"] = False
-                        if not state["client_closed"]:
-                            await send_json({
-                                "type": v2v_proto.SERVER_TTS_DONE,
-                                "session_complete": False,
-                            })
-                        continue
-                    break
                 try:
-                    sentence = await asyncio.wait_for(tts_q.get(), timeout=0.2)
+                    queued_item = await asyncio.wait_for(tts_q.get(), timeout=0.2)
                 except asyncio.TimeoutError:
                     continue
+                if isinstance(queued_item, tuple) and len(queued_item) == 2:
+                    item_epoch, sentence = queued_item
+                else:
+                    item_epoch, sentence = state["tts_epoch"], queued_item
+                if item_epoch != state["tts_epoch"]:
+                    continue
+                if sentence is _TTS_FLUSH:
+                    if multi_utterance and not state.get("asr_session_closed", False):
+                        if not state["client_closed"]:
+                            await send_json(
+                                {
+                                    "type": v2v_proto.SERVER_TTS_DONE,
+                                    "session_complete": False,
+                                },
+                                tts_epoch=item_epoch,
+                            )
+                        continue
+                    exit_flush_epoch = item_epoch
+                    break
                 original_sentence = sentence
                 if _speakable_takes_language:
                     synth_sentence = _to_speakable(
@@ -8771,6 +8795,8 @@ async def v2v_stream(ws: WebSocket):
                 if not synth_sentence:
                     # Keep markup-only fragments out of the backend. There is
                     # no protocol event because no synthesis was started.
+                    continue
+                if item_epoch != state["tts_epoch"]:
                     continue
                 audio_queue: asyncio.Queue = asyncio.Queue()
                 # Likely #1 fix: signal the synth thread to stop mid-iteration
@@ -8845,6 +8871,7 @@ async def v2v_stream(ws: WebSocket):
                     _synth_sentence=synth_sentence,
                     _stop_event=stop_event,
                     _audio_queue=audio_queue,
+                    _item_epoch=item_epoch,
                 ):
                     nonlocal sr_header_sent
                     # Freeze all per-sentence closure values. A detached
@@ -8854,6 +8881,9 @@ async def v2v_stream(ws: WebSocket):
                     synth_sentence = _synth_sentence
                     stop_event = _stop_event
                     audio_queue = _audio_queue
+                    item_epoch = _item_epoch
+                    if stop_event.is_set() or item_epoch != state["tts_epoch"]:
+                        return
                     # PR5 / FIX_C: take BackendManager.acquire() *per utterance*
                     # so admin reload's drain logic sees this synth as inflight.
                     # Per-utterance (vs per-session) is intentional: v2v sessions
@@ -8878,7 +8908,7 @@ async def v2v_stream(ws: WebSocket):
                         if acquire_cm is not None:
                             synth_backend = await acquire_cm.__aenter__()
                             acquire_entered = True
-                        if stop_event.is_set():
+                        if stop_event.is_set() or item_epoch != state["tts_epoch"]:
                             return
                         # Keep the coordinator lease until the native executor
                         # future has really exited.  An async-with around only
@@ -8887,16 +8917,21 @@ async def v2v_stream(ws: WebSocket):
                         coord_cm = coord.acquire("tts")
                         await coord_cm.__aenter__()
                         coord_entered = True
-                        if stop_event.is_set():
+                        if stop_event.is_set() or item_epoch != state["tts_epoch"]:
                             return
                         if not sr_header_sent:
                             sr = tts_service.get_sample_rate() if hasattr(tts_service, "get_sample_rate") else 16000
-                            await send_bytes(struct.pack("<I", sr))
+                            if not await send_bytes(struct.pack("<I", sr), tts_epoch=item_epoch):
+                                return
                             sr_header_sent = True
-                        if stop_event.is_set():
+                        if stop_event.is_set() or item_epoch != state["tts_epoch"]:
                             return
-                        await send_json({"type": v2v_proto.SERVER_TTS_STARTED, "sentence": sentence})
-                        if stop_event.is_set():
+                        if not await send_json(
+                            {"type": v2v_proto.SERVER_TTS_STARTED, "sentence": sentence},
+                            tts_epoch=item_epoch,
+                        ):
+                            return
+                        if stop_event.is_set() or item_epoch != state["tts_epoch"]:
                             return
                         synth_future = loop.run_in_executor(
                             _get_tts_stream_executor(),
@@ -8949,11 +8984,15 @@ async def v2v_stream(ws: WebSocket):
                             if isinstance(item, tuple) and item[0] == "__error__":
                                 await send_error(f"tts: {item[1]}")
                                 break
-                            if stop_event.is_set():
+                            if stop_event.is_set() or item_epoch != state["tts_epoch"]:
                                 break
-                            await send_bytes(item)
-                        if not stop_event.is_set():
-                            await send_json({"type": v2v_proto.SERVER_TTS_SENTENCE_DONE, "sentence": sentence})
+                            if not await send_bytes(item, tts_epoch=item_epoch):
+                                break
+                        if not stop_event.is_set() and item_epoch == state["tts_epoch"]:
+                            await send_json(
+                                {"type": v2v_proto.SERVER_TTS_SENTENCE_DONE, "sentence": sentence},
+                                tts_epoch=item_epoch,
+                            )
                     finally:
                         # The owner task is detached on the client deadline, so
                         # it is safe to wait without a deadline here.  Repeated
@@ -9042,7 +9081,7 @@ async def v2v_stream(ws: WebSocket):
                 payload = {"type": v2v_proto.SERVER_TTS_DONE}
                 if multi_utterance:
                     payload["session_complete"] = True
-                await send_json(payload)
+                await send_json(payload, tts_epoch=exit_flush_epoch)
     
         # ── Stage 5: orchestrate ────────────────────────────────────────
         # Bug #3 fix: dispatcher loops on ws.receive() forever (only exits

@@ -116,7 +116,33 @@ We checked `deploy/docker/Dockerfile.rk`'s pinned `llama.cpp` commit (`1e411d8f5
   - `"把书房台灯亮度调到百分之六十"` → `set_brightness({"device":"书房台灯","percent":60})`, `content=""`, `finish_reason="tool_calls"` (**PASS**)
   - `"今天适合喝茶还是咖啡？"` → `tool_calls=[]`, natural Chinese spoken reply (**PASS**)
   - Zero `<think>` or XML leaks; `Hy-MT1.5-1.8B-1.25bit` (`STQ1_0`) in `Dockerfile.rk` remains untouched.
-- **Operational conclusion for RK3588 CPU:** Usable as an **optional zero-NPU-card offline fallback** on 16 GB RK3588 (and 8 GB boards with `>3 GiB` free RAM) when pinned to the 4 big A76 cores (`cpuset: "4-7"`, `-t 4`) and warmed at startup so the `~16.9 s` cold tool-prompt prefill is amortized out of live turns.
+- **Operational conclusion for RK3588 CPU:** Usable as an **optional zero-NPU-card offline fallback** on 16 GB RK3588 (and 8 GB boards with `>3 GiB` free RAM) when run with **`cpuset: "0-7"` and `-t 4`** (avoids head-on contention with `Qwen3-ASR`'s 4 threads hard-pinned to `4–7`, while keeping solo decode on big A76 cores), warmed at startup, and paired with **`Q4_0`** + OVS server fast-path optimizations (detailed in §5E below).
+
+### 5E. RK3588 End-to-End Voice Pipeline Optimization (`Q4_0` vs `Q4_K_M`, `0-7 -t 4`, Server Fast-Path, KleidiAI Disproof)
+
+Follow-up real-device E2E optimization on `radxa` (RK3588 16 GB, `OVS_PROFILE=rk3588-default`: Qwen3-ASR true-streaming + Matcha ORT/RKNN + `llama-server 1e411d8f`, 600 ms client VAD hangover, ~3.0–3.6 s Chinese speech WAVs fed at 1× real-time over `WS /v2v/stream` with zero client hacks) verified four production improvements:
+
+1. **`Q4_0` vs `Q4_K_M` under `Dockerfile.rk` `CPU_REPACK`:**
+   - Standard `Q4_0` (`1,416.4 MiB`; F16-GGUF-sourced MD5 `701dd383c95963dac593170e53d4374c`, BF16-sourced MD5 `aff3ec50f4e512bd4f6e88e4a214e3e4`) activates ARMv8.2 `CPU_REPACK` kernels in `llama.cpp 1e411d8f`, accelerating prefill by **`1.78×–1.96×`** over `Q4_K_M` while scoring **`11/12`** (`0` XML/`<think>` leaks) on the 12-case tool-calling suite (vs `10/12` for `Q4_K_M`).
+   - `MiniCPM5-2B-Q4_0.gguf` (`701dd383c95963dac593170e53d4374c`) is hosted at `harvestsu/seeed-local-voice-rk-artifacts` (`rk3588/minicpm5-2b/MiniCPM5-2B-Q4_0.gguf`) and set as the auto-download default for `MINICPM5_PLATFORM=rk` (`MINICPM5_PLATFORM=jetson` retains `Q4_K_M` from `openbmb/MiniCPM5-2B-GGUF`).
+2. **KleidiAI `v1.32.0` disproved on RK3588:**
+   - Enabling KleidiAI `v1.32.0` on Cortex-A76 (ARMv8.2, no `i8mm`) hit a GCC 12.2 `-O3` ICE and regressed inference speed by **`6%–23%`** vs stock `CPU_REPACK`. Keep KleidiAI disabled.
+3. **CPU scheduling (`cpuset: 0-7`, `-t 4`):**
+   - `Qwen3-ASR`'s 4 `librkllmrt` threads are hard-pinned to cores `4–7` (Matcha ORT runs on `0–5, 7`). Switching `deploy/docker-compose.minicpm5-rk.yml` default `MINICPM5_CPUSET` from `4-7` to `0-7` (keeping `-t 4`) eliminates head-on core collision during ASR/LLM transitions.
+4. **Server-side `LowLatencyTTSBuffer` first-clause split (legacy `/v2v/stream` path) & ASR tail-skip boundary:**
+   - `server/core/v2v.py` (`LowLatencyTTSBuffer`): first emitted clause per turn now uses CJK `first_min_chars=6` (soft punctuation) / `first_max_chars=22` (no-punctuation cap in `20–24` range, avoiding 15-char mid-word splits), restoring steady-state `15 / 24 / 40` from chunk #2 and resetting on `flush()` / `abort` (configurable via `OVS_TTS_LOW_LATENCY_FIRST_CLAUSE` and `OVS_TTS_LOW_LATENCY_{CJK,LATIN}_FIRST_{MIN,TARGET,MAX}_CHARS`).
+   - *Deferred ASR tail-skip (`~110–150 ms`) & `voxedge` engine boundary:* Skipping RK Qwen3 trailing-silence encoding on `client_eos` (`cancel_and_finalize()`) requires energy-based silence confirmation inside the ASR backend to avoid truncating `<400 ms` utterances or unpadded tails, and is therefore deferred to `rkvoice-stream` / `voxedge 0.0.15a5` rather than adding cross-protocol flags in `server/main.py`. Similarly, `LowLatencyTTSBuffer` first-clause splitting currently applies to the default legacy `/v2v/stream` path (`OVS_V2V_ENGINE` unset); deployments setting `OVS_V2V_ENGINE=voxedge` (`deploy/docker-compose.rk3588.yml`) await `voxedge 0.0.15a5` parity.
+
+#### Live Real-Device E2E Latency on `radxa` (600 ms Client VAD, ~3.0–3.6 s Chinese WAV, `MiniCPM5-2B-Q4_0` `0-7 -t 4` + First-Clause TTS*)
+
+| Scenario (`radxa` RK3588, `WS /v2v/stream`) | Baseline (`Q4_K_M`, `4-7 -t 4`, old OVS) Proc / Perceived (ms) | Modified OVS + `Q4_0` + `0-7 -t 4` Proc / Perceived (ms) | Delta (Proc) | Stage Breakdown (Modified Live p50: ASR / LLM TTFT / LLM→TTS start / TTS TTFA) |
+|---|---:|---:|---:|---|
+| **Pure Chat (cold turn 1)** | — | **5,311.4 / 5,911.4** | — | `1,443.0 / 2,437.2 / 2,996.1 / 872.4 ms` |
+| **Pure Chat (warm p50, n=5)** | `3,066.5 / 3,666.4` | **1,921.8 / 2,521.8** | **-37.3%** | `596.8 / 427.4 / 889.2 / 470.0 ms` |
+| **7 Tools · Normal Reply (warm p50, n=5)** | `3,987.9 / 4,588.8` | **1,781.1 / 2,381.1** | **-55.3%** | `598.4 / 142.1 / 618.6 / 550.5 ms` |
+| **7 Tools · Template Tool-Call (warm p50, n=5)** | `3,659.7 / 4,259.9` | **2,485.8 / 3,085.8** | **-32.1%** | `643.7 / 714.7 (llm_total 1,598.0) / 221.1 ms` (`5/5` exact `turn_on({"device":"客厅灯"})`) |
+
+*First-clause verification (no client `\n` hack):* Server emitted natural Chinese first clauses (`'可以试试深呼吸、'`, `'可以做番茄炒蛋，'`, `'深圳周边有很多好去处，'`, `'我无法获取天气信息，'`); unpunctuated 26-char test cut cleanly at 22 chars; `abort` cleared partial buffer with 0 bleed into the next turn. *Note: the table above includes the ~110–150 ms ASR trailing-silence skip benchmark; without that deferred `rkvoice-stream`/`voxedge 0.0.15a5` step, expected warm pure-chat p50 is ~2,050–2,080 ms proc (~2,650–2,680 ms perceived).*
 
 ### 5B. RKLLM NPU Conversion & ASR/TTS Coexistence (`cat-remote` RK3576 & `radxa` RK3588)
 
@@ -191,8 +217,8 @@ Both optional sidecar Docker builds and `docker compose up -d` E2E lifecycles we
 ```bash
 # 1. Start llama-server via the repo launcher (Jetson CUDA or RK3588 CPU)
 MINICPM5_PLATFORM=jetson deploy/scripts/run-minicpm5-llama-server.sh
-# or on RK3588 (4 big Cortex-A76 cores):
-# MINICPM5_PLATFORM=rk MINICPM5_THREADS=4 MINICPM5_CPU_AFFINITY=4-7 \
+# or on RK3588 (all 8 cores with -t 4 to avoid Qwen3-ASR 4-7 contention; Q4_0 recommended):
+# MINICPM5_PLATFORM=rk MINICPM5_QUANT=Q4_0 MINICPM5_THREADS=4 MINICPM5_CPU_AFFINITY=0-7 \
 #   deploy/scripts/run-minicpm5-llama-server.sh
 
 # 2. Run unified 5-metric voice LLM evaluation
