@@ -52,6 +52,7 @@
         <span id="srPairBadge" class="sr-badge sr-badge-unpaired">未配对</span>
       </div>
       <div class="sr-head-actions">
+        <button id="btnSrWake" class="ctl-btn" type="button" title="从休眠状态手动唤醒语音端">手动唤醒</button>
         <button id="btnSrRefresh" class="ctl-btn" type="button">刷新状态</button>
         <button id="btnSrStop" class="ctl-btn sr-btn-estop" type="button">■ 一键急停</button>
       </div>
@@ -76,6 +77,9 @@
       <!-- 2. 机械臂配对与快捷动作 -->
       <div class="sr-pane">
         <h3 class="sr-pane-title">机械臂配对与快捷动作</h3>
+        <div class="sr-hint-direction" role="note">
+          配对方向：由本语音端主动连接机械臂。在机械臂页面（:5000）右上角「设备与设置 → 外部接入」复制地址与接入码，填入下方并点「保存配对」。
+        </div>
         <div id="srAuthAlert" class="sr-alert sr-alert-warn hidden" role="alert"></div>
         <div class="sr-actions-wrap">
           <div class="muted small">已同步动作（点击一键触发）：</div>

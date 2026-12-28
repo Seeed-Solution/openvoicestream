@@ -1050,3 +1050,42 @@ input::placeholder, textarea::placeholder { color: var(--placeholder); opacity: 
 .sr-test-result.warn { color: #92400e; background: #fffbeb; border-color: #fcd34d; }
 .sr-test-result.err  { color: #b91c1c; background: #fef2f2; border-color: #fca5a5; }
 .sr-test-result.hidden { display: none; }
+
+.sr-hint-direction {
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: var(--sc-radius-sm);
+  border: 1px solid #bae6fd;
+  border-left: 3px solid #0284c7;
+  background: #f0f9ff;
+  color: #0c4a6e;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+/* ── Showroom director streamlined dashboard mode ───────────────── */
+body.mode-showroom-director #modeWrap,
+body.mode-showroom-director .tabs .tab[data-tab="history"],
+body.mode-showroom-director #tab-history,
+body.mode-showroom-director #btnClearContextMenu,
+body.mode-showroom-director #llm-health-card,
+body.mode-showroom-director #llmEndpointSection,
+body.mode-showroom-director #msTab-prompt,
+body.mode-showroom-director #msTabPanel-prompt,
+body.mode-showroom-director #msTab-mcp,
+body.mode-showroom-director #msTabPanel-mcp,
+body.mode-showroom-director #mcpCard,
+body.mode-showroom-director #msTab-translator,
+body.mode-showroom-director #msTabPanel-translator,
+body.mode-showroom-director #translatorCard {
+  display: none !important;
+}
+body.mode-showroom-director #main {
+  height: auto;
+  min-height: 460px;
+}
+body.mode-showroom-director #left {
+  min-height: 420px;
+  max-height: 70vh;
+}

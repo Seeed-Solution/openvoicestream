@@ -27,6 +27,10 @@ from ovs_agent.apps.multi_mode.app import MultiModeApp
 from ovs_agent.audio.tapped_audio_io import TappedAudioIO
 from ovs_agent.kws import PhraseCompiler
 from ovs_agent.plugin import Plugin
+from ovs_agent.plugins.debug_dashboard import (
+    load_agent_settings_overrides,
+    resolve_agent_settings_state_path,
+)
 from ovs_agent.tools import ToolRegistry
 from ovs_agent.wake_sources.runtime_kws import RuntimeKwsSource
 
@@ -387,6 +391,18 @@ class ShowroomDirectorApp(MultiModeApp):
     def __init__(self, config: Any) -> None:
         # 1. Fail fast BEFORE initializing pipeline / plugins.
         validate_runtime_guards(config)
+        # Apply persisted agent settings overrides (used when config dir is read-only).
+        # Skip exit_words because showroom P0 #2 always pins exit_words = [].
+        applied_overrides = load_agent_settings_overrides(
+            config,
+            skip_keys=("exit_words",),
+        )
+        if applied_overrides:
+            logger.info(
+                "loaded agent settings overrides from %s: %s",
+                resolve_agent_settings_state_path(),
+                ", ".join(applied_overrides),
+            )
         meta = dict(getattr(config, "metadata", None) or {})
 
         # 2. Wake-word phrase setup (mirrors ConversationApp) before showroom
@@ -701,6 +717,7 @@ class ShowroomDirectorApp(MultiModeApp):
         # Showroom control, observability, and runtime arm pairing endpoints
         web_app.router.add_post("/api/showroom/action", self._api_showroom_action)
         web_app.router.add_post("/api/showroom/stop", self._api_showroom_stop)
+        web_app.router.add_post("/api/showroom/wake", self._api_showroom_wake)
         web_app.router.add_get("/api/showroom/actions", self._api_showroom_actions)
         web_app.router.add_get("/api/showroom/status", self._api_showroom_status)
         web_app.router.add_post("/api/showroom/arm/test", self._api_showroom_arm_test)
@@ -1173,6 +1190,40 @@ class ShowroomDirectorApp(MultiModeApp):
                 "error_kind": res.error_kind,
             },
             status=200 if res.ok else 503,
+        )
+
+    async def _api_showroom_wake(self, request: Any) -> Any:  # noqa: ARG002
+        """Manual wake endpoint for field debugging (auth-protected via /api/showroom/*)."""
+        from aiohttp import web
+
+        wake_fn = getattr(self, "wake", None)
+        if not callable(wake_fn):
+            return web.json_response(
+                {"ok": False, "code": "WAKE_UNAVAILABLE", "message": "wake() is unavailable"},
+                status=503,
+            )
+        try:
+            try:
+                await wake_fn(source="button")
+            except TypeError:
+                await wake_fn()
+            arm_fn = getattr(getattr(self, "audio", None), "arm_for_next_turn", None)
+            if callable(arm_fn):
+                try:
+                    arm_fn()
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.warning("showroom manual wake failed", exc_info=True)
+            return web.json_response(
+                {"ok": False, "code": "WAKE_FAILED", "message": str(exc)},
+                status=500,
+            )
+        state_obj = getattr(self, "_state", None)
+        conv_state = getattr(state_obj, "value", str(state_obj)) if state_obj is not None else "idle"
+        return web.json_response(
+            {"ok": True, "source": "button", "conv_state": conv_state},
+            status=200,
         )
 
     async def run(self) -> None:

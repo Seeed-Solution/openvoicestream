@@ -81,6 +81,187 @@ _AGENT_SETTINGS_KEYS = (
     "exit_words",
     "exit_reply_text",
 )
+_PIPELINE_MODES = ("always_on", "wake_word", "push_to_talk")
+DEFAULT_AGENT_SETTINGS_STATE_PATH = "/var/lib/ovs-agent/agent_settings.json"
+_MAX_AGENT_SETTINGS_STATE_BYTES = 64 * 1024
+
+
+def resolve_agent_settings_state_path() -> Path:
+    """Resolve writable fallback state path for agent settings overrides."""
+    raw = os.environ.get("OVS_AGENT_SETTINGS_STATE_PATH", "").strip()
+    return Path(raw) if raw else Path(DEFAULT_AGENT_SETTINGS_STATE_PATH)
+
+
+def _is_readonly_dir(directory: Path) -> bool:
+    """Return True if an existing directory is on a read-only mount or not writable."""
+    if not directory.exists():
+        return False
+    statvfs_fn = getattr(os, "statvfs", None)
+    if callable(statvfs_fn):
+        try:
+            st_vfs = statvfs_fn(str(directory))
+            if st_vfs.f_flag & getattr(os, "ST_RDONLY", 1):
+                return True
+        except OSError:
+            pass
+    return not os.access(str(directory), os.W_OK)
+
+
+def _is_readonly_persistence_error(exc: BaseException) -> bool:
+    """Return True if exc indicates a read-only filesystem or permission denial."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, PermissionError):
+            return True
+        if isinstance(cur, OSError) and cur.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+            return True
+        if isinstance(cur, ConfigPersistenceError) and getattr(cur, "errno", None) in (
+            errno.EROFS,
+            errno.EACCES,
+            errno.EPERM,
+        ):
+            return True
+        cur = cur.__cause__
+    return False
+
+
+def _read_agent_settings_state(path: Path) -> dict[str, Any]:
+    """Read existing JSON override map (filtered to _AGENT_SETTINGS_KEYS)."""
+    try:
+        if not path.is_file():
+            return {}
+        if path.stat().st_size > _MAX_AGENT_SETTINGS_STATE_BYTES:
+            logger.warning("ignoring oversized agent settings state file: %s", path)
+            return {}
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            logger.warning("ignoring non-object agent settings state file: %s", path)
+            return {}
+        return {k: raw[k] for k in _AGENT_SETTINGS_KEYS if k in raw}
+    except Exception:
+        logger.warning("ignoring invalid agent settings state file: %s", path, exc_info=True)
+        return {}
+
+
+def persist_agent_settings_state(updated: dict[str, Any], path: Path | None = None) -> Path:
+    """Atomically merge and persist _AGENT_SETTINGS_KEYS to a 0600 JSON state file."""
+    target = Path(path) if path is not None else resolve_agent_settings_state_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    merged = _read_agent_settings_state(target)
+    for k, v in updated.items():
+        if k in _AGENT_SETTINGS_KEYS:
+            merged[k] = v
+    serialized = (json.dumps(merged, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+    tmp_path = f"{target}.tmp.{uuid.uuid4().hex}"
+    fd = -1
+    try:
+        fd = _open_atomic_tmp(tmp_path)
+        _write_all(fd, serialized)
+        _safe_fsync_file(fd)
+        _safe_close(fd, raise_on_error=True)
+        fd = -1
+        _safe_replace(tmp_path, str(target))
+        _safe_fsync_dir(str(target.parent))
+    except Exception:
+        if fd >= 0:
+            _safe_close(fd)
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError as unl_err:
+            if unl_err.errno != errno.ENOENT:
+                logger.warning("failed to unlink temp settings state file %s: %s", tmp_path, unl_err)
+        raise
+    return target
+
+
+def load_agent_settings_overrides(
+    config: Any,
+    path: Path | None = None,
+    *,
+    skip_keys: tuple[str, ...] | frozenset[str] = (),
+) -> list[str]:
+    """Load persisted agent_settings.json overrides onto config at startup.
+
+    Invalid individual fields are logged and skipped rather than blocking startup.
+    Returns the list of keys applied to config.
+    """
+    import math
+
+    target = Path(path) if path is not None else resolve_agent_settings_state_path()
+    if not target.is_file():
+        return []
+    raw = _read_agent_settings_state(target)
+    if not raw:
+        return []
+
+    skipped = set(skip_keys)
+    applied: list[str] = []
+    meta = getattr(config, "metadata", None)
+
+    for k in _AGENT_SETTINGS_KEYS:
+        if k in skipped or k not in raw:
+            continue
+        val = raw[k]
+        if k == "pipeline_mode":
+            if isinstance(val, str) and val in _PIPELINE_MODES:
+                config.pipeline_mode = val
+                applied.append(k)
+            else:
+                logger.warning("ignoring invalid persisted pipeline_mode=%r from %s", val, target)
+        elif k == "sleep_timeout_s":
+            if (
+                not isinstance(val, bool)
+                and isinstance(val, (int, float))
+                and math.isfinite(val)
+                and 0.0 <= float(val) <= 86400.0
+            ):
+                config.sleep_timeout_s = 0.0 if val == 0 else float(val)
+                applied.append(k)
+            else:
+                logger.warning("ignoring invalid persisted sleep_timeout_s=%r from %s", val, target)
+        elif k in ("wake_reply_text", "exit_reply_text"):
+            if isinstance(val, str) and len(val) <= 200:
+                cleaned = val.strip()
+                out: Any = cleaned
+                if "," in cleaned:
+                    items = [x.strip() for x in cleaned.split(",") if x.strip()]
+                    if len(items) > 1:
+                        out = items
+                setattr(config, k, out)
+                if not cleaned and isinstance(meta, dict):
+                    if k == "wake_reply_text":
+                        meta.pop("wake_reply_text", None)
+                        if isinstance(meta.get("wakeword"), dict):
+                            meta["wakeword"].pop("reply_text", None)
+                    else:
+                        meta.pop("exit_reply_text", None)
+                applied.append(k)
+            elif isinstance(val, list) and all(isinstance(x, str) for x in val):
+                cleaned_items = [x.strip() for x in val if x.strip()]
+                setattr(config, k, cleaned_items if len(cleaned_items) > 1 else (cleaned_items[0] if cleaned_items else ""))
+                applied.append(k)
+            else:
+                logger.warning("ignoring invalid persisted %s=%r from %s", k, val, target)
+        elif k in ("stop_words", "exit_words"):
+            if isinstance(val, list) and len(val) <= 100 and all(
+                isinstance(x, str) and len(x) <= 50 for x in val
+            ):
+                cleaned_list: list[str] = []
+                seen_items: set[str] = set()
+                for item in val:
+                    item_s = item.strip()
+                    if item_s and item_s not in seen_items:
+                        seen_items.add(item_s)
+                        cleaned_list.append(item_s)
+                setattr(config, k, cleaned_list)
+                applied.append(k)
+            else:
+                logger.warning("ignoring invalid persisted %s=%r from %s", k, val, target)
+    return applied
 
 
 class DebugDashboardPlugin(Plugin):
@@ -1748,6 +1929,7 @@ class DebugDashboardPlugin(Plugin):
         # Compute changed: normalized values that differ from current cfg,
         # were left unsaved by an earlier failure, or differ from on-disk configuration.
         src = getattr(cfg, "_source_path", None)
+        src_dir_readonly = src is not None and _is_readonly_dir(Path(src).parent)
         current = self._build_agent_settings_payload()
         changed: list[str] = []
         for k in _AGENT_SETTINGS_KEYS:
@@ -1756,7 +1938,7 @@ class DebugDashboardPlugin(Plugin):
                 is_unsaved = (k in self._unsaved_agent_settings_fields)
                 if differs_runtime or is_unsaved:
                     changed.append(k)
-                elif src is not None and os.path.exists(src):
+                elif src is not None and not src_dir_readonly and os.path.exists(src):
                     try:
                         import yaml
                         with open(src, "r", encoding="utf-8") as f:
@@ -1809,24 +1991,65 @@ class DebugDashboardPlugin(Plugin):
                 pass
 
         persisted = False
+        persisted_to: str | None = None
         persist_error: str | None = None
         src = getattr(cfg, "_source_path", None)
         if src is not None and changed:
-            try:
-                self._persist_agent_settings_to_yaml(
-                    Path(src), {k: normalized[k] for k in changed}
-                )
-                persisted = True
-                self._unsaved_agent_settings_fields.difference_update(changed)
-            except Exception as e:
-                persist_error = str(e)
-                persisted = False
-                self._unsaved_agent_settings_fields.update(changed)
-                logger.warning("persist agent_settings failed: %s", e)
+            src_path = Path(src)
+            updated = {k: normalized[k] for k in changed}
+            if src_dir_readonly:
+                try:
+                    state_path = persist_agent_settings_state(updated)
+                    persisted = True
+                    persisted_to = str(state_path)
+                    self._unsaved_agent_settings_fields.difference_update(changed)
+                    logger.info(
+                        "config dir %s is read-only; persisted agent_settings to %s",
+                        src_path.parent,
+                        state_path,
+                    )
+                except Exception as fallback_err:
+                    persist_error = str(fallback_err)
+                    persisted = False
+                    self._unsaved_agent_settings_fields.update(changed)
+                    logger.warning("fallback persist agent_settings failed: %s", fallback_err)
+            else:
+                try:
+                    self._persist_agent_settings_to_yaml(src_path, updated)
+                    persisted = True
+                    persisted_to = str(src_path)
+                    self._unsaved_agent_settings_fields.difference_update(changed)
+                except Exception as e:
+                    if _is_readonly_persistence_error(e):
+                        try:
+                            state_path = persist_agent_settings_state(updated)
+                            persisted = True
+                            persisted_to = str(state_path)
+                            self._unsaved_agent_settings_fields.difference_update(changed)
+                            logger.info(
+                                "config path %s not writable (%s); persisted agent_settings to %s",
+                                src_path,
+                                e,
+                                state_path,
+                            )
+                        except Exception as fallback_err:
+                            persist_error = str(fallback_err)
+                            persisted = False
+                            self._unsaved_agent_settings_fields.update(changed)
+                            logger.warning(
+                                "fallback persist agent_settings failed: %s", fallback_err
+                            )
+                    else:
+                        persist_error = str(e)
+                        persisted = False
+                        self._unsaved_agent_settings_fields.update(changed)
+                        logger.warning("persist agent_settings failed: %s", e)
 
         payload = self._build_agent_settings_payload()
         payload["ok"] = True
         payload["persisted"] = persisted
+        if persisted_to is not None:
+            payload["persisted_to"] = persisted_to
         payload["changed"] = list(changed)
         if persist_error is not None:
             payload["persist_error"] = persist_error

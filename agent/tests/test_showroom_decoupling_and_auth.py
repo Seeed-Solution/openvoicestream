@@ -764,3 +764,226 @@ async def test_auth_setup_blocked_when_env_key_active_and_token_user_upgrades_vi
         mgr.record_login_failure(_Req(f"10.0.0.{i}"))
     assert len(mgr._failures_by_ip) == 4
     assert list(mgr._failures_by_ip.keys()) == ["10.0.0.6", "10.0.0.7", "10.0.0.8", "10.0.0.9"]
+
+
+# ── 6. Read-only config fallback & startup override load ─────────────────────
+
+
+@pytest.mark.asyncio
+async def test_agent_settings_readonly_fallback_and_showroom_restart_load(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import errno
+    import logging
+    from unittest.mock import patch
+
+    ro_dir = tmp_path / "ro_config"
+    ro_dir.mkdir()
+    yaml_path = ro_dir / "mode-a.yaml"
+    original_yaml = (
+        "pipeline_mode: always_on\n"
+        "sleep_timeout_s: 30.0\n"
+        "stop_words:\n"
+        "  - 停\n"
+        "wake_reply_text: 在呢\n"
+        "exit_reply_text: 拜拜\n"
+    )
+    yaml_path.write_text(original_yaml, encoding="utf-8")
+
+    state_file = tmp_path / "state" / "agent_settings.json"
+    monkeypatch.setenv("OVS_AGENT_SETTINGS_STATE_PATH", str(state_file))
+    monkeypatch.setenv("OVS_CONTROL_API_KEY", "ro-settings-test-key")
+
+    cfg = _make_config(tmp_path)
+    cfg._source_path = yaml_path
+    app = ShowroomDirectorApp(cfg)
+    dashboard, base = await _start_dashboard(app)
+    headers = {"Authorization": "Bearer ro-settings-test-key"}
+    try:
+        # Simulate read-only mount (works identically even when pytest runs as root).
+        with patch("ovs_agent.plugins.debug_dashboard._is_readonly_dir", return_value=True):
+            with caplog.at_level(logging.WARNING):
+                async with aiohttp.ClientSession() as http:
+                    # 1) Save pipeline_mode + sleep_timeout_s -> falls back to state_file
+                    async with http.post(
+                        f"{base}/api/agent/settings",
+                        headers=headers,
+                        json={
+                            "pipeline_mode": "push_to_talk",
+                            "sleep_timeout_s": 75.5,
+                        },
+                    ) as r:
+                        assert r.status == 200
+                        data = await r.json()
+                    assert data["ok"] is True
+                    assert data["persisted"] is True
+                    assert data["persisted_to"] == str(state_file)
+                    assert "persist_error" not in data
+                    assert state_file.is_file()
+                    assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
+                    saved = json.loads(state_file.read_text(encoding="utf-8"))
+                    assert saved["pipeline_mode"] == "push_to_talk"
+                    assert saved["sleep_timeout_s"] == 75.5
+                    # Original read-only YAML is untouched.
+                    assert yaml_path.read_text(encoding="utf-8") == original_yaml
+
+                    # 2) Saving a second field merges without clobbering prior overrides
+                    async with http.post(
+                        f"{base}/api/agent/settings",
+                        headers=headers,
+                        json={
+                            "stop_words": ["别动", "停下"],
+                            "exit_words": ["再见"],
+                            "wake_reply_text": "你好我在",
+                            "exit_reply_text": "我先休息了",
+                        },
+                    ) as r:
+                        assert r.status == 200
+                        data2 = await r.json()
+                    assert data2["persisted"] is True
+                    assert data2["persisted_to"] == str(state_file)
+                    saved2 = json.loads(state_file.read_text(encoding="utf-8"))
+                    assert saved2["pipeline_mode"] == "push_to_talk"
+                    assert saved2["sleep_timeout_s"] == 75.5
+                    assert saved2["stop_words"] == ["别动", "停下"]
+                    assert saved2["wake_reply_text"] == "你好我在"
+                    assert saved2["exit_reply_text"] == "我先休息了"
+
+                    # 3) No-op re-save in read-only mode does not report spurious change
+                    async with http.post(
+                        f"{base}/api/agent/settings",
+                        headers=headers,
+                        json={"sleep_timeout_s": 75.5},
+                    ) as r:
+                        assert r.status == 200
+                        noop_data = await r.json()
+                    assert noop_data["ok"] is True
+                    assert noop_data["changed"] == []
+                    assert noop_data["persisted"] is False
+
+        # No CRITICAL logs from tmp unlink or RO write failure
+        assert not any(rec.levelno >= logging.CRITICAL for rec in caplog.records)
+
+        # 4) TOCTOU race: even if _is_readonly_dir returned False, EROFS from
+        #    _persist_agent_settings_to_yaml (including ConfigPersistenceError) falls back cleanly.
+        from ovs_agent.plugins.mcp_manager import ConfigPersistenceError
+
+        with patch(
+            "ovs_agent.plugins.debug_dashboard._is_readonly_dir", return_value=False
+        ), patch.object(
+            dashboard,
+            "_persist_agent_settings_to_yaml",
+            side_effect=ConfigPersistenceError(
+                "TMP_CLEANUP_FAILED", "Read-only file system", errno.EROFS
+            ),
+        ):
+            async with aiohttp.ClientSession() as http:
+                async with http.post(
+                    f"{base}/api/agent/settings",
+                    headers=headers,
+                    json={"sleep_timeout_s": 120.0},
+                ) as r:
+                    assert r.status == 200
+                    race_data = await r.json()
+            assert race_data["ok"] is True
+            assert race_data["persisted"] is True
+            assert race_data["persisted_to"] == str(state_file)
+            saved3 = json.loads(state_file.read_text(encoding="utf-8"))
+            assert saved3["sleep_timeout_s"] == 120.0
+    finally:
+        await dashboard.stop()
+        await app.showroom_service.close()
+
+    # 5) Simulate container restart: new ShowroomDirectorApp loads persisted overrides
+    restarted_cfg = _make_config(tmp_path)
+    restarted_cfg._source_path = yaml_path
+    restarted_app = ShowroomDirectorApp(restarted_cfg)
+    try:
+        assert restarted_cfg.pipeline_mode == "push_to_talk"
+        assert restarted_cfg.sleep_timeout_s == 120.0
+        assert restarted_cfg.stop_words == ["别动", "停下"]
+        assert restarted_cfg.wake_reply_text == "你好我在"
+        assert restarted_cfg.exit_reply_text == "我先休息了"
+        # Showroom P0 #2 safety invariant: exit_words must stay empty even if present in state file.
+        assert restarted_cfg.exit_words == []
+    finally:
+        await restarted_app.showroom_service.close()
+
+
+# ── 7. Manual wake endpoint & dashboard showroom UI contract ─────────────────
+
+
+@pytest.mark.asyncio
+async def test_showroom_wake_endpoint_auth_and_behavior(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OVS_CONTROL_API_KEY", "wake-test-key")
+    cfg = _make_config(tmp_path)
+    app = ShowroomDirectorApp(cfg)
+    dashboard, base = await _start_dashboard(app)
+    app._state = ConvState.SLEEPING
+
+    wake_calls: list[str] = []
+
+    async def _fake_wake(source: str = "external") -> None:
+        wake_calls.append(source)
+        app._state = ConvState.IDLE
+
+    app.wake = _fake_wake  # type: ignore[method-assign]
+    try:
+        async with aiohttp.ClientSession() as http:
+            # Unauthenticated request must be rejected with 401
+            async with http.post(f"{base}/api/showroom/wake") as r:
+                assert r.status == 401
+            assert wake_calls == []
+
+            # Authenticated request wakes with source="button" and arms audio
+            async with http.post(
+                f"{base}/api/showroom/wake",
+                headers={"Authorization": "Bearer wake-test-key"},
+            ) as r:
+                assert r.status == 200
+                body = await r.json()
+            assert body["ok"] is True
+            assert body["source"] == "button"
+            assert body["conv_state"] == "idle"
+            assert wake_calls == ["button"]
+            assert app.audio.armed >= 1
+    finally:
+        await dashboard.stop()
+        await app.showroom_service.close()
+
+
+def test_showroom_dashboard_static_cleanup_and_guidance() -> None:
+    static_dir = Path(__file__).resolve().parents[1] / "ovs_agent" / "plugins" / "static"
+    html = (static_dir / "dashboard.html").read_text(encoding="utf-8")
+    css = (static_dir / "dashboard.css").read_text(encoding="utf-8")
+    js = (static_dir / "dashboard.js").read_text(encoding="utf-8")
+
+    # Guidance & manual wake button in showroom card
+    assert (
+        "配对方向：由本语音端主动连接机械臂。在机械臂页面（:5000）右上角「设备与设置 → 外部接入」复制地址与接入码，填入下方并点「保存配对」。"
+        in html
+    )
+    assert 'id="btnSrWake"' in html
+    assert "手动唤醒" in html
+
+    # CSS hides irrelevant generic panels in showroom_director mode
+    for selector in (
+        "body.mode-showroom-director #modeWrap",
+        'body.mode-showroom-director .tabs .tab[data-tab="history"]',
+        "body.mode-showroom-director #tab-history",
+        "body.mode-showroom-director #llm-health-card",
+        "body.mode-showroom-director #llmEndpointSection",
+        "body.mode-showroom-director #msTab-mcp",
+        "body.mode-showroom-director #msTab-translator",
+    ):
+        assert selector in css, f"missing CSS rule for {selector}"
+
+    # JS toggles body class and calls /api/showroom/wake
+    assert 'document.body.classList.add("mode-showroom-director")' in js
+    assert 'document.body.classList.remove("mode-showroom-director")' in js
+    assert 'fetch("/api/showroom/wake"' in js

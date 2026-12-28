@@ -195,12 +195,18 @@
   msBtn.addEventListener("click", async () => {
     if (msPanel.classList.contains("hidden")) {
       msPanel.classList.remove("hidden");
-      activateSettingsTab(desiredTab, { force: true });
-      if (translatorProbe === "idle" || translatorProbe === "failed") loadTranslatorRuntime({ silent: true });
-      await loadModeOverrides(currentModeName);
+      activateSettingsTab(showroomAvailable ? "voice" : desiredTab, { force: true });
+      if (!showroomAvailable && (translatorProbe === "idle" || translatorProbe === "failed")) {
+        loadTranslatorRuntime({ silent: true });
+      }
+      if (!showroomAvailable) {
+        await loadModeOverrides(currentModeName);
+      }
       // Section moved into this panel: load its state too.
       try {
-        await Promise.all([loadAgentSettings(), loadWakewordRuntime(), loadLlmConfig()]);
+        const loaders = [loadAgentSettings(), loadWakewordRuntime()];
+        if (!showroomAvailable) loaders.push(loadLlmConfig());
+        await Promise.all(loaders);
       } catch (e) {}
     } else {
       msPanel.classList.add("hidden");
@@ -372,18 +378,22 @@
   // idle | loading | available | noop | failed
   let translatorProbe = "idle";
 
-  function msTabVisible(tab) { return !!tab && !tab.hidden; }
+  function msTabVisible(tab) {
+    if (!tab || tab.hidden) return false;
+    if (showroomAvailable && tab.dataset.tab !== "voice") return false;
+    return true;
+  }
   function msFindTab(name) { return msTabs.find((t) => t.dataset.tab === name) || null; }
   function saveDesiredTab() {
     try { localStorage.setItem(MS_TAB_KEY, desiredTab); } catch (_) {}
   }
 
-  // Shows `name` if it is a visible tab, otherwise "prompt". Does not touch
-  // desiredTab.
+  // Shows `name` if it is a visible tab, otherwise "prompt" (or "voice" in showroom mode).
+  // Does not touch desiredTab.
   function activateSettingsTab(name, opts) {
     opts = opts || {};
     let tab = msFindTab(name);
-    if (!msTabVisible(tab)) tab = msFindTab("prompt");
+    if (!msTabVisible(tab)) tab = msFindTab(showroomAvailable ? "voice" : "prompt");
     const changed = tab.dataset.tab !== msActiveTab || opts.force;
     msTabs.forEach((t) => {
       const on = t === tab;
@@ -826,7 +836,10 @@
         }
       } else {
         if (settingsPersisted) {
-          msg = "已保存并写入配置文件"; kind = "success";
+          msg = data.persisted_to
+            ? "已保存并持久化到 " + data.persisted_to
+            : "已保存并写入配置文件";
+          kind = "success";
         } else if (data.persist_error) {
           msg = "运行时已生效，写入配置文件失败: " + data.persist_error; kind = "warn";
         } else {
@@ -2691,7 +2704,7 @@
   $("btnMcpRestartNow").addEventListener("click", triggerRestartAgent);
   // The card lives in the settings panel; refresh whenever the panel opens.
   msBtn.addEventListener("click", () => {
-    if (!msPanel.classList.contains("hidden")) loadMcpServers({ silent: true });
+    if (!showroomAvailable && !msPanel.classList.contains("hidden")) loadMcpServers({ silent: true });
   });
   // loadMcpServers() is invoked after auth bootstrap (see bootstrapDashboard below).
 
@@ -2740,6 +2753,7 @@
   const srClearTokenWrap = $("srClearTokenWrap");
   const srClearToken = $("srClearToken");
   const srTestResult = $("srTestResult");
+  const btnSrWake = $("btnSrWake");
   const btnSrRefresh = $("btnSrRefresh");
   const btnSrStop = $("btnSrStop");
   const btnSrTest = $("btnSrTest");
@@ -2876,7 +2890,15 @@
       const data = await r.json();
       if (!data || !data.ok) return false;
       showroomAvailable = true;
+      document.body.classList.add("mode-showroom-director");
       srSection.classList.remove("hidden");
+      if (msBtn) msBtn.title = "唤醒词 / 对话模式 / TTS 语音设置";
+      if (msActiveTab !== "voice") activateSettingsTab("voice", { force: true });
+      const histTabBtn = document.querySelector('.tabs .tab[data-tab="history"]');
+      if (histTabBtn && histTabBtn.classList.contains("active")) {
+        const chatTabBtn = document.querySelector('.tabs .tab[data-tab="chat"]');
+        if (chatTabBtn) chatTabBtn.click();
+      }
       renderShowroomStatus(data);
       return true;
     } catch (e) {
@@ -2903,6 +2925,26 @@
 
   if (srArmUrl) {
     srArmUrl.addEventListener("input", () => { showroomArmUrlDirty = true; });
+  }
+  if (btnSrWake) {
+    btnSrWake.addEventListener("click", async () => {
+      btnSrWake.disabled = true;
+      try {
+        const r = await fetch("/api/showroom/wake", { method: "POST" });
+        const body = await r.json().catch(() => ({}));
+        if (r.status === 401) { handleUnauthorized(); return; }
+        if (r.ok && body.ok) {
+          showToast("已触发手动唤醒（状态: " + (body.conv_state || "idle") + "）", "success");
+        } else {
+          showToast("手动唤醒失败: " + (body.message || ("HTTP " + r.status)), "error", 4000);
+        }
+        await refreshShowroomStatus({ silent: true });
+      } catch (e) {
+        showToast("手动唤醒请求异常: " + e.message, "error", 4000);
+      } finally {
+        btnSrWake.disabled = false;
+      }
+    });
   }
   if (btnSrRefresh) {
     btnSrRefresh.addEventListener("click", () => {
@@ -3163,9 +3205,12 @@
     wsAllowed = true;
     connect();
     refreshModes();
-    loadMcpServers({ silent: true });
     const hasSr = await refreshShowroomStatus({ silent: true });
-    if (hasSr) startShowroomPolling();
+    if (hasSr) {
+      startShowroomPolling();
+    } else {
+      loadMcpServers({ silent: true });
+    }
   }
 
   async function handleUnauthorized() {
@@ -3246,6 +3291,7 @@
       disconnectWs();
       stopShowroomPolling();
       showroomAvailable = false;
+      document.body.classList.remove("mode-showroom-director");
       if (srSection) srSection.classList.add("hidden");
       const r = await fetch("/api/auth/status").catch(() => null);
       if (r && r.ok) {
