@@ -699,7 +699,11 @@ def test_PR142_P0_7_j4012_speech_start_period_is_900s() -> None:
 async def test_PR142_P1_8_control_auth_comma_placeholder_and_all_routes_protected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """P1 #8: 逗号空密钥/多密钥混入占位符/回环占位符均拒启动；展厅下除健康检查外所有路由均须鉴权。"""
+    """P1 #8 (aligned with passwordless default + optional OVS_CONTROL_API_KEY):
+    1-3) 逗号空密钥/多密钥混入占位符/回环占位符在启动校验阶段仍拒绝；
+    4) 显式配置 OVS_CONTROL_API_KEY 时 /api/showroom/* 与 /api/control/* 须鉴权（401/200），/health 免密 200；
+       未配置时默认免密 200，且跨站 Origin 写请求必返 403。
+    """
     # 1) Comma-only OVS_CONTROL_API_KEY refused at startup
     with pytest.raises(ValueError):
         validate_dashboard_bind_security(
@@ -730,7 +734,8 @@ async def test_PR142_P1_8_control_auth_comma_placeholder_and_all_routes_protecte
         )
     assert "replace-with-director-control-api-key" not in str(exc2.value)
 
-    # 4) Live dashboard on ShowroomDirectorApp protects /api/mcp/test & /api/agent/settings too!
+    # 4) Live dashboard: optional OVS_CONTROL_API_KEY protects /api/showroom/* & /api/control/*,
+    #    passwordless default when unset, and cross-origin write requests always return 403.
     async with FakeArmServer() as arm:
         monkeypatch.setenv("REBOT_TRIGGER_TOKEN", TEST_TOKEN)
         monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
@@ -747,22 +752,40 @@ async def test_PR142_P1_8_control_auth_comma_placeholder_and_all_routes_protecte
         base = f"http://127.0.0.1:{port}"
         try:
             async with aiohttp.ClientSession() as http:
-                # Non-health routes MUST require auth (401 without key)!
-                async with http.post(f"{base}/api/mcp/test", json={}) as r:
-                    assert r.status == 401, f"/api/mcp/test unauthenticated status={r.status}"
-                async with http.get(f"{base}/api/agent/settings") as r:
-                    assert r.status == 401, f"/api/agent/settings unauthenticated status={r.status}"
+                # Configured OVS_CONTROL_API_KEY protects /api/showroom/* & /api/control/*
+                async with http.post(f"{base}/api/showroom/stop") as r:
+                    assert r.status == 401, f"/api/showroom/stop unauthenticated status={r.status}"
+                async with http.post(f"{base}/api/control/abort") as r:
+                    assert r.status == 401, f"/api/control/abort unauthenticated status={r.status}"
+
+                auth_headers = {"Authorization": "Bearer strong-showroom-key"}
+                async with http.post(f"{base}/api/showroom/stop", headers=auth_headers) as r:
+                    assert r.status == 200, f"/api/showroom/stop authenticated status={r.status}"
+                async with http.post(f"{base}/api/control/abort", headers=auth_headers) as r:
+                    assert r.status == 200, f"/api/control/abort authenticated status={r.status}"
+
                 # Health check remains accessible without auth (200)
                 async with http.get(f"{base}/health") as r:
                     assert r.status == 200
-                # If keys become empty at runtime (","), fail closed with 401!
-                monkeypatch.setenv("OVS_CONTROL_API_KEY", ",")
+
+                # Without OVS_CONTROL_API_KEY: passwordless default (200), cross-origin write blocked (403)
+                monkeypatch.delenv("OVS_CONTROL_API_KEY", raising=False)
                 dashboard._control_api_keys = []
+                async with http.get(f"{base}/api/showroom/status") as r:
+                    assert r.status == 200, f"/api/showroom/status passwordless status={r.status}"
+                async with http.get(f"{base}/api/agent/settings") as r:
+                    assert r.status == 200, f"/api/agent/settings passwordless status={r.status}"
+                async with http.post(
+                    f"{base}/api/agent/settings",
+                    headers={"Origin": "http://evil.example"},
+                    json={"sleep_timeout_s": 60},
+                ) as r:
+                    assert r.status == 403, f"cross-origin write status={r.status}"
                 async with http.post(
                     f"{base}/api/showroom/stop",
-                    headers={"Authorization": "Bearer strong-showroom-key"},
+                    headers={"Origin": "http://evil.example"},
                 ) as r:
-                    assert r.status == 401, f"empty parsed keys did not fail closed: {r.status}"
+                    assert r.status == 403, f"cross-origin showroom stop status={r.status}"
         finally:
             await dashboard.stop()
             await app.showroom_service.close()
