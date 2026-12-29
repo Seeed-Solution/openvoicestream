@@ -225,9 +225,10 @@ class ConsoleHost:
 
         tr_backend = str(getattr(cfg, "translator_backend", "") or "").strip().lower()
         asr_lang = str((getattr(cfg, "slv_config", None) or {}).get("asr_language") or "auto")
+        doa = next((p for p in (getattr(app, "plugins", ()) or ()) if getattr(p, "is_doa_lock", False)), None)
         return {
             "default_view": self.default_view(), "app_name": app_name, "pipeline_mode": pipeline_mode,
-            "asr_language": asr_lang,
+            "asr_language": asr_lang, "doa_lock": doa.status() if doa is not None else None,
             "has_llm": has_llm, "has_modes": has_modes, "has_kws": has_kws, "has_tts": has_tts,
             "has_translator": bool(tr_backend and tr_backend not in ("none", "noop")),
             "has_mcp": getattr(self._dashboard, "_mcp_manager", None) is not None,

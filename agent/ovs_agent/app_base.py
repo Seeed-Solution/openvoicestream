@@ -769,6 +769,9 @@ class BaseApp:
     def _asr_wake_source(self):
         return next((p for p in (getattr(self, "plugins", ()) or ()) if getattr(p, "asr_sleep_wake", False)), None)
 
+    def _doa_lock(self):
+        return next((p for p in (getattr(self, "plugins", ()) or ()) if getattr(p, "is_doa_lock", False)), None)
+
     def _reset_asr_wake(self) -> None:
         src = self._asr_wake_source()
         if src is not None:
@@ -892,6 +895,8 @@ class BaseApp:
             pass
         self._set_state(ConvState.IDLE)
         self._reset_asr_wake()
+        if (doa := self._doa_lock()) is not None:
+            doa.lock_from_recent()
         self._reset_sleep_timer()
         self._arm_wake_command_timeout()
         self._play_wake_tone()
@@ -988,6 +993,8 @@ class BaseApp:
         self._first_tts_seen = False
         self._set_state(ConvState.SLEEPING)
         self._reset_asr_wake()
+        if (doa := self._doa_lock()) is not None:
+            doa.unlock()
         if self._sleep_task is not None and not self._sleep_task.done():
             self._sleep_task.cancel()
         self._sleep_task = None
@@ -2107,10 +2114,12 @@ class BaseApp:
 
                 # Update VAD first; it may transition idle→speech this chunk.
                 try:
+                    doa = self._doa_lock()
+                    allow_fn = doa.allows_onset if doa is not None else None
                     if gate_enabled and gate_open > 0.0:
-                        await self._update_vad(chunk, chunk_ms, rms=rms, min_onset_rms=gate_open)
+                        await self._update_vad(chunk, chunk_ms, rms=rms, min_onset_rms=gate_open, allow_onset_fn=allow_fn)
                     else:
-                        await self._update_vad(chunk, chunk_ms)
+                        await self._update_vad(chunk, chunk_ms, allow_onset_fn=allow_fn)
                 except Exception:
                     logger.exception("client VAD update failed")
 
@@ -3135,6 +3144,7 @@ class BaseApp:
         *,
         rms: float | None = None,
         min_onset_rms: float | None = None,
+        allow_onset_fn=None,
     ) -> None:
         """Client-side speech-end detector. Sends asr_eos to SLV after a
         period of silence following speech, so Paraformer has accumulated
@@ -3164,6 +3174,16 @@ class BaseApp:
                         self._vad_speech_ms = 0
                         self._vad_onset_peak_rms = 0.0
                         return
+                    if callable(allow_onset_fn):
+                        allowed, info = allow_onset_fn()
+                        if not allowed:
+                            self._vad_speech_ms = 0
+                            self._vad_onset_peak_rms = 0.0
+                            now_t = time.monotonic()
+                            if now_t - float(getattr(self, "_doa_reject_log_ts", 0.0)) >= 1.0:
+                                self._doa_reject_log_ts = now_t
+                                logger.info("DOA lock rejected onset: %s", info)
+                            return
                     self._vad_onset_peak_rms = 0.0
                     self._vad_state = "speech"
                     self._vad_silence_ms = 0
@@ -3227,59 +3247,56 @@ class BaseApp:
                 self._vad_speech_ms = 0
                 self._vad_onset_peak_rms = 0.0
         elif self._vad_state == "speech":
+            self._vad_speech_ms += chunk_ms
             if not is_speech:
                 self._vad_silence_ms += chunk_ms
-                if self._vad_silence_ms >= self.config.client_vad_silence_ms:
-                    if (
-                        getattr(self, "_vad_echo_segment", False)
-                        and getattr(self, "_state", ConvState.IDLE) == ConvState.SPEAKING
-                    ):
-                        # The segment was rejected as a barge-in (echo guard)
-                        # and the assistant is still talking. Ending it used to
-                        # send asr_eos and flip SPEAKING → THINKING mid-reply,
-                        # which then disabled barge-in for the rest of the reply
-                        # (both barge-in paths require SPEAKING) and let the
-                        # 3 s asr_final watchdog force IDLE while audio still
-                        # played. Measured on rk3588 (2026-09-21): echo VAD at
-                        # +230 ms, speech end at +835 ms, speaking → thinking,
-                        # and an interruption 1.2 s later was ignored.
-                        logger.info(
-                            "client VAD: echo segment ended during playback; "
-                            "not ending a user turn"
-                        )
-                        self._vad_eos_sent = True
-                    elif not self._vad_eos_sent:
-                        import time as _t
-                        drove_eos = bool(getattr(self.config, "client_vad_drive_eos", False))
-                        if drove_eos:
-                            logger.info("client VAD: speech ended -> asr_eos")
-                            await self._broadcast(
-                                "on_user_speech_end_client",
-                                {"ts": int(_t.time() * 1000), "drove_eos": True},
-                            )
-                            # Dedup: PTT/end may also try to send. Only
-                            # one asr_eos per turn — race protection.
-                            await self.send_asr_eos_once()
-                        else:
-                            logger.debug(
-                                "client VAD: speech ended (paraformer-endpoint mode, no asr_eos)"
-                            )
-                            await self._broadcast(
-                                "on_user_speech_end_client",
-                                {"ts": int(_t.time() * 1000), "drove_eos": False},
-                            )
-                        self._set_state(ConvState.THINKING)
-                        # Arm the thinking-watchdog so a wedged SLV TTS
-                        # can't strand the FSM. (Symmetric with the
-                        # server-VAD path at _dispatch_one.)
-                        self._arm_thinking_watchdog()
-                        self._vad_eos_sent = True
-                    self._vad_state = "idle"
-                    self._vad_speech_ms = 0
-                    self._vad_silence_ms = 0
-                    self._client_vad.reset()
             else:
                 self._vad_silence_ms = 0
+            try:
+                _max_s = float((getattr(cfg, "metadata", None) or {}).get("client_vad_max_speech_s", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                _max_s = 0.0
+            _force_end = _max_s > 0.0 and self._vad_speech_ms >= _max_s * 1000.0
+            if _force_end:
+                logger.info("client VAD: max speech duration %.1fs reached -> forcing speech_end", _max_s)
+            if _force_end or (not is_speech and self._vad_silence_ms >= self.config.client_vad_silence_ms):
+                if (
+                    getattr(self, "_vad_echo_segment", False)
+                    and getattr(self, "_state", ConvState.IDLE) == ConvState.SPEAKING
+                ):
+                    logger.info(
+                        "client VAD: echo segment ended during playback; "
+                        "not ending a user turn"
+                    )
+                    self._vad_eos_sent = True
+                elif not self._vad_eos_sent:
+                    import time as _t
+                    drove_eos = bool(getattr(self.config, "client_vad_drive_eos", False))
+                    if drove_eos:
+                        logger.info("client VAD: speech ended -> asr_eos")
+                        await self._broadcast(
+                            "on_user_speech_end_client",
+                            {"ts": int(_t.time() * 1000), "drove_eos": True},
+                        )
+                        await self.send_asr_eos_once()
+                    else:
+                        logger.debug(
+                            "client VAD: speech ended (paraformer-endpoint mode, no asr_eos)"
+                        )
+                        await self._broadcast(
+                            "on_user_speech_end_client",
+                            {"ts": int(_t.time() * 1000), "drove_eos": False},
+                        )
+                    self._set_state(ConvState.THINKING)
+                    self._arm_thinking_watchdog()
+                    self._vad_eos_sent = True
+                    if (doa := self._doa_lock()) is not None:
+                        doa.renew_lock()
+                self._vad_state = "idle"
+                self._vad_speech_ms = 0
+                self._vad_silence_ms = 0
+                self._vad_onset_peak_rms = 0.0
+                self._client_vad.reset()
 
     async def _slv_dispatch(self) -> None:
         """Drive SLV events into the FSM. Auto-reconnects whenever the
