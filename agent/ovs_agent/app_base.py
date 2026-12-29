@@ -130,6 +130,12 @@ def _strip_for_signal(text: str) -> str:
     return "".join(out).lower()
 
 
+def _is_low_signal_text(text: str) -> bool:
+    """Return True when ``text`` is empty, 1 visible char, or a pure filler."""
+    stripped = _strip_for_signal(text)
+    return not text.strip() or len(stripped) <= 1 or stripped in _INTERJECTIONS
+
+
 def _is_ascii_word_char(ch: str) -> bool:
     return ch.isascii() and (ch.isalnum() or ch == "_")
 
@@ -1899,7 +1905,7 @@ class BaseApp:
                         elif _act == "abort_quiet":
                             preroll.clear()
                         elif _act == "start":
-                            if not self.slv.is_healthy():
+                            if (not self.slv.is_healthy()) or self.slv.seconds_since_activity() > 30.0:
                                 try:
                                     await self.slv.reconnect()
                                 except Exception:
@@ -3406,7 +3412,7 @@ class BaseApp:
                     if matched:
                         if getattr(self, "_client_vad", None) is not None: self._client_vad.reset()
                         await self.wake(source=asr_wake.name)
-                        if rem and getattr(self, "_state", ConvState.IDLE) != ConvState.SLEEPING and not self._is_low_signal(rem):
+                        if rem and getattr(self, "_state", ConvState.IDLE) != ConvState.SLEEPING and not _is_low_signal_text(rem):
                             self._set_state(ConvState.THINKING)
                             try: await self.on_user_utterance(rem)
                             except Exception: logger.exception("one-shot wake command failed"); self._set_state(ConvState.IDLE)
@@ -3616,11 +3622,7 @@ class BaseApp:
             # after 3-4 such turns the small model latches onto the
             # pattern and replies with the same canned line forever.
             stripped_for_signal = _strip_for_signal(evt.text or "")
-            _is_low_signal = (
-                not (evt.text or "").strip()
-                or len(stripped_for_signal) <= 1
-                or stripped_for_signal in _INTERJECTIONS
-            )
+            _is_low_signal = _is_low_signal_text(evt.text or "")
             # A low-signal final that ANSWERS our client-side EOS still
             # closes the utterance: when earlier backend-endpointed
             # segments were accumulated, fall through and dispatch them

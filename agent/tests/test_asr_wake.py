@@ -116,7 +116,6 @@ def _mk_sleeping_base_app():
     app._play_wake_tone = MagicMock()
     app._speak_wake_reply = AsyncMock()
     app._set_state = lambda st: setattr(app, "_state", st)
-    app._is_low_signal = lambda t: not bool(t.strip())
     app.on_user_utterance = AsyncMock()
 
     asr_wake = AsrWakeSource(app, phrases=["Hey Jarvis"], cooldown_s=0.0)
@@ -141,12 +140,19 @@ async def test_base_app_sleeping_asr_final_routing():
     app.on_user_utterance.assert_not_awaited()
     assert app._eos_sent_this_turn is False
 
-    # 3. One-shot command wakes AND dispatches remainder utterance.
+    # 3. One-shot command wakes AND dispatches remainder utterance (no _is_low_signal stub).
     app2, asr_wake2 = _mk_sleeping_base_app()
     await app2._dispatch_one(ASRFinal(text="Hey, Jarvis, dance", session_complete=False))
     assert app2._state == ConvState.THINKING
     app2.on_user_utterance.assert_awaited_once_with("dance")
     assert asr_wake2.status()["last_wake_ts"] is not None
+
+    # 4. Low-signal filler remainder wakes to IDLE without dispatching an utterance.
+    app3, asr_wake3 = _mk_sleeping_base_app()
+    await app3._dispatch_one(ASRFinal(text="Hey, Jarvis, 嗯", session_complete=False))
+    assert app3._state == ConvState.IDLE
+    app3.on_user_utterance.assert_not_awaited()
+    assert asr_wake3.status()["last_wake_ts"] is not None
 
 
 @pytest.mark.asyncio
@@ -233,3 +239,33 @@ async def test_mic_pump_sleeping_asr_wake_does_not_touch_turn_state():
     assert app._eos_sent_this_turn is False
     app.slv.asr_eos.assert_awaited_once()
     assert app._send_audio_nonblocking.await_count >= 2
+
+
+@pytest.mark.asyncio
+async def test_mic_pump_sleeping_asr_wake_reconnects_after_idle_over_30s():
+    app, asr_wake = _mk_sleeping_base_app()
+    asr_wake._speech_min_ms = 100
+    asr_wake._silence_ms = 100
+    app._send_audio_nonblocking = AsyncMock()
+    app.slv.is_healthy = MagicMock(return_value=True)
+    app.slv.seconds_since_activity = MagicMock(return_value=45.0)
+    app.config.mic_drop_while_speaking = False
+    app.config.energy_gate_enabled = False
+    app.config.mic_makeup_gain = 1.0
+    app.config.audio_chunk_ms = 100
+    app._advertise_ready = None
+    app._last_mic_chunk_ts = 0.0
+    app._wake_mic_skip_until = 0.0
+    app._local_output_mic_suppress_until = 0.0
+
+    loud = (np.ones(1600, dtype=np.int16) * 5000).tobytes()
+
+    async def fake_capture():
+        app._client_vad.is_speech = MagicMock(return_value=True)
+        yield loud
+
+    app.audio.start_capture = fake_capture
+    await app._mic_pump()
+
+    app.slv.reconnect.assert_awaited_once()
+    app._send_audio_nonblocking.assert_awaited_once()
