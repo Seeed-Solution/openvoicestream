@@ -754,6 +754,14 @@ class BaseApp:
 
     # ── pipeline_mode: wake / sleep / sleep-timer ──────────────────
 
+    def _asr_wake_source(self):
+        return next((p for p in (getattr(self, "plugins", ()) or ()) if getattr(p, "asr_sleep_wake", False)), None)
+
+    def _reset_asr_wake(self) -> None:
+        src = self._asr_wake_source()
+        if src is not None:
+            src.reset_sleep_vad_state()
+
     async def wake(self, source: str = "external") -> None:
         """Transition SLEEPING → IDLE and (re-)arm the sleep timer.
 
@@ -871,6 +879,7 @@ class BaseApp:
         except Exception:  # pragma: no cover - defensive
             pass
         self._set_state(ConvState.IDLE)
+        self._reset_asr_wake()
         self._reset_sleep_timer()
         self._arm_wake_command_timeout()
         self._play_wake_tone()
@@ -966,6 +975,7 @@ class BaseApp:
             drain_task.cancel()
         self._first_tts_seen = False
         self._set_state(ConvState.SLEEPING)
+        self._reset_asr_wake()
         if self._sleep_task is not None and not self._sleep_task.done():
             self._sleep_task.cancel()
         self._sleep_task = None
@@ -1877,10 +1887,33 @@ class BaseApp:
                 # echo, and forwarding it opens a server-VAD segment that never
                 # cleanly ends → wedges the continuous-dialogue loop.
                 _st = getattr(self, "_state", ConvState.IDLE)
-                if _st == ConvState.SLEEPING or (
-                    drop_while_speaking
-                    and _st in (ConvState.SPEAKING, ConvState.THINKING)
-                ):
+                if _st == ConvState.SLEEPING:
+                    asr_wake = self._asr_wake_source()
+                    is_reconn = getattr(self.slv, "is_reconnecting", None)
+                    if asr_wake is not None and self._client_vad is not None and not (callable(is_reconn) and is_reconn()):
+                        _arr = _np.frombuffer(chunk, dtype=_np.int16)
+                        _rms = float(_np.sqrt(_np.mean((_arr.astype(_np.float32) / 32768.0) ** 2))) if _arr.size else 0.0
+                        _act = asr_wake.process_sleep_chunk(chunk, chunk_ms=chunk_ms, is_speech=self._client_vad.is_speech(chunk), rms=_rms)
+                        if _act == "idle":
+                            preroll.append(chunk)
+                        elif _act == "abort_quiet":
+                            preroll.clear()
+                        elif _act == "start":
+                            if not self.slv.is_healthy():
+                                try:
+                                    await self.slv.reconnect()
+                                except Exception:
+                                    asr_wake.reset_sleep_vad_state(); preroll.clear(); continue
+                            for _buf in preroll.drain():
+                                await self._send_audio_nonblocking(_buf)
+                            await self._send_audio_nonblocking(chunk)
+                        elif _act in ("stream", "eos"):
+                            await self._send_audio_nonblocking(chunk)
+                            if _act == "eos":
+                                await self.slv.asr_eos()
+                        continue
+                    preroll.clear(); _reset_energy_gate(_st.value); continue
+                if drop_while_speaking and _st in (ConvState.SPEAKING, ConvState.THINKING):
                     # Also clear pre-roll so we don't leak pre-sleep / TTS-echo
                     # audio into the next user utterance.
                     preroll.clear()
@@ -3367,6 +3400,16 @@ class BaseApp:
                         await self._readvertise_after_reconnect()  # (#38)
                     except Exception:
                         logger.exception("SLV reconnect failed (sleeping)")
+                asr_wake = self._asr_wake_source()
+                if asr_wake is not None:
+                    matched, rem = await asr_wake.handle_sleep_asr_final("" if evt.duplicate_of_streamed else (evt.text or ""))
+                    if matched:
+                        if getattr(self, "_client_vad", None) is not None: self._client_vad.reset()
+                        await self.wake(source=asr_wake.name)
+                        if rem and getattr(self, "_state", ConvState.IDLE) != ConvState.SLEEPING and not self._is_low_signal(rem):
+                            self._set_state(ConvState.THINKING)
+                            try: await self.on_user_utterance(rem)
+                            except Exception: logger.exception("one-shot wake command failed"); self._set_state(ConvState.IDLE)
                 return
             # TTS frames during SLEEPING shouldn't normally arrive (we
             # aborted on sleep), but if they do, ignore — playback is
