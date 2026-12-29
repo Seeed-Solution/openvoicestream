@@ -44,7 +44,7 @@ The images do **not** bind-mount voxedge and do **not** carry a wheel from this
 repo. Every device Dockerfile installs an exact published version:
 
 ```dockerfile
-ARG VOXEDGE_VERSION=0.0.15a5
+ARG VOXEDGE_VERSION=0.0.15a6
 RUN pip install "voxedge==${VOXEDGE_VERSION}"
 ```
 

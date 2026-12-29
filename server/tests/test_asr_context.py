@@ -622,24 +622,28 @@ def test_trt_edge_llm_asr_config_optional_min_single_segment_s(monkeypatch, capl
     from server.core import voxedge_backend_config as vbc
     import voxedge.backends.jetson.trt_edge_llm_asr as trt_mod
 
-    # On voxedge==0.0.15a5 (no min_single_segment_s field): logs warning, does not crash.
+    # On voxedge>=0.0.15a6 (min_single_segment_s present on TRTEdgeLLMASRConfig):
+    # forwards the override cleanly without logging a warning.
     with caplog.at_level(logging.WARNING, logger="server.core.voxedge_backend_config"):
-        cfg = vbc.build_trt_edge_llm_asr_config(env={"OVS_ASR_MIN_SINGLE_SEGMENT_S": "0.15"})
+        cfg = vbc.build_trt_edge_llm_asr_config(env={"OVS_ASR_MIN_SINGLE_SEGMENT_S": "0.25"})
     assert cfg.stream_mode == "accumulate"
-    assert "min_single_segment_s" in caplog.text
+    assert cfg.min_single_segment_s == pytest.approx(0.25)
+    assert "min_single_segment_s" not in caplog.text
 
-    # On future voxedge with min_single_segment_s field: forwards value cleanly.
+    # On legacy voxedge (no min_single_segment_s field): logs warning, does not crash.
     @dataclasses.dataclass
-    class _FutureCfg:
+    class _LegacyCfg:
         stream_mode: str = "accumulate"
         max_slots: int = 1
-        min_single_segment_s: float = 0.4
 
-    monkeypatch.setattr(trt_mod, "build_config_from_env", lambda env=None: _FutureCfg())
-    cfg_future = vbc.build_trt_edge_llm_asr_config(
-        env={"OVS_ASR_MIN_SINGLE_SEGMENT_S": "0.15"}
-    )
-    assert cfg_future.min_single_segment_s == pytest.approx(0.15)
+    caplog.clear()
+    monkeypatch.setattr(trt_mod, "build_config_from_env", lambda env=None: _LegacyCfg())
+    with caplog.at_level(logging.WARNING, logger="server.core.voxedge_backend_config"):
+        cfg_legacy = vbc.build_trt_edge_llm_asr_config(
+            env={"OVS_ASR_MIN_SINGLE_SEGMENT_S": "0.15"}
+        )
+    assert cfg_legacy.stream_mode == "accumulate"
+    assert "min_single_segment_s" in caplog.text
 
 
 # ── 5. _v2v_asr_stream_options Context Support ──────────────────────────────

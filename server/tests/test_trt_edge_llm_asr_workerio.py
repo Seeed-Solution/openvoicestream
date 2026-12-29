@@ -78,6 +78,9 @@ class _FakeProc:
         self.stdin = _FakeStdin()
         self.stdout = _FakeStdoutQueue()
 
+    def poll(self) -> int | None:
+        return None
+
 
 def _make_backend_with_wio() -> tuple[TRTEdgeLLMASRBackend, _FakeProc, WorkerIO]:
     """Build a backend wired to a fake subprocess + WorkerIO.
