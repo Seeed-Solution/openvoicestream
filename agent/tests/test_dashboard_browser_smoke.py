@@ -10,7 +10,6 @@ browser execution whenever Chromium is installed.
 from __future__ import annotations
 
 import asyncio
-import shutil
 import threading
 from pathlib import Path
 from typing import Any
@@ -18,6 +17,8 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 import pytest
+
+from ._browser_helpers import sync_launch_chromium
 
 from ovs_agent.apps.showroom_director.app import ShowroomDirectorApp
 from ovs_agent.config import Config
@@ -134,17 +135,6 @@ def _make_showroom_config(tmp_path: Path) -> Config:
     )
 
 
-def _find_chromium_executable() -> str | None:
-    for candidate in ("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"):
-        if Path(candidate).is_file():
-            return candidate
-    for name in ("chromium", "chromium-browser", "google-chrome"):
-        found = shutil.which(name)
-        if found:
-            return found
-    return None
-
-
 def _start_server_in_thread(factory):
     """Run an aiohttp stub SLV + DebugDashboardPlugin on a dedicated background event loop."""
     ready = threading.Event()
@@ -211,21 +201,10 @@ def _start_server_in_thread(factory):
     return result["base_url"], _shutdown
 
 
-def _launch_chromium(playwright_obj):
-    exe = _find_chromium_executable()
-    launch_kwargs: dict[str, Any] = {"headless": True, "args": ["--no-sandbox"]}
-    if exe:
-        launch_kwargs["executable_path"] = exe
-    return playwright_obj.chromium.launch(**launch_kwargs)
-
-
 def _run_browser_checks(base_url: str, *, expect_showroom: bool) -> None:
     pw_mod = pytest.importorskip("playwright.sync_api", reason="playwright not installed")
     with pw_mod.sync_playwright() as p:
-        try:
-            browser = _launch_chromium(p)
-        except Exception as exc:
-            pytest.skip(f"Chromium unavailable in this environment: {exc}")
+        browser = sync_launch_chromium(p, args=["--no-sandbox"])
         try:
             context = browser.new_context()
             page = context.new_page()

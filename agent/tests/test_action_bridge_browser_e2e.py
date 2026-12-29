@@ -6,7 +6,6 @@ browser verification against ShowroomDirectorApp + a mock external action servic
 from __future__ import annotations
 
 import asyncio
-import shutil
 import threading
 import uuid
 from pathlib import Path
@@ -14,6 +13,8 @@ from typing import Any
 
 from aiohttp import web
 import pytest
+
+from ._browser_helpers import sync_launch_chromium
 
 from ovs_agent.apps.showroom_director.app import ShowroomDirectorApp
 from ovs_agent.config import Config
@@ -110,17 +111,6 @@ def _make_showroom_config(tmp_path: Path) -> Config:
             },
         },
     )
-
-
-def _find_chromium_executable() -> str | None:
-    for candidate in ("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"):
-        if Path(candidate).is_file():
-            return candidate
-    for name in ("chromium", "chromium-browser", "google-chrome"):
-        found = shutil.which(name)
-        if found:
-            return found
-    return None
 
 
 def _start_stack(tmp_path: Path):
@@ -308,14 +298,7 @@ def test_action_bridge_full_browser_e2e(
         base_url = state["base_url"]
         arm_url = state["arm_url"]
         with pw_mod.sync_playwright() as p:
-            exe = _find_chromium_executable()
-            launch_kwargs: dict[str, Any] = {"headless": True, "args": ["--no-sandbox"]}
-            if exe:
-                launch_kwargs["executable_path"] = exe
-            try:
-                browser = p.chromium.launch(**launch_kwargs)
-            except Exception as exc:
-                pytest.skip(f"Chromium unavailable in this environment: {exc}")
+            browser = sync_launch_chromium(p, args=["--no-sandbox"])
             try:
                 page = browser.new_page(viewport={"width": 1280, "height": 860})
                 page_errors: list[str] = []

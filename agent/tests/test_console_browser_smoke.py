@@ -1,13 +1,13 @@
 """Real Headless Chromium smoke tests for the generic `/console` view."""
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from ._browser_helpers import async_launch_chromium
 from ovs_agent.audio_io import AudioIO
 from ovs_agent.event_bus import EventBus
 from ovs_agent.plugins.console_host import ConsoleExtensionSpec
@@ -55,14 +55,6 @@ def _mk_app(port: int, *, with_kws: bool = False):
     return app
 
 
-def _launch_kwargs() -> dict:
-    kwargs: dict = {"headless": True}
-    system_chromium = shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
-    if system_chromium:
-        kwargs["executable_path"] = system_chromium
-    return kwargs
-
-
 async def _open_console_page(browser, url: str):
     page = await browser.new_page(viewport={"width": 1280, "height": 860})
     page_errors: list[str] = []
@@ -72,13 +64,6 @@ async def _open_console_page(browser, url: str):
     await page.goto(url, wait_until="networkidle")
     await page.wait_for_selector("#waveCanvas", timeout=8000)
     return page, page_errors, console_errors
-
-
-async def _launch_browser(p):
-    try:
-        return await p.chromium.launch(**_launch_kwargs())
-    except Exception as exc:
-        pytest.skip(f"Chromium not installed or failed to launch: {exc}")
 
 
 @pytest.mark.asyncio
@@ -91,7 +76,7 @@ async def test_console_pure_base_state(unused_tcp_port):
     await plugin.start()
     try:
         async with pw.async_playwright() as p:
-            browser = await _launch_browser(p)
+            browser = await async_launch_chromium(p)
             try:
                 page, page_errors, console_errors = await _open_console_page(
                     browser, f"http://127.0.0.1:{unused_tcp_port}/console"
@@ -151,7 +136,7 @@ async def test_console_broken_extension_isolation(unused_tcp_port, tmp_path: Pat
     await plugin.start()
     try:
         async with pw.async_playwright() as p:
-            browser = await _launch_browser(p)
+            browser = await async_launch_chromium(p)
             try:
                 page, page_errors, console_errors = await _open_console_page(
                     browser, f"http://127.0.0.1:{unused_tcp_port}/console"
@@ -190,7 +175,7 @@ async def test_console_dual_theme_and_kws_english_warning(unused_tcp_port):
     await plugin.start()
     try:
         async with pw.async_playwright() as p:
-            browser = await _launch_browser(p)
+            browser = await async_launch_chromium(p)
             try:
                 page, page_errors, console_errors = await _open_console_page(
                     browser, f"http://127.0.0.1:{unused_tcp_port}/console"
@@ -259,7 +244,7 @@ async def test_console_audio_volume_slider_and_ws_sync(unused_tcp_port, tmp_path
     await plugin.start()
     try:
         async with pw.async_playwright() as p:
-            browser = await _launch_browser(p)
+            browser = await async_launch_chromium(p)
             try:
                 base = f"http://127.0.0.1:{unused_tcp_port}"
                 page, page_errors, console_errors = await _open_console_page(

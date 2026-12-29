@@ -62,6 +62,7 @@ class RuntimeKwsSource(WakeSource):
         )
         self._compiled = None
         self._stream = None
+        self._active_stream = None
         self._warm_stream = None
         self._stream_samples: int = 0
         self._warm_samples: int = 0
@@ -117,6 +118,7 @@ class RuntimeKwsSource(WakeSource):
     def _publish_stream(self, compiled, stream) -> None:
         self._compiled = compiled
         self._stream = stream
+        self._active_stream = stream
         self._phrases = compiled.phrases
         self._warm_stream = None
         self._stream_samples = 0
@@ -206,6 +208,70 @@ class RuntimeKwsSource(WakeSource):
             if time.monotonic() - started > 30.0:
                 backoff = 0.5
 
+    def _process_samples(self, samples: np.ndarray, sr: int) -> str | None:
+        """Run one chunk through primary/warmup KWS streams and manage rotation."""
+        stream = self._stream
+        if stream is None or samples.size == 0:
+            return None
+        if stream is not self._active_stream or self._compiled is None:
+            self._warm_stream = None
+            self._warm_samples = 0
+            if stream is not self._active_stream:
+                self._stream_samples = 0
+                self._active_stream = stream
+
+        n = int(samples.size)
+        rotate_samples = int(round(self._stream_rotate_s * sr)) if self._stream_rotate_s > 0.0 else 0
+        warmup_samples = int(round(self._stream_warmup_s * sr)) if rotate_samples > 0 else 0
+
+        kw1 = self._backend.detect(stream, samples, sr)
+        self._stream_samples += n
+        kw2 = None
+
+        if rotate_samples > 0 and self._compiled is not None and self._stream is stream:
+            if (
+                self._warm_stream is None
+                and self._stream_samples >= max(1, rotate_samples - warmup_samples)
+            ):
+                try:
+                    self._warm_stream = self._backend.create_stream(self._compiled)
+                    self._warm_samples = 0
+                except Exception:
+                    logger.warning(
+                        "runtime KWS warmup stream creation failed; continuing on primary",
+                        exc_info=True,
+                    )
+            if self._warm_stream is not None:
+                kw2 = self._backend.detect(self._warm_stream, samples, sr)
+                self._warm_samples += n
+
+        keyword = kw1 or kw2
+        if keyword:
+            warm = self._warm_stream
+            self._warm_stream = None
+            self._warm_samples = 0
+            self._stream_samples = 0
+            reset_fn = getattr(self._backend, "reset_stream", None)
+            if callable(reset_fn):
+                if self._stream is stream:
+                    reset_fn(stream)
+                if warm is not None and warm is not stream:
+                    reset_fn(warm)
+            return keyword
+
+        if (
+            rotate_samples > 0
+            and self._warm_stream is not None
+            and self._stream is stream
+            and self._stream_samples >= rotate_samples
+        ):
+            self._stream = self._warm_stream
+            self._stream_samples = self._warm_samples
+            self._warm_stream = None
+            self._warm_samples = 0
+            self._active_stream = self._stream
+        return None
+
     async def _run_once(self) -> None:
         await asyncio.sleep(0.5)
         start_tap = getattr(self.app.audio, "start_capture_tap", None)
@@ -214,7 +280,6 @@ class RuntimeKwsSource(WakeSource):
             return
         tap = await start_tap()
         logger.info("RuntimeKwsSource: loop entered, waiting for audio")
-        active_stream = None
         try:
             while not self._stopped:
                 chunk = await tap.get()
@@ -223,72 +288,15 @@ class RuntimeKwsSource(WakeSource):
                 if pcm.size == 0:
                     continue
                 samples = pcm.astype(np.float32) / 32768.0
-                stream = self._stream
-                if stream is None:
-                    continue
-                if stream is not active_stream or self._compiled is None:
-                    self._warm_stream = None
-                    self._warm_samples = 0
-                    if stream is not active_stream:
-                        self._stream_samples = 0
-                        active_stream = stream
-
-                n = int(samples.size)
                 sr = int(getattr(self.app.config, "audio_input_sample_rate", 16000))
-                rotate_samples = int(round(self._stream_rotate_s * sr)) if self._stream_rotate_s > 0.0 else 0
-                warmup_samples = int(round(self._stream_warmup_s * sr)) if rotate_samples > 0 else 0
-
-                kw1 = self._backend.detect(stream, samples, sr)
-                self._stream_samples += n
-                kw2 = None
-
-                if rotate_samples > 0 and self._compiled is not None and self._stream is stream:
-                    if (
-                        self._warm_stream is None
-                        and self._stream_samples >= max(1, rotate_samples - warmup_samples)
-                    ):
-                        try:
-                            self._warm_stream = self._backend.create_stream(self._compiled)
-                            self._warm_samples = 0
-                        except Exception:
-                            logger.warning(
-                                "runtime KWS warmup stream creation failed; continuing on primary",
-                                exc_info=True,
-                            )
-                    if self._warm_stream is not None:
-                        kw2 = self._backend.detect(self._warm_stream, samples, sr)
-                        self._warm_samples += n
-
-                keyword = kw1 or kw2
-                if keyword:
-                    warm = self._warm_stream
-                    self._warm_stream = None
-                    self._warm_samples = 0
-                    self._stream_samples = 0
-                    reset_fn = getattr(self._backend, "reset_stream", None)
-                    if callable(reset_fn):
-                        if self._stream is stream:
-                            reset_fn(stream)
-                        if warm is not None and warm is not stream:
-                            reset_fn(warm)
-                    if self._cooldown_ok():
-                        self._last_wake_ts = time.monotonic()
-                        logger.info("WAKE detected: keyword=%s", keyword)
-                        try:
-                            await self.app.wake(source=self.name)
-                        except Exception:
-                            logger.exception("app.wake() failed")
-                elif (
-                    rotate_samples > 0
-                    and self._warm_stream is not None
-                    and self._stream is stream
-                    and self._stream_samples >= rotate_samples
-                ):
-                    self._stream = self._warm_stream
-                    self._stream_samples = self._warm_samples
-                    self._warm_stream = None
-                    self._warm_samples = 0
-                    active_stream = self._stream
+                keyword = self._process_samples(samples, sr)
+                if keyword and self._cooldown_ok():
+                    self._last_wake_ts = time.monotonic()
+                    logger.info("WAKE detected: keyword=%s", keyword)
+                    try:
+                        await self.app.wake(source=self.name)
+                    except Exception:
+                        logger.exception("app.wake() failed")
         finally:
             stop_tap = getattr(self.app.audio, "stop_capture_tap", None)
             if callable(stop_tap):
