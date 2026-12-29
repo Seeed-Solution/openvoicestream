@@ -33,6 +33,8 @@ class RuntimeKwsSource(WakeSource):
         model_config: dict[str, Any] | None = None,
         compiler_config: dict[str, Any] | None = None,
         cooldown_s: float = 2.0,
+        stream_rotate_s: float | None = None,
+        stream_warmup_s: float | None = None,
         backend=None,
         compiler=None,
     ) -> None:
@@ -42,6 +44,13 @@ class RuntimeKwsSource(WakeSource):
         self._phrases = tuple(phrases)
         self._cooldown_s = float(cooldown_s)
         self._model_config = model_config
+        raw_rotate = model_config.get("stream_rotate_s", 12.0) if stream_rotate_s is None else stream_rotate_s
+        raw_warmup = model_config.get("stream_warmup_s", 3.0) if stream_warmup_s is None else stream_warmup_s
+        self._stream_rotate_s = float(raw_rotate)
+        if self._stream_rotate_s > 0.0:
+            self._stream_warmup_s = max(0.0, min(float(raw_warmup), self._stream_rotate_s / 2.0))
+        else:
+            self._stream_warmup_s = 0.0
         self._backend = backend or SherpaKwsBackend(model_config)
         self._compiler = compiler or PhraseCompiler(
             tokens=str(compiler_config.get("tokens") or model_config.get("tokens") or ""),
@@ -51,7 +60,11 @@ class RuntimeKwsSource(WakeSource):
             tokens_type=str(compiler_config.get("tokens_type") or "phone+ppinyin"),
             timeout_s=float(compiler_config.get("timeout_s", 10.0)),
         )
+        self._compiled = None
         self._stream = None
+        self._warm_stream = None
+        self._stream_samples: int = 0
+        self._warm_samples: int = 0
         self._supervisor_task: asyncio.Task | None = None
         self._run_task: asyncio.Task | None = None
         self._stopped = False
@@ -101,6 +114,14 @@ class RuntimeKwsSource(WakeSource):
         if task is not None and not task.done():
             task.cancel()
 
+    def _publish_stream(self, compiled, stream) -> None:
+        self._compiled = compiled
+        self._stream = stream
+        self._phrases = compiled.phrases
+        self._warm_stream = None
+        self._stream_samples = 0
+        self._warm_samples = 0
+
     def setup(self) -> bool:
         try:
             compiled = self._compiler.compile(self._phrases)
@@ -110,8 +131,7 @@ class RuntimeKwsSource(WakeSource):
         except Exception:
             logger.exception("runtime KWS setup failed; wake source disabled")
             return False
-        self._phrases = compiled.phrases
-        self._stream = stream
+        self._publish_stream(compiled, stream)
         logger.info("RuntimeKwsSource ready: %d phrase(s)", len(self._phrases))
         return True
 
@@ -131,8 +151,7 @@ class RuntimeKwsSource(WakeSource):
             # safety for the shared native KeywordSpotter instance.
             stream = self._backend.create_stream(compiled)
             old_phrases = set(self._phrases)
-            self._stream = stream
-            self._phrases = compiled.phrases
+            self._publish_stream(compiled, stream)
             if hasattr(self.app, "config"):
                 existing = [
                     phrase
@@ -195,6 +214,7 @@ class RuntimeKwsSource(WakeSource):
             return
         tap = await start_tap()
         logger.info("RuntimeKwsSource: loop entered, waiting for audio")
+        active_stream = None
         try:
             while not self._stopped:
                 chunk = await tap.get()
@@ -206,18 +226,69 @@ class RuntimeKwsSource(WakeSource):
                 stream = self._stream
                 if stream is None:
                     continue
-                keyword = self._backend.detect(
-                    stream,
-                    samples,
-                    int(getattr(self.app.config, "audio_input_sample_rate", 16000)),
-                )
-                if keyword and self._cooldown_ok():
-                    self._last_wake_ts = time.monotonic()
-                    logger.info("WAKE detected: keyword=%s", keyword)
-                    try:
-                        await self.app.wake(source=self.name)
-                    except Exception:
-                        logger.exception("app.wake() failed")
+                if stream is not active_stream or self._compiled is None:
+                    self._warm_stream = None
+                    self._warm_samples = 0
+                    if stream is not active_stream:
+                        self._stream_samples = 0
+                        active_stream = stream
+
+                n = int(samples.size)
+                sr = int(getattr(self.app.config, "audio_input_sample_rate", 16000))
+                rotate_samples = int(round(self._stream_rotate_s * sr)) if self._stream_rotate_s > 0.0 else 0
+                warmup_samples = int(round(self._stream_warmup_s * sr)) if rotate_samples > 0 else 0
+
+                kw1 = self._backend.detect(stream, samples, sr)
+                self._stream_samples += n
+                kw2 = None
+
+                if rotate_samples > 0 and self._compiled is not None and self._stream is stream:
+                    if (
+                        self._warm_stream is None
+                        and self._stream_samples >= max(1, rotate_samples - warmup_samples)
+                    ):
+                        try:
+                            self._warm_stream = self._backend.create_stream(self._compiled)
+                            self._warm_samples = 0
+                        except Exception:
+                            logger.warning(
+                                "runtime KWS warmup stream creation failed; continuing on primary",
+                                exc_info=True,
+                            )
+                    if self._warm_stream is not None:
+                        kw2 = self._backend.detect(self._warm_stream, samples, sr)
+                        self._warm_samples += n
+
+                keyword = kw1 or kw2
+                if keyword:
+                    warm = self._warm_stream
+                    self._warm_stream = None
+                    self._warm_samples = 0
+                    self._stream_samples = 0
+                    reset_fn = getattr(self._backend, "reset_stream", None)
+                    if callable(reset_fn):
+                        if self._stream is stream:
+                            reset_fn(stream)
+                        if warm is not None and warm is not stream:
+                            reset_fn(warm)
+                    if self._cooldown_ok():
+                        self._last_wake_ts = time.monotonic()
+                        logger.info("WAKE detected: keyword=%s", keyword)
+                        try:
+                            await self.app.wake(source=self.name)
+                        except Exception:
+                            logger.exception("app.wake() failed")
+                elif (
+                    rotate_samples > 0
+                    and self._warm_stream is not None
+                    and self._stream is stream
+                    and self._stream_samples >= rotate_samples
+                ):
+                    self._stream = self._warm_stream
+                    self._stream_samples = self._warm_samples
+                    self._warm_stream = None
+                    self._warm_samples = 0
+                    active_stream = self._stream
         finally:
             stop_tap = getattr(self.app.audio, "stop_capture_tap", None)
             if callable(stop_tap):
