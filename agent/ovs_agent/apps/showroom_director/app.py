@@ -5,7 +5,7 @@ RuntimeKwsSource) with strict showroom invariants:
   - Client-loop ONLY (refuses startup if server_loop or OVS_AGENT_SERVER_LOOP=1)
   - tools_enabled MUST be False; dedicated empty ToolRegistry (arm is NEVER an LLM tool)
   - Strict metadata.showroom YAML & env token validation at startup
-  - Non-loopback dashboard bind without OVS_CONTROL_API_KEY refused at startup
+  - Optional OVS_CONTROL_API_KEY protection on /api/control/* and /api/showroom/* (open by default when unset)
   - Shared ShowroomService for voice Mode, BaseApp stop-intent bridge, and
     :18000 button endpoints (POST /api/showroom/action, POST /api/showroom/stop)
   - Optional ReachyPlugin registered ONLY when reachy.enabled is True
@@ -35,7 +35,6 @@ from ovs_agent.tools import ToolRegistry
 from ovs_agent.wake_sources.runtime_kws import RuntimeKwsSource
 
 from .arm_client import ARM_AUTH_REQUIRED_HINT, ArmClient, ArmTargetStore
-from .auth import ShowroomAuthManager, validate_password_strength
 from .catalog import CatalogSync
 from .config import (
     ShowroomConfig,
@@ -375,18 +374,6 @@ class ShowroomDirectorApp(MultiModeApp):
 
     AUDIO_IO_CLASS = TappedAudioIO
     dashboard_control_auth_prefixes: tuple[str, ...] = ("/api/showroom/",)
-    dashboard_auth_all_routes: bool = True
-    dashboard_require_control_auth: bool = True
-    dashboard_auth_exempt_paths: tuple[str, ...] = (
-        "/health",
-        "/healthz",
-        "/",
-        "/api/auth/status",
-        "/api/auth/setup",
-        "/api/auth/login",
-        "/api/auth/logout",
-    )
-    dashboard_auth_exempt_prefixes: tuple[str, ...] = ("/static/",)
 
     def __init__(self, config: Any) -> None:
         # 1. Fail fast BEFORE initializing pipeline / plugins.
@@ -486,9 +473,8 @@ class ShowroomDirectorApp(MultiModeApp):
         self.tool_registry = ToolRegistry()
 
         # 4. Build arm target store (persisted state overrides YAML/env fallback),
-        #    auth manager, arm client, optional Reachy plugin, unified service, router, and mode.
+        #    arm client, optional Reachy plugin, unified service, router, and mode.
         self.arm_target_store = ArmTargetStore(self.showroom_config.arm.state_path)
-        self.auth_manager = ShowroomAuthManager(self.showroom_config.auth_state_path)
         self.arm_client = ArmClient(self.showroom_config.arm)
         persisted_arm = self.arm_target_store.load()
         if persisted_arm is not None:
@@ -695,25 +681,12 @@ class ShowroomDirectorApp(MultiModeApp):
             service.record_asr(text, language=detected_language)
         await super().on_user_utterance(text, detected_language)
 
-    def check_dashboard_auth(self, request: Any) -> bool:
-        """Accept valid ovs_session cookie (+ same-origin check on writes / /ws)."""
-        mgr = getattr(self, "auth_manager", None)
-        if mgr is None:
-            return False
-        return mgr.check_cookie_auth(request, enforce_origin=True)
-
     def register_dashboard_routes(self, web_app: Any, dashboard: Any) -> None:  # noqa: ARG002
-        """Mount showroom button, pairing, observability, auth, and health endpoints onto :18000."""
+        """Mount showroom button, pairing, observability, and health endpoints onto :18000."""
         # Re-verify bind security right before binding the socket.
         validate_dashboard_bind_security()
         web_app.router.add_get("/health", self._api_showroom_health)
         web_app.router.add_get("/healthz", self._api_showroom_health)
-        # First-run password & session auth endpoints
-        web_app.router.add_get("/api/auth/status", self._api_auth_status)
-        web_app.router.add_post("/api/auth/setup", self._api_auth_setup)
-        web_app.router.add_post("/api/auth/login", self._api_auth_login)
-        web_app.router.add_post("/api/auth/logout", self._api_auth_logout)
-        web_app.router.add_post("/api/auth/password", self._api_auth_password)
         # Showroom control, observability, and runtime arm pairing endpoints
         web_app.router.add_post("/api/showroom/action", self._api_showroom_action)
         web_app.router.add_post("/api/showroom/stop", self._api_showroom_stop)
@@ -728,195 +701,6 @@ class ShowroomDirectorApp(MultiModeApp):
         from aiohttp import web
 
         return web.json_response({"ok": True, "app": "showroom_director"})
-
-    # ── /api/auth/* ─────────────────────────────────────────────────
-
-    async def _api_auth_status(self, request: Any) -> Any:
-        from aiohttp import web
-
-        return web.json_response(self.auth_manager.status_payload(request))
-
-    async def _api_auth_setup(self, request: Any) -> Any:
-        from aiohttp import web
-
-        if self.auth_manager.has_password() or self.auth_manager.env_keys():
-            return web.json_response(
-                {
-                    "ok": False,
-                    "code": "ALREADY_CONFIGURED",
-                    "message": "authentication is already configured",
-                },
-                status=409,
-            )
-        try:
-            body = await request.json()
-        except Exception:
-            return web.json_response(
-                {"ok": False, "code": "INVALID_JSON", "message": "invalid JSON body"},
-                status=400,
-            )
-        if not isinstance(body, dict):
-            return web.json_response(
-                {"ok": False, "code": "INVALID_BODY", "message": "request body must be an object"},
-                status=422,
-            )
-        try:
-            password = validate_password_strength(body.get("password"))
-        except ValueError as exc:
-            return web.json_response(
-                {"ok": False, "code": "INVALID_PASSWORD", "message": str(exc)},
-                status=422,
-            )
-        await asyncio.to_thread(self.auth_manager.set_password, password)
-        self.auth_manager.clear_login_failures(request)
-        cookie_val = self.auth_manager.issue_session_cookie(kind="p")
-        resp = web.json_response(
-            {
-                "ok": True,
-                "auth_mode": "password",
-                "authenticated": True,
-                "setup_required": False,
-                "password_configured": True,
-                "env_api_key_active": bool(self.auth_manager.env_keys()),
-            }
-        )
-        self.auth_manager.set_cookie_on_response(resp, request, cookie_val)
-        return resp
-
-    async def _api_auth_login(self, request: Any) -> Any:
-        from aiohttp import web
-
-        allowed, retry_after = self.auth_manager.check_rate_limit(request)
-        if not allowed:
-            return web.json_response(
-                {
-                    "ok": False,
-                    "code": "RATE_LIMITED",
-                    "message": f"too many failed login attempts; retry in {retry_after}s",
-                },
-                status=429,
-                headers={"Retry-After": str(retry_after)},
-            )
-        try:
-            body = await request.json()
-        except Exception:
-            return web.json_response(
-                {"ok": False, "code": "INVALID_JSON", "message": "invalid JSON body"},
-                status=400,
-            )
-        if not isinstance(body, dict):
-            return web.json_response(
-                {"ok": False, "code": "INVALID_BODY", "message": "request body must be an object"},
-                status=422,
-            )
-        password = body.get("password")
-        token = body.get("token")
-        cookie_kind: str | None = None
-        if isinstance(password, str) and password:
-            if await asyncio.to_thread(self.auth_manager.verify_password, password):
-                cookie_kind = "p"
-            elif not self.auth_manager.has_password() and self.auth_manager.verify_env_token(password):
-                cookie_kind = "t"
-        elif isinstance(token, str) and token.strip():
-            if self.auth_manager.verify_env_token(token):
-                cookie_kind = "t"
-        else:
-            return web.json_response(
-                {"ok": False, "code": "MISSING_CREDENTIALS", "message": "provide password or token"},
-                status=422,
-            )
-
-        if cookie_kind is None:
-            self.auth_manager.record_login_failure(request)
-            return web.json_response(
-                {"ok": False, "code": "INVALID_CREDENTIALS", "message": "invalid credentials"},
-                status=401,
-            )
-
-        self.auth_manager.clear_login_failures(request)
-        cookie_val = self.auth_manager.issue_session_cookie(kind=cookie_kind)
-        resp = web.json_response(
-            {
-                "ok": True,
-                "auth_mode": "password" if self.auth_manager.has_password() else "token",
-                "authenticated": True,
-                "setup_required": False,
-                "password_configured": self.auth_manager.has_password(),
-                "env_api_key_active": bool(self.auth_manager.env_keys()),
-            }
-        )
-        self.auth_manager.set_cookie_on_response(resp, request, cookie_val)
-        return resp
-
-    async def _api_auth_logout(self, request: Any) -> Any:  # noqa: ARG002
-        from aiohttp import web
-
-        resp = web.json_response({"ok": True, "authenticated": False})
-        self.auth_manager.clear_cookie_on_response(resp)
-        return resp
-
-    async def _api_auth_password(self, request: Any) -> Any:
-        from aiohttp import web
-
-        has_pw = self.auth_manager.has_password()
-        has_env = bool(self.auth_manager.env_keys())
-        if not has_pw and not has_env:
-            return web.json_response(
-                {
-                    "ok": False,
-                    "code": "PASSWORD_NOT_CONFIGURED",
-                    "message": "password is not configured yet; use /api/auth/setup first",
-                },
-                status=409,
-            )
-        try:
-            body = await request.json()
-        except Exception:
-            return web.json_response(
-                {"ok": False, "code": "INVALID_JSON", "message": "invalid JSON body"},
-                status=400,
-            )
-        if not isinstance(body, dict):
-            return web.json_response(
-                {"ok": False, "code": "INVALID_BODY", "message": "request body must be an object"},
-                status=422,
-            )
-        current_pw = body.get("current_password")
-        new_pw = body.get("new_password")
-        if not isinstance(current_pw, str) or not current_pw:
-            return web.json_response(
-                {"ok": False, "code": "INVALID_PASSWORD", "message": "current password is incorrect"},
-                status=401,
-            )
-        if has_pw:
-            valid_current = await asyncio.to_thread(self.auth_manager.verify_password, current_pw)
-        else:
-            valid_current = self.auth_manager.verify_env_token(current_pw)
-        if not valid_current:
-            return web.json_response(
-                {"ok": False, "code": "INVALID_PASSWORD", "message": "current password is incorrect"},
-                status=401,
-            )
-        try:
-            validated_new = validate_password_strength(new_pw)
-        except ValueError as exc:
-            return web.json_response(
-                {"ok": False, "code": "INVALID_PASSWORD", "message": str(exc)},
-                status=422,
-            )
-        await asyncio.to_thread(self.auth_manager.set_password, validated_new)
-        cookie_val = self.auth_manager.issue_session_cookie(kind="p")
-        resp = web.json_response(
-            {
-                "ok": True,
-                "message": "password updated",
-                "auth_mode": "password",
-                "password_configured": True,
-                "env_api_key_active": has_env,
-            }
-        )
-        self.auth_manager.set_cookie_on_response(resp, request, cookie_val)
-        return resp
 
     # ── /api/showroom/* ─────────────────────────────────────────────
 

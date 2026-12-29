@@ -28,6 +28,7 @@
 
   // ── state ─────────────────────────────────────────────────────────
   let paused = false;
+  let showroomAvailable = false;
   const MAX_EVENT_ROWS = 500;
   const sessionStartMs = Date.now();
 
@@ -142,7 +143,7 @@
       modeMenu.classList.add("hidden");
     }
   });
-  // refreshModes() is invoked after auth bootstrap (see bootstrapDashboard below).
+  // refreshModes() is invoked on dashboard startup (see bootstrapDashboard below).
   // Event-driven now: on `mode_registered` event the backend tells us to
   // refresh. No periodic polling.
 
@@ -1690,7 +1691,7 @@
 
     if (ev === "mode_registered") {
       // Backend says a new mode was registered after start; refresh dropdown.
-      // refreshModes() is invoked after auth bootstrap (see bootstrapDashboard below).
+      // refreshModes() is invoked on dashboard startup (see bootstrapDashboard below).
       return;
     }
 
@@ -2714,11 +2715,11 @@
   msBtn.addEventListener("click", () => {
     if (!showroomAvailable && !msPanel.classList.contains("hidden")) loadMcpServers({ silent: true });
   });
-  // loadMcpServers() is invoked after auth bootstrap (see bootstrapDashboard below).
+  // loadMcpServers() is invoked on dashboard startup (see bootstrapDashboard below).
 
   // ── WS connection ────────────────────────────────────────────────
   let ws = null;
-  let wsAllowed = false;
+  let wsAllowed = true;
   let wsReconnectTimer = null;
   function disconnectWs() {
     wsAllowed = false;
@@ -2741,7 +2742,7 @@
   }
 
   // ── Showroom 语音与机械臂配对 panel ──────────────────────────────
-  let showroomAvailable = false;
+  // showroomAvailable is declared in top-level state so msTabVisible() can read it safely.
   let showroomPollTimer = null;
   let showroomRefreshDebounce = null;
   let showroomArmUrlDirty = false;
@@ -2870,7 +2871,7 @@
               body: JSON.stringify({ action: act.key }),
             });
             const body = await r.json().catch(() => ({}));
-            if (r.status === 401) { handleUnauthorized(); return; }
+            if (r.status === 401) { showToast("需要 OVS_CONTROL_API_KEY 鉴权 (HTTP 401)", "error"); return; }
             if (body.started) {
               showToast("已触发动作: " + act.key, "success");
             } else {
@@ -2893,10 +2894,16 @@
     try {
       const r = await fetch("/api/showroom/status");
       if (r.status === 404) return false;
-      if (r.status === 401) { handleUnauthorized(); return false; }
+      if (r.status === 401) {
+        if (!(opts && opts.silent)) showToast("需要 OVS_CONTROL_API_KEY 鉴权 (HTTP 401)", "error");
+        return false;
+      }
       if (!r.ok) return false;
       const data = await r.json();
-      if (!data || !data.ok) return false;
+      if (!data || !data.ok) {
+        document.body.classList.remove("mode-showroom-director");
+        return false;
+      }
       showroomAvailable = true;
       document.body.classList.add("mode-showroom-director");
       srSection.classList.remove("hidden");
@@ -2942,7 +2949,7 @@
       try {
         const r = await fetch("/api/showroom/wake", { method: "POST" });
         const body = await r.json().catch(() => ({}));
-        if (r.status === 401) { handleUnauthorized(); return; }
+        if (r.status === 401) { showToast("需要 OVS_CONTROL_API_KEY 鉴权 (HTTP 401)", "error"); return; }
         if (r.ok && body.ok) {
           showToast("已触发手动唤醒（状态: " + (body.conv_state || "idle") + "）", "success");
         } else {
@@ -2968,7 +2975,7 @@
       try {
         const r = await fetch("/api/showroom/stop", { method: "POST" });
         const body = await r.json().catch(() => ({}));
-        if (r.status === 401) { handleUnauthorized(); return; }
+        if (r.status === 401) { showToast("需要 OVS_CONTROL_API_KEY 鉴权 (HTTP 401)", "error"); return; }
         if (r.ok && body.ok) {
           showToast("已发送停止指令", "success");
         } else {
@@ -3007,7 +3014,11 @@
           body: JSON.stringify(payload),
         });
         const data = await r.json().catch(() => ({}));
-        if (r.status === 401) { handleUnauthorized(); return; }
+        if (r.status === 401) {
+          srTestResult.className = "sr-test-result err";
+          srTestResult.textContent = "✗ 需要 OVS_CONTROL_API_KEY 鉴权 (HTTP 401)";
+          return;
+        }
         if (data.ok) {
           const names = (data.actions || []).map((a) => a.key).join(", ");
           srTestResult.className = "sr-test-result ok";
@@ -3053,7 +3064,11 @@
           body: JSON.stringify(payload),
         });
         const data = await r.json().catch(() => ({}));
-        if (r.status === 401) { handleUnauthorized(); return; }
+        if (r.status === 401) {
+          srTestResult.className = "sr-test-result err";
+          srTestResult.textContent = "✗ 需要 OVS_CONTROL_API_KEY 鉴权 (HTTP 401)";
+          return;
+        }
         if (!r.ok) {
           srTestResult.className = "sr-test-result err";
           srTestResult.textContent = "✗ 保存失败：" + (data.message || ("HTTP " + r.status));
@@ -3080,7 +3095,7 @@
       try {
         const r = await fetch("/api/showroom/arm", { method: "DELETE" });
         const data = await r.json().catch(() => ({}));
-        if (r.status === 401) { handleUnauthorized(); return; }
+        if (r.status === 401) { showToast("需要 OVS_CONTROL_API_KEY 鉴权 (HTTP 401)", "error"); return; }
         if (!r.ok) {
           showToast("断开配对失败: HTTP " + r.status, "error");
           return;
@@ -3100,296 +3115,18 @@
     });
   }
 
-  // ── First-run password setup / login & account controls ──────────
-  const authOverlay = $("authOverlay");
-  const authTitle = $("authTitle");
-  const authSubtitle = $("authSubtitle");
-  const authForm = $("authForm");
-  const authPrimaryLabel = $("authPrimaryLabel");
-  const authPassword = $("authPassword");
-  const authConfirmGroup = $("authConfirmGroup");
-  const authPasswordConfirm = $("authPasswordConfirm");
-  const authTokenToggleWrap = $("authTokenToggleWrap");
-  const btnAuthSwitchMode = $("btnAuthSwitchMode");
-  const authError = $("authError");
-  const btnAuthSubmit = $("btnAuthSubmit");
-  const btnChangePw = $("btnChangePw");
-  const btnLogout = $("btnLogout");
-  const changePwModal = $("changePwModal");
-  const changePwForm = $("changePwForm");
-  const cpCurrent = $("cpCurrent");
-  const cpNew = $("cpNew");
-  const cpConfirm = $("cpConfirm");
-  const cpError = $("cpError");
-
-  let authState = null;
-  let authUiMode = "login_password"; // "setup" | "login_password" | "login_token"
-
-  function showAuthError(msg) {
-    if (!msg) {
-      authError.classList.add("hidden");
-      authError.textContent = "";
-    } else {
-      authError.textContent = msg;
-      authError.classList.remove("hidden");
-    }
-  }
-
-  function renderAuthOverlay(status) {
-    authState = status;
-    showAuthError("");
-    authPassword.value = "";
-    authPasswordConfirm.value = "";
-    if (status.setup_required) {
-      authUiMode = "setup";
-    } else if (status.auth_mode === "token" && !status.password_configured) {
-      authUiMode = "login_token";
-    } else {
-      authUiMode = "login_password";
-    }
-    applyAuthUiMode();
-    authOverlay.classList.remove("hidden");
-    authPassword.focus();
-  }
-
-  function applyAuthUiMode() {
-    showAuthError("");
-    const st = authState || {};
-    if (authUiMode === "setup") {
-      authTitle.textContent = "首次访问 · 设置管理员密码";
-      authSubtitle.textContent = "请设置 8–128 位管理员密码，之后可通过浏览器管理语音与机械臂配对。";
-      authPrimaryLabel.textContent = "新管理员密码";
-      authPassword.placeholder = "请输入 8–128 位密码";
-      authPassword.autocomplete = "new-password";
-      authConfirmGroup.classList.remove("hidden");
-      btnAuthSubmit.textContent = "注册并进入控制台";
-      authTokenToggleWrap.classList.add("hidden");
-    } else if (authUiMode === "login_token") {
-      authTitle.textContent = "使用 API Token 登录";
-      authSubtitle.textContent = "输入 OVS_CONTROL_API_KEY 完成登录。";
-      authPrimaryLabel.textContent = "API Token (OVS_CONTROL_API_KEY)";
-      authPassword.placeholder = "请输入 OVS_CONTROL_API_KEY";
-      authPassword.autocomplete = "off";
-      authConfirmGroup.classList.add("hidden");
-      btnAuthSubmit.textContent = "登录";
-      if (st.password_configured) {
-        btnAuthSwitchMode.textContent = "改用管理员密码登录";
-        authTokenToggleWrap.classList.remove("hidden");
-      } else {
-        authTokenToggleWrap.classList.add("hidden");
-      }
-    } else {
-      authTitle.textContent = "管理员登录";
-      authSubtitle.textContent = "请输入管理员密码以访问展厅控制台。";
-      authPrimaryLabel.textContent = "管理员密码";
-      authPassword.placeholder = "请输入管理员密码";
-      authPassword.autocomplete = "current-password";
-      authConfirmGroup.classList.add("hidden");
-      btnAuthSubmit.textContent = "登录";
-      if (st.env_api_key_active) {
-        btnAuthSwitchMode.textContent = "改用 API Token 登录";
-        authTokenToggleWrap.classList.remove("hidden");
-      } else {
-        authTokenToggleWrap.classList.add("hidden");
-      }
-    }
-  }
-
-  function updateToolbarAuthButtons(status) {
-    if (!status) {
-      btnChangePw.classList.add("hidden");
-      btnLogout.classList.add("hidden");
-      return;
-    }
-    btnLogout.classList.toggle("hidden", !status.authenticated);
-    btnChangePw.classList.toggle(
-      "hidden",
-      !(status.authenticated && (status.password_configured || status.env_api_key_active)),
-    );
-    btnChangePw.textContent = status.password_configured ? "修改密码" : "设置密码";
-  }
-
-  async function onAuthenticated(status) {
-    authOverlay.classList.add("hidden");
-    updateToolbarAuthButtons(status);
+  // ── Dashboard bootstrap (passwordless internal panel by default) ──
+  async function bootstrapDashboard() {
     wsAllowed = true;
     connect();
     refreshModes();
-    const hasSr = await refreshShowroomStatus({ silent: true });
-    if (hasSr) {
-      startShowroomPolling();
+    const srMeta = document.querySelector('meta[name="ovs-showroom"]');
+    if (srMeta && srMeta.getAttribute("content") === "1") {
+      const hasSr = await refreshShowroomStatus({ silent: true });
+      if (hasSr) startShowroomPolling();
     } else {
       loadMcpServers({ silent: true });
     }
-  }
-
-  async function handleUnauthorized() {
-    disconnectWs();
-    stopShowroomPolling();
-    try {
-      const r = await fetch("/api/auth/status");
-      if (r.ok) {
-        const st = await r.json();
-        updateToolbarAuthButtons(st);
-        if (!st.authenticated) renderAuthOverlay(st);
-      }
-    } catch (e) {}
-  }
-
-  if (btnAuthSwitchMode) {
-    btnAuthSwitchMode.addEventListener("click", () => {
-      const st = authState || {};
-      if (authUiMode === "login_password") {
-        authUiMode = "login_token";
-      } else if (authUiMode === "login_token") {
-        authUiMode = st.password_configured ? "login_password" : "setup";
-      }
-      applyAuthUiMode();
-      authPassword.focus();
-    });
-  }
-
-  if (authForm) {
-    authForm.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      showAuthError("");
-      const val = authPassword.value;
-      if (authUiMode === "setup") {
-        if (val.length < 8 || val.length > 128) {
-          showAuthError("密码长度需在 8–128 位之间");
-          return;
-        }
-        if (val !== authPasswordConfirm.value) {
-          showAuthError("两次输入的密码不一致");
-          return;
-        }
-      } else if (!val) {
-        showAuthError(authUiMode === "login_token" ? "请输入 API Token" : "请输入管理员密码");
-        return;
-      }
-      btnAuthSubmit.disabled = true;
-      try {
-        const endpoint = authUiMode === "setup" ? "/api/auth/setup" : "/api/auth/login";
-        const body = authUiMode === "login_token" ? { token: val } : { password: val };
-        const r = await fetch(endpoint, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-        });
-        const data = await r.json().catch(() => ({}));
-        if (!r.ok) {
-          showAuthError(data.message || ("认证失败 (HTTP " + r.status + ")"));
-          if (r.status === 409) {
-            const stResp = await fetch("/api/auth/status");
-            if (stResp.ok) renderAuthOverlay(await stResp.json());
-          }
-          return;
-        }
-        await onAuthenticated(data);
-        showToast(authUiMode === "setup" ? "管理员密码已注册并登录" : "登录成功", "success");
-      } catch (e) {
-        showAuthError("请求失败：" + e.message);
-      } finally {
-        btnAuthSubmit.disabled = false;
-      }
-    });
-  }
-
-  if (btnLogout) {
-    btnLogout.addEventListener("click", async () => {
-      try { await fetch("/api/auth/logout", { method: "POST" }); } catch (e) {}
-      disconnectWs();
-      stopShowroomPolling();
-      showroomAvailable = false;
-      document.body.classList.remove("mode-showroom-director");
-      const sendInputEl = $("sendInput");
-      if (sendInputEl) sendInputEl.placeholder = "跳过麦克风直接发文字给助手…";
-      if (srSection) srSection.classList.add("hidden");
-      const r = await fetch("/api/auth/status").catch(() => null);
-      if (r && r.ok) {
-        const st = await r.json();
-        updateToolbarAuthButtons(st);
-        renderAuthOverlay(st);
-      }
-      showToast("已退出登录", "success");
-    });
-  }
-
-  function closeChangePwModal() {
-    changePwModal.classList.add("hidden");
-    cpCurrent.value = ""; cpNew.value = ""; cpConfirm.value = "";
-    cpError.classList.add("hidden"); cpError.textContent = "";
-  }
-  if (btnChangePw) {
-    btnChangePw.addEventListener("click", () => {
-      changePwModal.classList.remove("hidden");
-      cpCurrent.focus();
-    });
-  }
-  if ($("btnChangePwClose")) $("btnChangePwClose").addEventListener("click", closeChangePwModal);
-  if ($("btnChangePwCancel")) $("btnChangePwCancel").addEventListener("click", closeChangePwModal);
-  if (changePwForm) {
-    changePwForm.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      cpError.classList.add("hidden"); cpError.textContent = "";
-      if (!cpCurrent.value) {
-        cpError.textContent = "请输入当前密码"; cpError.classList.remove("hidden"); return;
-      }
-      if (cpNew.value.length < 8 || cpNew.value.length > 128) {
-        cpError.textContent = "新密码长度需在 8–128 位之间"; cpError.classList.remove("hidden"); return;
-      }
-      if (cpNew.value !== cpConfirm.value) {
-        cpError.textContent = "两次输入的新密码不一致"; cpError.classList.remove("hidden"); return;
-      }
-      try {
-        const r = await fetch("/api/auth/password", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ current_password: cpCurrent.value, new_password: cpNew.value }),
-        });
-        const data = await r.json().catch(() => ({}));
-        if (!r.ok) {
-          cpError.textContent = data.message || ("修改失败 (HTTP " + r.status + ")");
-          cpError.classList.remove("hidden");
-          return;
-        }
-        closeChangePwModal();
-        showToast("管理员密码已更新，其余会话已失效", "success", 3000);
-      } catch (e) {
-        cpError.textContent = "请求失败：" + e.message;
-        cpError.classList.remove("hidden");
-      }
-    });
-  }
-
-  async function bootstrapDashboard() {
-    try {
-      const r = await fetch("/api/auth/status");
-      if (r.status === 404) {
-        // Non-showroom app without /api/auth/* -> preserve original open behavior.
-        updateToolbarAuthButtons(null);
-        wsAllowed = true;
-        connect();
-        refreshModes();
-        loadMcpServers({ silent: true });
-        return;
-      }
-      if (r.ok) {
-        const st = await r.json();
-        if (st.authenticated) {
-          await onAuthenticated(st);
-        } else {
-          updateToolbarAuthButtons(st);
-          renderAuthOverlay(st);
-        }
-        return;
-      }
-    } catch (e) {}
-    // Fallback if status probe failed unexpectedly
-    wsAllowed = true;
-    connect();
-    refreshModes();
-    loadMcpServers({ silent: true });
   }
   bootstrapDashboard();
 })();

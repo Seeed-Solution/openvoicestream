@@ -1,5 +1,5 @@
 """Tests for showroom_director arm decoupling, runtime pairing, observability,
-and :18000 first-run browser password authentication + CLI hot-reload.
+passwordless default :18000 access, optional OVS_CONTROL_API_KEY, and cross-origin CSRF guard.
 """
 from __future__ import annotations
 
@@ -14,8 +14,6 @@ from aiohttp import web
 import pytest
 
 from ovs_agent.apps.showroom_director.app import ShowroomDirectorApp
-from ovs_agent.apps.showroom_director.auth import SESSION_COOKIE_NAME, ShowroomAuthManager
-from ovs_agent.apps.showroom_director import auth_cli
 from ovs_agent.apps.showroom_director.config import (
     parse_showroom_config,
     validate_dashboard_bind_security,
@@ -485,11 +483,11 @@ async def test_runtime_arm_pairing_auth_free_and_persistence(
         await app2.showroom_service.close()
 
 
-# ── 4. :18000 first-run browser password setup, cookie/Origin security, CLI hot-reload ──
+# ── 4. :18000 passwordless default, cross-origin Origin 403, optional OVS_CONTROL_API_KEY ──
 
 
 @pytest.mark.asyncio
-async def test_dashboard_first_run_password_auth_origin_check_and_cli_hot_reload(
+async def test_dashboard_passwordless_default_cross_origin_guard_and_optional_api_key(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -498,272 +496,159 @@ async def test_dashboard_first_run_password_auth_origin_check_and_cli_hot_reload
     monkeypatch.delenv("REBOT_TRIGGER_TOKEN", raising=False)
     monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
 
-    auth_file = tmp_path / "auth.json"
     app = ShowroomDirectorApp(_make_config(tmp_path, arm={"base_url": ""}))
     dashboard, base = await _start_dashboard(app)
-    same_origin = {"Origin": base}
     evil_origin = {"Origin": "http://evil.example"}
 
     try:
-        async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as http:
-            # 1) Unauthenticated browser can load frontend shell & /api/auth/status,
-            #    and admin token is NOT leaked in HTML, while ALL other APIs and /ws return 401!
+        async with aiohttp.ClientSession() as http:
+            # 1) Passwordless by default: no auth wall, /api/auth/* removed (404), core endpoints open (200)
             async with http.get(f"{base}/") as r:
                 assert r.status == 200
                 html = await r.text()
-                assert "authOverlay" in html
+                assert "authOverlay" not in html
+                assert "changePwModal" not in html
+                assert "btnChangePw" not in html
+                assert "btnLogout" not in html
                 assert "showroomSection" in html
-                assert '<meta name="ovs-admin-token" content="">' in html
+                assert 'name="ovs-showroom" content="1"' in html
             async with http.get(f"{base}/static/dashboard.js") as r:
                 assert r.status == 200
             async with http.get(f"{base}/health") as r:
                 assert r.status == 200
             async with http.get(f"{base}/api/auth/status") as r:
-                assert r.status == 200
-                st = await r.json()
-                assert st == {
-                    "auth_mode": "setup_required",
-                    "authenticated": False,
-                    "setup_required": True,
-                    "password_configured": False,
-                    "env_api_key_active": False,
-                }
+                assert r.status == 404
 
-            for method, path in (
-                ("GET", "/api/showroom/status"),
-                ("POST", "/api/showroom/stop"),
-                ("POST", "/api/auth/password"),
-                ("GET", "/api/agent/settings"),
-                ("GET", "/ws"),
+            for method, path, kwargs in (
+                ("GET", "/api/showroom/status", {}),
+                ("POST", "/api/showroom/wake", {}),
+                ("POST", "/api/agent/settings", {"json": {"sleep_timeout_s": 90}}),
+                ("POST", "/api/showroom/stop", {}),
             ):
-                async with http.request(method, f"{base}{path}") as r:
-                    assert r.status == 401, f"{method} {path} unexpectedly returned {r.status}"
+                async with http.request(method, f"{base}{path}", **kwargs) as r:
+                    assert r.status == 200, f"{method} {path} expected 200 got {r.status}"
 
-            # 2) First-run password setup validates length (8..128) and issues HttpOnly SameSite=Strict cookie
-            async with http.post(f"{base}/api/auth/setup", json={"password": "short"}) as r:
-                assert r.status == 422
-
-            async with http.post(
-                f"{base}/api/auth/setup",
-                json={"password": "MyShowroomPassword!1"},
-            ) as r:
-                assert r.status == 200
-                set_cookie = r.headers.get("Set-Cookie", "")
-                assert SESSION_COOKIE_NAME in set_cookie
-                assert "HttpOnly" in set_cookie
-                assert "SameSite=Strict" in set_cookie
-            assert stat.S_IMODE(auth_file.stat().st_mode) == 0o600
-
-            # Second setup attempt is rejected with 409 ALREADY_CONFIGURED
-            async with http.post(
-                f"{base}/api/auth/setup",
-                json={"password": "AnotherPassword!2"},
-            ) as r:
-                assert r.status == 409
-                assert (await r.json())["code"] == "ALREADY_CONFIGURED"
-
-            # 3) Cookie grants access to protected GET, same-origin writes, and same-origin /ws,
-            #    while cross-origin writes & /ws are rejected (401)!
-            async with http.get(f"{base}/api/showroom/status") as r:
-                assert r.status == 200
-            async with http.post(f"{base}/api/showroom/stop", headers=same_origin) as r:
-                assert r.status == 200
-            async with http.post(f"{base}/api/showroom/stop", headers=evil_origin) as r:
-                assert r.status == 401
-            async with http.post(f"{base}/api/showroom/stop") as r:
-                # Missing Origin/Referer on cookie-authenticated write -> rejected
-                assert r.status == 401
-
+            # WebSocket connects directly without cookies or tokens
+            same_origin = {"Origin": base}
             async with http.ws_connect(f"{base}/ws", headers=same_origin) as ws:
                 msg = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
                 assert msg["event"] == "snapshot"
-            with pytest.raises(aiohttp.WSServerHandshakeError) as ws_err:
-                async with http.ws_connect(f"{base}/ws", headers=evil_origin):
-                    pass
-            assert ws_err.value.status == 401
 
-            # 4) Change password rotates cookie_secret and invalidates prior cookie
-            from yarl import URL
+            # 2) Cross-origin Origin header on ANY write request -> 403
+            for method, path, payload in (
+                ("POST", "/api/agent/settings", {"sleep_timeout_s": 60}),
+                ("POST", "/api/showroom/action", {"action": "dance"}),
+                ("PUT", "/api/showroom/arm", {"base_url": "http://127.0.0.1:5000", "token": ""}),
+                ("DELETE", "/api/showroom/arm", None),
+                ("POST", "/api/showroom/stop", None),
+            ):
+                req_kwargs: dict[str, Any] = {"headers": evil_origin}
+                if payload is not None:
+                    req_kwargs["json"] = payload
+                async with http.request(method, f"{base}{path}", **req_kwargs) as r:
+                    assert r.status == 403, f"cross-origin {method} {path} expected 403 got {r.status}"
 
-            old_cookie = http.cookie_jar.filter_cookies(URL(base))[SESSION_COOKIE_NAME].value
+            # Origin: null (sandboxed iframe / file://) on write request -> 403
             async with http.post(
-                f"{base}/api/auth/password",
-                json={"current_password": "wrong-password", "new_password": "NewPassword!2026"},
+                f"{base}/api/agent/settings",
+                headers={"Origin": "null"},
+                json={"sleep_timeout_s": 60},
+            ) as r:
+                assert r.status == 403
+
+            # Same-origin Origin header on write request -> allowed (200)
+            async with http.post(
+                f"{base}/api/agent/settings",
                 headers=same_origin,
+                json={"sleep_timeout_s": 90},
+            ) as r:
+                assert r.status == 200
+
+            # 3) Optional OVS_CONTROL_API_KEY: when explicitly set, enforces 401/200
+            monkeypatch.setenv("OVS_CONTROL_API_KEY", "optional-ops-key")
+            async with http.post(f"{base}/api/showroom/wake") as r:
+                assert r.status == 401
+            async with http.post(
+                f"{base}/api/showroom/action", json={"action": "dance"}
+            ) as r:
+                assert r.status == 401
+            async with http.put(
+                f"{base}/api/showroom/arm",
+                json={"base_url": "http://127.0.0.1:5000", "token": ""},
             ) as r:
                 assert r.status == 401
             async with http.post(
-                f"{base}/api/auth/password",
-                json={"current_password": "MyShowroomPassword!1", "new_password": "NewPassword!2026"},
-                headers=same_origin,
+                f"{base}/api/showroom/wake",
+                headers={"Authorization": "Bearer optional-ops-key"},
             ) as r:
                 assert r.status == 200
-            # New cookie works; old cookie no longer validates!
-            async with http.get(f"{base}/api/showroom/status") as r:
-                assert r.status == 200
-            assert app.auth_manager.verify_session_cookie(old_cookie) is False
-
-            # 5) CLI `set-password` hot-reloads immediately without restarting server!
-            assert auth_cli.main(
-                ["set-password", "--state-path", str(auth_file), "--password", "CliResetPass!99"]
-            ) == 0
-            # Existing browser cookie is immediately invalidated
-            async with http.get(f"{base}/api/showroom/status") as r:
-                assert r.status == 401
-            # Login with new CLI password succeeds
             async with http.post(
-                f"{base}/api/auth/login",
-                json={"password": "CliResetPass!99"},
+                f"{base}/api/showroom/wake",
+                headers={"X-OVS-Control-Token": "optional-ops-key"},
             ) as r:
                 assert r.status == 200
-            async with http.get(f"{base}/api/showroom/status") as r:
-                assert r.status == 200
-
-            # 6) CLI `reset` hot-reloads immediately back to setup_required and invalidates cookie!
-            assert auth_cli.main(["reset", "--state-path", str(auth_file)]) == 0
-            async with http.get(f"{base}/api/showroom/status") as r:
-                assert r.status == 401
-            async with http.get(f"{base}/api/auth/status") as r:
-                st = await r.json()
-                assert st["setup_required"] is True
-                assert st["authenticated"] is False
-
-            # 7) CLI `status` outputs valid JSON
-            assert auth_cli.main(["status", "--state-path", str(auth_file)]) == 0
-
-            # 8) Login rate limiting + env token login compatibility
-            monkeypatch.setenv("OVS_CONTROL_API_KEY", "legacy-env-key")
-            for _ in range(10):
-                async with http.post(
-                    f"{base}/api/auth/login", json={"password": "wrong-attempt"}
-                ) as r:
-                    assert r.status == 401
-            async with http.post(
-                f"{base}/api/auth/login", json={"password": "wrong-attempt"}
-            ) as r:
-                assert r.status == 429
-            # Clear rate limit window for env token login test
-            app.auth_manager._failures_by_ip.clear()
-            async with http.post(
-                f"{base}/api/auth/login", json={"token": "legacy-env-key"}
-            ) as r:
-                assert r.status == 200
-            async with http.get(f"{base}/api/showroom/status") as r:
-                assert r.status == 200
-            async with http.post(f"{base}/api/auth/logout") as r:
-                assert r.status == 200
-            async with http.get(f"{base}/api/showroom/status") as r:
-                assert r.status == 401
     finally:
         await dashboard.stop()
         await app.showroom_service.close()
 
 
 @pytest.mark.asyncio
-async def test_auth_setup_blocked_when_env_key_active_and_token_user_upgrades_via_password_endpoint(
+async def test_arm_token_write_only_never_echoed_and_auth_free_pairing(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Security regression:
-    1) When OVS_CONTROL_API_KEY is configured (without auth.json), unauthenticated
-       POST /api/auth/setup MUST return 409 ALREADY_CONFIGURED (cannot hijack login).
-    2) An authenticated token-mode user can upgrade to password mode via
-       POST /api/auth/password using current_password=<OVS_CONTROL_API_KEY>.
-    3) Per-IP failure tracking enforces bounded max_tracked_ips LRU eviction.
-    """
+    """Saving arm token persists 0600 and status only returns has_token=true; empty token pairs auth-free."""
     monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
-    monkeypatch.setenv("OVS_CONTROL_API_KEY", "ops-env-secret-key")
+    monkeypatch.delenv("OVS_CONTROL_API_KEY", raising=False)
     monkeypatch.delenv("REBOT_TRIGGER_TOKEN", raising=False)
     monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
 
-    auth_file = tmp_path / "auth.json"
-    app = ShowroomDirectorApp(_make_config(tmp_path, arm={"base_url": ""}))
-    dashboard, base = await _start_dashboard(app)
-    same_origin = {"Origin": base}
+    state_file = tmp_path / "arm_target.json"
+    async with _StubArmServer(required_token=None) as arm_open, _StubArmServer(
+        required_token="super-secret-arm-token"
+    ) as arm_authed:
+        app = ShowroomDirectorApp(
+            _make_config(
+                tmp_path,
+                arm={"base_url": "", "catalog_sync": True, "state_path": str(state_file)},
+            )
+        )
+        dashboard, base = await _start_dashboard(app)
+        try:
+            async with aiohttp.ClientSession() as http:
+                # 1) Save token -> never echoed in PUT or GET /api/showroom/status
+                async with http.put(
+                    f"{base}/api/showroom/arm",
+                    json={"base_url": arm_authed.base_url, "token": "super-secret-arm-token"},
+                ) as r:
+                    assert r.status == 200
+                    put_text = await r.text()
+                    assert "super-secret-arm-token" not in put_text
+                    assert json.loads(put_text)["has_token"] is True
+                assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
 
-    try:
-        async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as http:
-            # 1) Unauthenticated attacker CANNOT call POST /api/auth/setup when env key is set!
-            async with http.get(f"{base}/api/auth/status") as r:
-                assert r.status == 200
-                st = await r.json()
-                assert st["auth_mode"] == "token"
-                assert st["setup_required"] is False
-                assert st["env_api_key_active"] is True
-                assert st["password_configured"] is False
+                async with http.get(f"{base}/api/showroom/status") as r:
+                    assert r.status == 200
+                    st_text = await r.text()
+                    assert "super-secret-arm-token" not in st_text
+                    st = json.loads(st_text)
+                    assert st["has_token"] is True
+                    assert "token" not in st
 
-            async with http.post(
-                f"{base}/api/auth/setup",
-                json={"password": "AttackerTakeover!123"},
-            ) as r:
-                assert r.status == 409
-                body = await r.json()
-                assert body["code"] == "ALREADY_CONFIGURED"
-            assert not auth_file.exists()
-
-            # Unauthenticated POST /api/auth/password is also blocked (401)
-            async with http.post(
-                f"{base}/api/auth/password",
-                json={"current_password": "ops-env-secret-key", "new_password": "AdminUpgrade!2026"},
-                headers=same_origin,
-            ) as r:
-                assert r.status == 401
-
-            # 2) Authenticated token-mode login -> upgrade to password via POST /api/auth/password
-            async with http.post(
-                f"{base}/api/auth/login",
-                json={"token": "ops-env-secret-key"},
-            ) as r:
-                assert r.status == 200
-
-            # Wrong current_password (not matching env key) -> 401
-            async with http.post(
-                f"{base}/api/auth/password",
-                json={"current_password": "wrong-env-key", "new_password": "AdminUpgrade!2026"},
-                headers=same_origin,
-            ) as r:
-                assert r.status == 401
-            assert not auth_file.exists()
-
-            # Correct env key in current_password -> upgrades to password mode & rotates cookie
-            async with http.post(
-                f"{base}/api/auth/password",
-                json={"current_password": "ops-env-secret-key", "new_password": "AdminUpgrade!2026"},
-                headers=same_origin,
-            ) as r:
-                assert r.status == 200
-                up = await r.json()
-                assert up["ok"] is True
-                assert up["auth_mode"] == "password"
-                assert up["password_configured"] is True
-                assert SESSION_COOKIE_NAME in r.headers.get("Set-Cookie", "")
-            assert auth_file.is_file()
-
-            # Newly issued password cookie works, and logging in with the new password succeeds
-            async with http.get(f"{base}/api/showroom/status") as r:
-                assert r.status == 200
-            async with http.post(f"{base}/api/auth/logout") as r:
-                assert r.status == 200
-            async with http.post(
-                f"{base}/api/auth/login",
-                json={"password": "AdminUpgrade!2026"},
-            ) as r:
-                assert r.status == 200
-    finally:
-        await dashboard.stop()
-        await app.showroom_service.close()
-
-    # 3) Bounded IP rate-limit tracker evicts oldest IPs at max_tracked_ips
-    mgr = ShowroomAuthManager(state_path=tmp_path / "lru_auth.json", max_tracked_ips=4)
-
-    class _Req:
-        def __init__(self, ip: str) -> None:
-            self.remote = ip
-
-    for i in range(10):
-        mgr.record_login_failure(_Req(f"10.0.0.{i}"))
-    assert len(mgr._failures_by_ip) == 4
-    assert list(mgr._failures_by_ip.keys()) == ["10.0.0.6", "10.0.0.7", "10.0.0.8", "10.0.0.9"]
+                # 2) Pair auth-free arm without token -> works cleanly
+                async with http.put(
+                    f"{base}/api/showroom/arm",
+                    json={"base_url": arm_open.base_url, "token": ""},
+                ) as r:
+                    assert r.status == 200
+                    st2 = await r.json()
+                    assert st2["paired"] is True
+                    assert st2["has_token"] is False
+                    assert st2["catalog"]["source"] == "catalog"
+                assert arm_open.seen_auth_headers[-1] is None
+        finally:
+            await dashboard.stop()
+            await app.showroom_service.close()
 
 
 # ── 6. Read-only config fallback & startup override load ─────────────────────

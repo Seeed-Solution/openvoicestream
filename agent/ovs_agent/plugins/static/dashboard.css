@@ -914,59 +914,6 @@ input::placeholder, textarea::placeholder { color: var(--placeholder); opacity: 
 }
 #llmRestartAlert.hidden { display: none; }
 
-/* ── Auth overlay & change-password modal ────────────────────────── */
-.auth-overlay {
-  position: fixed; inset: 0; z-index: 2000;
-  display: flex; align-items: center; justify-content: center;
-  padding: 20px;
-  background: rgba(15, 23, 42, 0.58);
-  backdrop-filter: blur(4px);
-}
-.auth-overlay.hidden { display: none; }
-.auth-card {
-  width: 100%; max-width: 420px;
-  background: var(--panel); color: var(--text);
-  border: 1px solid var(--border); border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-lg); padding: 22px 24px;
-}
-.auth-title { margin: 0 0 6px; font-size: 18px; }
-.auth-subtitle { margin: 0 0 14px; font-size: 12px; line-height: 1.5; }
-.auth-form { display: flex; flex-direction: column; gap: 10px; }
-.auth-form input {
-  width: 100%; padding: 8px 10px; border-radius: var(--sc-radius-base);
-  border: 1px solid var(--control-border); background: var(--panel); color: var(--text);
-  font-size: 13px;
-}
-.auth-submit { width: 100%; padding: 9px 12px; font-size: 13px; font-weight: 600; margin-top: 4px; }
-.auth-error {
-  padding: 8px 10px; border-radius: var(--sc-radius-sm);
-  font-size: 12px; color: var(--error); background: #fef2f2; border: 1px solid #fca5a5;
-}
-.auth-error.hidden { display: none; }
-.auth-toggle-row { display: flex; justify-content: flex-end; }
-.auth-link-btn {
-  border: none; background: transparent; color: var(--accent-dark);
-  cursor: pointer; font-size: 12px; padding: 2px 0; text-decoration: underline;
-}
-.auth-footer {
-  margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border);
-  line-height: 1.5;
-}
-.auth-footer code {
-  display: block; margin-top: 6px; padding: 6px 8px;
-  background: var(--panel-2); border: 1px solid var(--border);
-  border-radius: var(--sc-radius-sm); font-family: var(--mono);
-  font-size: 11px; overflow-wrap: anywhere; user-select: all;
-}
-.auth-modal {
-  position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
-  width: min(400px, calc(100vw - 24px)); z-index: 1500;
-}
-.auth-modal input {
-  width: 100%; padding: 7px 10px; border-radius: var(--sc-radius-base);
-  border: 1px solid var(--control-border); margin-bottom: 8px;
-}
-
 /* ── Showroom 语音与机械臂配对 panel ────────────────────────────── */
 .showroom-section {
   padding: 12px 16px 0;

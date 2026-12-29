@@ -4,6 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>OVS Agent Dashboard</title>
+<link rel="icon" href="data:," />
 <link rel="stylesheet" href="/static/dashboard.css" />
 </head>
 <body>
@@ -32,8 +33,6 @@
     <button id="btnAbort" class="ctl-btn" title="立刻中止当前 TTS 播放">中止 TTS</button>
     <input id="sendInput" type="text" placeholder="跳过麦克风直接发文字给助手…" />
     <button id="btnSend" class="ctl-btn primary">发送</button>
-    <button id="btnChangePw" class="ctl-btn hidden" title="修改管理员密码">修改密码</button>
-    <button id="btnLogout" class="ctl-btn hidden" title="退出登录">退出登录</button>
     <button id="btnMenu" class="icon-btn" title="更多">⋮</button>
     <div id="menu" class="menu hidden">
       <button id="btnClear">清空日志</button>
@@ -489,52 +488,6 @@
       <span class="mcp-spacer"></span>
       <button id="btnMcpCancel" class="ctl-btn" type="button">取消</button>
       <button id="btnMcpSave" class="ctl-btn primary" type="submit">保存</button>
-    </div>
-  </form>
-</div>
-
-<div id="authOverlay" class="auth-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="authTitle">
-  <div class="auth-card">
-    <h2 id="authTitle" class="auth-title">管理员登录</h2>
-    <p id="authSubtitle" class="auth-subtitle muted">请先完成身份验证以访问展厅控制台。</p>
-    <form id="authForm" class="auth-form" novalidate>
-      <div id="authPasswordGroup">
-        <label id="authPrimaryLabel" class="ms-label" for="authPassword">管理员密码</label>
-        <input id="authPassword" type="password" autocomplete="current-password" placeholder="请输入密码（8-128 位）" />
-      </div>
-      <div id="authConfirmGroup" class="hidden">
-        <label class="ms-label" for="authPasswordConfirm">确认管理员密码</label>
-        <input id="authPasswordConfirm" type="password" autocomplete="new-password" placeholder="请再次输入密码" />
-      </div>
-      <div id="authTokenToggleWrap" class="auth-toggle-row hidden">
-        <button id="btnAuthSwitchMode" class="auth-link-btn" type="button">改用 API Token 登录</button>
-      </div>
-      <div id="authError" class="auth-error hidden" role="alert"></div>
-      <button id="btnAuthSubmit" class="ctl-btn primary auth-submit" type="submit">登录</button>
-    </form>
-    <div class="auth-footer muted small">
-      <div>忘记密码？在宿主机执行以下命令重置（无需重启容器）：</div>
-      <code>docker exec showroom-director python -m ovs_agent.apps.showroom_director.auth_cli reset</code>
-    </div>
-  </div>
-</div>
-
-<div id="changePwModal" class="mode-settings-panel auth-modal hidden" role="dialog" aria-modal="true" aria-labelledby="changePwTitle">
-  <div class="ms-header">
-    <span id="changePwTitle">修改管理员密码</span>
-    <button id="btnChangePwClose" class="icon-btn" type="button" title="关闭">×</button>
-  </div>
-  <form id="changePwForm" class="ms-body" novalidate>
-    <label class="ms-label" for="cpCurrent">当前密码</label>
-    <input id="cpCurrent" type="password" autocomplete="current-password" />
-    <label class="ms-label" for="cpNew">新密码（8-128 位）</label>
-    <input id="cpNew" type="password" autocomplete="new-password" />
-    <label class="ms-label" for="cpConfirm">确认新密码</label>
-    <input id="cpConfirm" type="password" autocomplete="new-password" />
-    <div id="cpError" class="auth-error hidden" role="alert"></div>
-    <div class="ms-actions">
-      <button id="btnChangePwCancel" class="ctl-btn" type="button">取消</button>
-      <button id="btnChangePwSubmit" class="ctl-btn primary" type="submit">保存新密码</button>
     </div>
   </form>
 </div>

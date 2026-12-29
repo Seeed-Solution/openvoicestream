@@ -64,17 +64,10 @@ cp deploy/showroom/.env.example deploy/showroom/.env
 - `REBOT_BASE_URL` / `REBOT_TRIGGER_TOKEN`（**均可留空独立启动**）：
   - 留空 `REBOT_BASE_URL=` 时，`director` 以 `unpaired`（未配对）态独立启动——麦克风、唤醒词、ASR、`:18000` 实时状态全部正常可用，后续随时可在 `:18000` 网页配对/测试/修改/解绑机械臂（持久化到 `/var/lib/ovs-agent/arm_target.json`）。
   - 单装同机可直接设 `REBOT_BASE_URL=http://127.0.0.1:5000`；若机械臂开启免鉴权（`REBOT_REQUIRE_AUTH=0`）可将 `REBOT_TRIGGER_TOKEN=` 留空；若设置 token 仍**禁止使用 `replace-with-*` / `REPLACE_ME_*` 占位符**。
-- `OVS_DEBUG_DASHBOARD_BIND` 与 `OVS_CONTROL_API_KEY`（`:18000` 浏览器首启设密 + CLI 重置）：
-  - 需通过局域网浏览器访问 `:18000` 时可设 `OVS_DEBUG_DASHBOARD_BIND=0.0.0.0`。
-  - **`OVS_CONTROL_API_KEY` 可留空**：留空启动时 `:18000` 除静态页面壳、`/health` 与 `/api/auth/*` 外全部 API 与 `/ws` 默认 401 锁定；首次打开浏览器会提示注册 8–128 位管理员密码（持久化至 `/var/lib/ovs-agent/auth.json`，`0600`）。
-  - 如需兼容脚本/自动化调用，仍可设置真实的 `OVS_CONTROL_API_KEY`（支持 `Authorization: Bearer`、`X-OVS-Control-Token`、`X-API-Key` 或网页 Token 登录）；设置时严禁使用 `replace-with-*` / `REPLACE_ME_*` 占位符或纯逗号空密钥。
-  - **忘记密码 / CLI 重置（热生效，无需重启容器）**：
-    ```bash
-    docker exec showroom-director python -m ovs_agent.apps.showroom_director.auth_cli reset
-    # 也可直接重置为新密码或查看状态：
-    docker exec -it showroom-director python -m ovs_agent.apps.showroom_director.auth_cli set-password
-    docker exec showroom-director python -m ovs_agent.apps.showroom_director.auth_cli status
-    ```
+- `OVS_DEBUG_DASHBOARD_BIND` 与 `OVS_CONTROL_API_KEY`（`:18000` 默认免密内部后台 + 可选 API Key）：
+  - `:18000` 定位为内部/后台面板，未配置 `OVS_CONTROL_API_KEY` 时默认免密直进，打开即用（非 GET/HEAD/OPTIONS 写请求启用跨站 `Origin` 校验，跨站一律返回 `403`）。
+  - 如需为 `/api/control/*` 与 `/api/showroom/*` 启用接口鉴权，可显式设置真实的 `OVS_CONTROL_API_KEY`（支持 `Authorization: Bearer`、`X-OVS-Control-Token`、`X-API-Key`）；设置时严禁使用 `replace-with-*` / `REPLACE_ME_*` 占位符或纯逗号空密钥。
+  - 需通过局域网浏览器访问 `:18000` 时可设 `OVS_DEBUG_DASHBOARD_BIND=0.0.0.0`（建议配合内网防火墙或 SSH 隧道）。
 - `AGENT_IMAGE=ovs-agent:showroom-director`（本地构建镜像名）
 - `SHOWROOM_CONFIG=mode-b2.yaml`（首场默认 B2）
 - `DIALOGUE_ENABLED=false`、`LLM_BACKEND=noop`、`LLM_BASE_URL=`（默认仅动作模式，零 LLM）
@@ -206,9 +199,9 @@ docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/sho
 
 ---
 
-## 3. `:18000` 控制台（密码认证、实时链路、机械臂运行时配对与按钮入口）
+## 3. `:18000` 控制台（默认免密、可选 API Key、实时链路与机械臂运行时配对）
 
-- **认证方式**：首次访问浏览器注册管理员密码（Cookie `HttpOnly; SameSite=Strict`），同时 100% 兼容 `OVS_CONTROL_API_KEY`（`Authorization: Bearer <key>` / `X-OVS-Control-Token` / `X-API-Key`）。忘记密码可执行 `docker exec showroom-director python -m ovs_agent.apps.showroom_director.auth_cli reset` 立即热生效。
+- **访问与安全**：`:18000` 默认免密直进，无登录墙；所有非 GET/HEAD/OPTIONS 请求若携带跨站 `Origin` 则直接返回 `403` 防 CSRF。仅当显式设置 `OVS_CONTROL_API_KEY` 时，`/api/control/*` 与 `/api/showroom/*` 要求携带 `Authorization: Bearer <key>` / `X-OVS-Control-Token` / `X-API-Key`。
 - **实时状态与运行时配对**：
   - `GET /api/showroom/status`：返回当前语音状态、配对状态、最新 ASR 原文、路由结果、机械臂触发回执与目录摘要。
   - `POST /api/showroom/arm/test`：只读探测目标机械臂 `GET /api/catalog`（不修改当前配对）。

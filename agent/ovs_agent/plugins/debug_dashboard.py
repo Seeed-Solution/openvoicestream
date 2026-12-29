@@ -384,8 +384,25 @@ class DebugDashboardPlugin(Plugin):
 
         @web.middleware
         async def control_auth_middleware(request, handler):
+            # Cross-origin CSRF guard: reject non-safe requests carrying an Origin header
+            # whose host[:port] does not match Host (no-op for curl/tests without Origin).
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                origin = request.headers.get("Origin")
+                if origin:
+                    origin_host = urlsplit(origin).netloc.lower()
+                    req_host = (request.headers.get("Host") or "").strip().lower()
+                    if not origin_host or origin_host != req_host:
+                        return web.json_response(
+                            {
+                                "ok": False,
+                                "code": "FORBIDDEN",
+                                "error": "cross-origin request blocked",
+                                "request_id": uuid.uuid4().hex,
+                            },
+                            status=403,
+                        )
             # Use strict `is True` / container-type checks so MagicMock test doubles
-            # in existing dashboard tests do not inadvertently enable showroom auth.
+            # in existing dashboard tests do not inadvertently enable full-route auth.
             auth_all = getattr(self.app, "dashboard_auth_all_routes", False) is True
             raw_exempt = getattr(self.app, "dashboard_auth_exempt_paths", ())
             exempt_paths = (
@@ -399,7 +416,6 @@ class DebugDashboardPlugin(Plugin):
                 if isinstance(raw_exempt_prefixes, (tuple, list, set, frozenset))
                 else ()
             )
-            require_auth = getattr(self.app, "dashboard_require_control_auth", False) is True
             raw_prefixes = getattr(self.app, "dashboard_control_auth_prefixes", ())
             extra_prefixes = (
                 tuple(raw_prefixes)
@@ -422,12 +438,7 @@ class DebugDashboardPlugin(Plugin):
                 )
             if protected:
                 keys = self._get_control_api_keys()
-                authed = bool(keys and self._check_control_auth(request, keys))
-                if not authed:
-                    custom_auth = getattr(self.app, "check_dashboard_auth", None)
-                    if callable(custom_auth) and custom_auth(request) is True:
-                        authed = True
-                if not authed and (keys or require_auth):
+                if keys and not self._check_control_auth(request, keys):
                     return web.json_response(
                         {"ok": False, "error": "unauthorized"},
                         status=401,
@@ -531,8 +542,7 @@ class DebugDashboardPlugin(Plugin):
         logger.info("debug_dashboard listening on http://%s:%d", bind_host, self._port)
         if bind_host != "127.0.0.1":
             auth_all = getattr(self.app, "dashboard_auth_all_routes", False) is True
-            require_auth = getattr(self.app, "dashboard_require_control_auth", False) is True
-            if auth_all and (self._get_control_api_keys() or require_auth):
+            if auth_all and self._get_control_api_keys():
                 logger.info(
                     "debug_dashboard bound to %s with authentication enforced "
                     "on all non-exempt routes.",
@@ -634,14 +644,17 @@ class DebugDashboardPlugin(Plugin):
         include_admin_token = True
         if auth_all:
             keys = self._get_control_api_keys()
-            authed = bool(keys and self._check_control_auth(request, keys))
-            if not authed:
-                custom_auth = getattr(self.app, "check_dashboard_auth", None)
-                if callable(custom_auth) and custom_auth(request) is True:
-                    authed = True
-            include_admin_token = authed
+            if keys:
+                include_admin_token = bool(self._check_control_auth(request, keys))
         token = (self._mcp_admin_token or "") if include_admin_token else ""
+        raw_prefixes = getattr(self.app, "dashboard_control_auth_prefixes", ())
+        is_showroom = (
+            isinstance(raw_prefixes, (tuple, list, set, frozenset))
+            and "/api/showroom/" in raw_prefixes
+        )
         meta_tag = f'<meta name="ovs-admin-token" content="{token}">'
+        if is_showroom:
+            meta_tag += '\n    <meta name="ovs-showroom" content="1">'
         if "<head>" in text:
             text = text.replace("<head>", f"<head>\n    {meta_tag}", 1)
         elif "</head>" in text:

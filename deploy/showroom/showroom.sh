@@ -462,7 +462,7 @@ cmd_up() {
   agent_img="${agent_img:-ovs-agent:showroom-director}"
 
   [[ "${ctrl_key}" != replace-with-* && "${ctrl_key}" != REPLACE_ME_* && "${ctrl_key}" != REPLACE_ME ]] \
-    || die "OVS_CONTROL_API_KEY still uses a placeholder in ${env_file} (set a real key or leave empty for browser password setup)"
+    || die "OVS_CONTROL_API_KEY still uses a placeholder in ${env_file} (set a real key or leave empty for passwordless internal dashboard)"
   [[ "${trig_tok}" != replace-with-* && "${trig_tok}" != REPLACE_ME_* && "${trig_tok}" != REPLACE_ME ]] \
     || die "REBOT_TRIGGER_TOKEN still uses a placeholder in ${env_file} (set a real token or leave empty for auth-free/unpaired arm)"
 
