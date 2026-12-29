@@ -74,17 +74,24 @@ async def _open_console_page(browser, url: str):
     return page, page_errors, console_errors
 
 
+async def _launch_browser(p):
+    try:
+        return await p.chromium.launch(**_launch_kwargs())
+    except Exception as exc:
+        pytest.skip(f"Chromium not installed or failed to launch: {exc}")
+
+
 @pytest.mark.asyncio
 async def test_console_pure_base_state(unused_tcp_port):
-    from playwright.async_api import async_playwright
+    pw = pytest.importorskip("playwright.async_api", reason="playwright not installed")
 
     app = _mk_app(unused_tcp_port, with_kws=False)
     plugin = DebugDashboardPlugin(app)
     assert plugin.setup() is True
     await plugin.start()
     try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(**_launch_kwargs())
+        async with pw.async_playwright() as p:
+            browser = await _launch_browser(p)
             try:
                 page, page_errors, console_errors = await _open_console_page(
                     browser, f"http://127.0.0.1:{unused_tcp_port}/console"
@@ -120,7 +127,7 @@ async def test_console_pure_base_state(unused_tcp_port):
 
 @pytest.mark.asyncio
 async def test_console_broken_extension_isolation(unused_tcp_port, tmp_path: Path):
-    from playwright.async_api import async_playwright
+    pw = pytest.importorskip("playwright.async_api", reason="playwright not installed")
 
     ext_dir = tmp_path / "broken_ext"
     ext_dir.mkdir()
@@ -143,8 +150,8 @@ async def test_console_broken_extension_isolation(unused_tcp_port, tmp_path: Pat
     assert plugin.setup() is True
     await plugin.start()
     try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(**_launch_kwargs())
+        async with pw.async_playwright() as p:
+            browser = await _launch_browser(p)
             try:
                 page, page_errors, console_errors = await _open_console_page(
                     browser, f"http://127.0.0.1:{unused_tcp_port}/console"
@@ -175,15 +182,15 @@ async def test_console_broken_extension_isolation(unused_tcp_port, tmp_path: Pat
 
 @pytest.mark.asyncio
 async def test_console_dual_theme_and_kws_english_warning(unused_tcp_port):
-    from playwright.async_api import async_playwright
+    pw = pytest.importorskip("playwright.async_api", reason="playwright not installed")
 
     app = _mk_app(unused_tcp_port, with_kws=True)
     plugin = DebugDashboardPlugin(app)
     assert plugin.setup() is True
     await plugin.start()
     try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(**_launch_kwargs())
+        async with pw.async_playwright() as p:
+            browser = await _launch_browser(p)
             try:
                 page, page_errors, console_errors = await _open_console_page(
                     browser, f"http://127.0.0.1:{unused_tcp_port}/console"
