@@ -192,6 +192,11 @@
 
     <div class="drawer-body" id="drawerBody">
       <section class="drawer-pane active" role="tabpanel" id="pane-voice" aria-labelledby="tabBtn-voice">
+        <div class="settings-section-head">
+          <span class="settings-section-title" data-i18n="instantSection">即时切换</span>
+          <span class="settings-section-hint muted" data-i18n="instantSectionHint">修改后立即生效</span>
+        </div>
+
         <div class="field-group" id="asrLangGroup">
           <span class="field-label" data-i18n="asrLanguage">语音识别语言</span>
           <div class="segmented-group" id="asrLangGroupBtns" role="radiogroup" aria-label="语音识别语言">
@@ -200,6 +205,21 @@
             <button type="button" class="seg-btn" role="radio" data-asr-lang="en" aria-checked="false" data-i18n="asrLang_en">English (EN)</button>
           </div>
           <span class="field-hint muted" data-i18n="asrLangHint">短英文口令推荐选 English，中文场景选 中文，避免短词跨语种误识。</span>
+        </div>
+
+        <div class="field-group" id="ttsGroup">
+          <label class="field-label" for="ttsSpeakerSelect" data-i18n="ttsVoice">TTS 音色</label>
+          <select id="ttsSpeakerSelect" class="input">
+            <option value="">默认音色</option>
+          </select>
+          <span id="ttsSpeakerHint" class="field-hint muted"></span>
+        </div>
+
+        <hr class="divider" />
+
+        <div class="settings-section-head">
+          <span class="settings-section-title" data-i18n="wakeSection">唤醒与交互规则</span>
+          <span class="settings-section-hint muted" data-i18n="wakeSectionHint">保存后统一生效</span>
         </div>
 
         <div class="field-group">
@@ -220,16 +240,12 @@
             <div id="wakeTagList" class="tag-list"></div>
             <input type="text" id="wakePhraseInput" class="tag-inline-input" maxlength="64" data-i18n-placeholder="wakePlaceholder" placeholder="输入短语后按回车或逗号添加" />
           </div>
+          <div id="wakeErrorBanner" class="error-banner hidden" role="alert"></div>
           <div id="wakeLangWarn" class="warn-banner hidden" role="alert" data-i18n="wakeEnWarn">
             当前底模偏向中文识别，纯英文短语灵敏度可能偏低，建议搭配中文短语或切换英文底模。
           </div>
           <div class="field-meta">
             <span id="kwsMetaText" class="muted"></span>
-          </div>
-          <div class="btn-row">
-            <button type="button" id="btnWakeValidate" class="btn btn-sm" data-i18n="validate">验证</button>
-            <button type="button" id="btnWakeApply" class="btn btn-sm btn-primary" data-i18n="apply">应用</button>
-            <button type="button" id="btnWakeTone" class="btn btn-sm btn-ghost" data-i18n="testTone">试听提示音</button>
           </div>
         </div>
 
@@ -246,21 +262,13 @@
           <input type="number" id="sleepTimeoutInput" class="input" min="0" max="86400" step="1" />
         </div>
 
-        <div class="btn-row">
-          <button type="button" id="btnSaveVoiceSettings" class="btn btn-primary" data-i18n="saveSettings">保存语音设置</button>
+        <div id="pipelineRestartHint" class="warn-banner hidden" role="status" data-i18n="pipelineRestartHint">
+          交互方式已保存，需在「设备与诊断」中重启服务后生效。
         </div>
 
-        <hr class="divider" />
-
-        <div class="field-group" id="ttsGroup">
-          <label class="field-label" for="ttsSpeakerSelect" data-i18n="ttsVoice">TTS 音色</label>
-          <div class="inline-row">
-            <select id="ttsSpeakerSelect" class="input">
-              <option value="">默认音色</option>
-            </select>
-            <button type="button" id="btnApplySpeaker" class="btn btn-sm" data-i18n="apply">应用</button>
-          </div>
-          <span id="ttsSpeakerHint" class="field-hint muted"></span>
+        <div class="btn-row voice-save-row">
+          <button type="button" id="btnSaveVoiceSettings" class="btn btn-primary" data-i18n="saveSettings" disabled>保存设置</button>
+          <span id="voiceDirtyHint" class="field-hint muted hidden" data-i18n="unsavedChanges">有未保存的更改</span>
         </div>
       </section>
 
