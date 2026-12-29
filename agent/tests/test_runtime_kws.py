@@ -312,15 +312,27 @@ def test_sherpa_backend_reset_stream_delegates():
 
 
 class RotationFakeBackend:
-    def __init__(self, *, trigger_on_stream_index: int | None = None, trigger_on_call: int | None = None):
+    def __init__(
+        self,
+        *,
+        trigger_on_stream_index: int | None = None,
+        trigger_on_stream_indices: set[int] | None = None,
+        trigger_on_call: int | None = None,
+        fail_create_after: int | None = None,
+    ):
         self.streams: list[dict] = []
         self.calls: list[int] = []
         self.resets: list[int] = []
-        self._trigger_stream_idx = trigger_on_stream_index
+        self._trigger_indices: set[int] = set(trigger_on_stream_indices or ())
+        if trigger_on_stream_index is not None:
+            self._trigger_indices.add(trigger_on_stream_index)
         self._trigger_call = trigger_on_call
+        self._fail_create_after = fail_create_after
         self._call_count_by_stream: dict[int, int] = {}
 
     def create_stream(self, compiled):
+        if self._fail_create_after is not None and len(self.streams) >= self._fail_create_after:
+            raise RuntimeError("warmup alloc failed")
         s = {"idx": len(self.streams), "keywords": compiled.keywords}
         self.streams.append(s)
         return s
@@ -330,8 +342,8 @@ class RotationFakeBackend:
         self.calls.append(idx)
         c = self._call_count_by_stream.get(idx, 0) + 1
         self._call_count_by_stream[idx] = c
-        if self._trigger_stream_idx == idx and (self._trigger_call is None or c == self._trigger_call):
-            self._trigger_stream_idx = None
+        if idx in self._trigger_indices and (self._trigger_call is None or c == self._trigger_call):
+            self._trigger_indices.discard(idx)
             return stream["keywords"]
         return None
 
@@ -339,16 +351,7 @@ class RotationFakeBackend:
         self.resets.append(stream["idx"])
 
 
-async def _wait_for_queue_empty(q: asyncio.Queue) -> None:
-    for _ in range(100):
-        if q.empty():
-            break
-        await asyncio.sleep(0.01)
-    await asyncio.sleep(0.03)
-
-
-@pytest.mark.asyncio
-async def test_runtime_kws_staggered_rotation_creates_warmup_and_promotes():
+def test_runtime_kws_staggered_rotation_creates_warmup_and_promotes():
     app = FakeApp()
     backend = RotationFakeBackend()
     # At 16kHz: chunk=1600 samples (0.1s). rotate_s=0.4 (6400), warmup_s=0.2 (3200).
@@ -363,42 +366,32 @@ async def test_runtime_kws_staggered_rotation_creates_warmup_and_promotes():
     )
     assert source.setup()
     assert len(backend.streams) == 1
-    chunk = np.zeros(1600, dtype=np.int16).tobytes()
-    await source.start()
-    try:
-        await asyncio.sleep(0.55)
-        # Chunk 1 (0.1s): primary only
-        await app.audio.q.put(chunk)
-        await _wait_for_queue_empty(app.audio.q)
-        assert len(backend.streams) == 1
+    samples = np.zeros(1600, dtype=np.float32)
 
-        # Chunk 2 (0.2s >= rotate-warmup): warmup stream created and fed
-        await app.audio.q.put(chunk)
-        await _wait_for_queue_empty(app.audio.q)
-        assert len(backend.streams) == 2
-        assert source._warm_stream is backend.streams[1]
+    # Chunk 1 (0.1s): primary only
+    assert source._process_samples(samples, 16000) is None
+    assert len(backend.streams) == 1
 
-        # Chunks 3 & 4 (0.4s >= rotate): warmup promoted to primary, old stream retired
-        await app.audio.q.put(chunk)
-        await app.audio.q.put(chunk)
-        await _wait_for_queue_empty(app.audio.q)
-        assert source._stream is backend.streams[1]
-        assert source._warm_stream is None
+    # Chunk 2 (0.2s >= rotate-warmup): warmup stream created and fed
+    assert source._process_samples(samples, 16000) is None
+    assert len(backend.streams) == 2
+    assert source._warm_stream is backend.streams[1]
 
-        # Chunk 5: old stream 0 must NOT receive audio anymore
-        backend.calls.clear()
-        await app.audio.q.put(chunk)
-        await _wait_for_queue_empty(app.audio.q)
-        assert 0 not in backend.calls
-        assert 1 in backend.calls
-    finally:
-        await source.stop()
+    # Chunks 3 & 4 (0.4s >= rotate): warmup promoted to primary, old stream retired
+    assert source._process_samples(samples, 16000) is None
+    assert source._process_samples(samples, 16000) is None
+    assert source._stream is backend.streams[1]
+    assert source._warm_stream is None
+
+    # Chunk 5: old stream 0 must NOT receive audio anymore
+    backend.calls.clear()
+    assert source._process_samples(samples, 16000) is None
+    assert 0 not in backend.calls
+    assert 1 in backend.calls
 
 
-@pytest.mark.asyncio
-async def test_runtime_kws_warmup_hit_triggers_once_and_resets_counters():
+def test_runtime_kws_warmup_hit_triggers_once_and_resets_counters():
     app = FakeApp()
-    # Warmup stream (idx=1) triggers on its 1st chunk.
     backend = RotationFakeBackend(trigger_on_stream_index=1, trigger_on_call=1)
     source = RuntimeKwsSource(
         app,
@@ -410,20 +403,66 @@ async def test_runtime_kws_warmup_hit_triggers_once_and_resets_counters():
         stream_warmup_s=0.2,
     )
     assert source.setup()
-    chunk = np.zeros(1600, dtype=np.int16).tobytes()
-    await source.start()
-    try:
-        await asyncio.sleep(0.55)
-        await app.audio.q.put(chunk)  # 0.1s
-        await app.audio.q.put(chunk)  # 0.2s -> creates warm idx=1 & kw2 fires!
-        await _wait_for_queue_empty(app.audio.q)
-        assert app.wakes == ["runtime_kws"]
-        assert source._warm_stream is None
-        assert source._stream_samples == 0
-        assert 0 in backend.resets
-        assert 1 in backend.resets
-    finally:
-        await source.stop()
+    samples = np.zeros(1600, dtype=np.float32)
+    assert source._process_samples(samples, 16000) is None
+    assert source._process_samples(samples, 16000) == "Hey Seeed"
+    assert source._warm_stream is None
+    assert source._stream_samples == 0
+    assert 0 in backend.resets
+    assert 1 in backend.resets
+
+
+def test_runtime_kws_simultaneous_primary_and_warmup_hit_returns_once():
+    app = FakeApp()
+    # Both stream 0 (on its 2nd call) and stream 1 (on its 1st call) trigger on the same chunk.
+    class DualHitBackend(RotationFakeBackend):
+        def detect(self, stream, samples, sample_rate):
+            idx = stream["idx"]
+            self.calls.append(idx)
+            c = self._call_count_by_stream.get(idx, 0) + 1
+            self._call_count_by_stream[idx] = c
+            if (idx == 0 and c == 2) or (idx == 1 and c == 1):
+                return f"kw_{idx}"
+            return None
+
+    backend = DualHitBackend()
+    source = RuntimeKwsSource(
+        app,
+        phrases=["Hey Seeed"],
+        compiler=FakeCompiler(),
+        backend=backend,
+        cooldown_s=0,
+        stream_rotate_s=0.4,
+        stream_warmup_s=0.2,
+    )
+    assert source.setup()
+    samples = np.zeros(1600, dtype=np.float32)
+    assert source._process_samples(samples, 16000) is None
+    assert source._process_samples(samples, 16000) == "kw_0"
+    assert source._warm_stream is None
+    assert source._stream_samples == 0
+    assert 0 in backend.resets
+    assert 1 in backend.resets
+
+
+def test_runtime_kws_warmup_create_failure_degrades_gracefully():
+    app = FakeApp()
+    backend = RotationFakeBackend(fail_create_after=1)
+    source = RuntimeKwsSource(
+        app,
+        phrases=["Hey Seeed"],
+        compiler=FakeCompiler(),
+        backend=backend,
+        cooldown_s=0,
+        stream_rotate_s=0.4,
+        stream_warmup_s=0.2,
+    )
+    assert source.setup()
+    samples = np.zeros(1600, dtype=np.float32)
+    for _ in range(5):
+        assert source._process_samples(samples, 16000) is None
+    assert source._stream is backend.streams[0]
+    assert source._warm_stream is None
 
 
 @pytest.mark.asyncio
@@ -440,34 +479,47 @@ async def test_runtime_kws_update_phrases_discards_old_warmup():
         stream_warmup_s=0.2,
     )
     assert source.setup()
-    chunk = np.zeros(1600, dtype=np.int16).tobytes()
-    await source.start()
-    try:
-        await asyncio.sleep(0.55)
-        await app.audio.q.put(chunk)
-        await app.audio.q.put(chunk)  # warm stream idx=1 created for "old"
-        await _wait_for_queue_empty(app.audio.q)
-        assert source._warm_stream is backend.streams[1]
+    samples = np.zeros(1600, dtype=np.float32)
+    assert source._process_samples(samples, 16000) is None
+    assert source._process_samples(samples, 16000) is None
+    assert source._warm_stream is backend.streams[1]
 
-        # Hot update phrases -> drops old warm stream, resets counters, installs idx=2
-        await source.update_phrases(["new phrase"])
-        assert source._warm_stream is None
-        assert source._stream_samples == 0
-        assert source._stream is backend.streams[2]
+    # Hot update phrases -> drops old warm stream, resets counters, installs idx=2
+    await source.update_phrases(["new phrase"])
+    assert source._warm_stream is None
+    assert source._stream_samples == 0
+    assert source._stream is backend.streams[2]
 
-        # Further chunks run on idx=2, never promoting old warm idx=1
-        await app.audio.q.put(chunk)
-        await app.audio.q.put(chunk)
-        await app.audio.q.put(chunk)
-        await _wait_for_queue_empty(app.audio.q)
-        assert source._stream is not backend.streams[1]
-        assert source.phrases == ("new phrase",)
-    finally:
-        await source.stop()
+    # Further chunks run on idx=2, never promoting old warm idx=1
+    for _ in range(3):
+        assert source._process_samples(samples, 16000) is None
+    assert source._stream is not backend.streams[1]
+    assert source.phrases == ("new phrase",)
 
 
-@pytest.mark.asyncio
-async def test_runtime_kws_rotation_disabled_when_zero():
+def test_runtime_kws_zero_warmup_boundary():
+    app = FakeApp()
+    backend = RotationFakeBackend()
+    source = RuntimeKwsSource(
+        app,
+        phrases=["Hey Seeed"],
+        compiler=FakeCompiler(),
+        backend=backend,
+        cooldown_s=0,
+        stream_rotate_s=0.2,
+        stream_warmup_s=0.0,
+    )
+    assert source.setup()
+    samples = np.zeros(1600, dtype=np.float32)
+    assert source._process_samples(samples, 16000) is None
+    assert len(backend.streams) == 1
+    assert source._process_samples(samples, 16000) is None
+    assert len(backend.streams) == 2
+    assert source._stream is backend.streams[1]
+    assert source._warm_stream is None
+
+
+def test_runtime_kws_rotation_disabled_when_zero():
     app = FakeApp()
     backend = RotationFakeBackend()
     source = RuntimeKwsSource(
@@ -481,14 +533,8 @@ async def test_runtime_kws_rotation_disabled_when_zero():
     )
     assert source._stream_warmup_s == 0.0
     assert source.setup()
-    chunk = np.zeros(1600, dtype=np.int16).tobytes()
-    await source.start()
-    try:
-        await asyncio.sleep(0.55)
-        for _ in range(10):
-            await app.audio.q.put(chunk)
-        await _wait_for_queue_empty(app.audio.q)
-        assert len(backend.streams) == 1
-        assert source._warm_stream is None
-    finally:
-        await source.stop()
+    samples = np.zeros(1600, dtype=np.float32)
+    for _ in range(10):
+        assert source._process_samples(samples, 16000) is None
+    assert len(backend.streams) == 1
+    assert source._warm_stream is None

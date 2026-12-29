@@ -334,3 +334,53 @@ async def test_restore_persisted_state_ignores_yaml_env_templates(unused_tcp_por
     plugin2.console.audio_api.restore_persisted_state()
     assert app2.audio.output_device == "USB-Speaker-2"
     assert int(round(app2.audio.output_volume * 100)) == 55
+
+
+@pytest.mark.asyncio
+async def test_persist_skips_yaml_without_critical_log_when_dir_readonly(unused_tcp_port, tmp_path: Path, monkeypatch, caplog):
+    import logging
+    import os
+
+    ro_dir = tmp_path / "ro_cfg"
+    ro_dir.mkdir()
+    ro_yaml = ro_dir / "mode-a.yaml"
+    ro_yaml.write_text("pipeline_mode: always_on\n", encoding="utf-8")
+    state_json = tmp_path / "writable" / "audio_output.json"
+
+    app = _mk_app(unused_tcp_port, state_path=state_json, source_path=ro_yaml)
+    plugin = DebugDashboardPlugin(app)
+    assert plugin.setup() is True
+
+    real_access = os.access
+    monkeypatch.setattr(
+        os,
+        "access",
+        lambda path, mode: False if Path(path) == ro_dir else real_access(path, mode),
+    )
+
+    called_yaml = False
+
+    def _fail_if_called(*_a, **_kw):
+        nonlocal called_yaml
+        called_yaml = True
+        raise AssertionError("_persist_agent_settings_to_yaml must not be called on read-only dir")
+
+    monkeypatch.setattr(plugin, "_persist_agent_settings_to_yaml", _fail_if_called)
+
+    await plugin.start()
+    try:
+        with caplog.at_level(logging.INFO):
+            async with aiohttp.ClientSession() as s:
+                r = await s.patch(
+                    f"http://127.0.0.1:{unused_tcp_port}/api/audio/output",
+                    json={"volume": 37, "muted": True},
+                )
+                assert r.status == 200
+                body = await r.json()
+                assert body["persisted"] is True
+
+        assert not called_yaml
+        assert not any(rec.levelno >= logging.CRITICAL for rec in caplog.records)
+        assert json.loads(state_json.read_text(encoding="utf-8")) == {"volume": 37, "muted": True}
+    finally:
+        await plugin.stop()

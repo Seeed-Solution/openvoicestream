@@ -184,11 +184,15 @@ class AudioOutputApi:
 
         src = getattr(cfg, "_source_path", None)
         if src and yaml_updates:
-            try:
-                self._dashboard._persist_agent_settings_to_yaml(Path(src), yaml_updates)
-                return (True, None)
-            except Exception as exc:
-                logger.info("YAML persist unavailable for audio output (%s); falling back to state file", exc)
+            src_path = Path(src)
+            if src_path.parent.exists() and os.access(src_path.parent, os.W_OK):
+                try:
+                    self._dashboard._persist_agent_settings_to_yaml(src_path, yaml_updates)
+                    return (True, None)
+                except Exception as exc:
+                    logger.info("YAML persist unavailable for audio output (%s); falling back to state file", exc)
+            else:
+                logger.info("YAML config dir %s is not writable; persisting audio output to state file", src_path.parent)
 
         state_path = _state_file_path(cfg)
         existing: dict[str, Any] = {}
