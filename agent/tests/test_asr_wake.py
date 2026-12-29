@@ -377,3 +377,99 @@ async def test_agent_settings_asr_language_live_reconnect_and_persist(unused_tcp
     applied = load_agent_settings_overrides(cfg2)
     assert applied == ["asr_language"]
     assert cfg2.slv_config["asr_language"] == "en"
+
+
+def _mk_idle_vad_app(*, energy_gate_enabled=True, energy_gate_open_rms=0.055):
+    app = BaseApp.__new__(BaseApp)
+    app.config = SimpleNamespace(
+        pipeline_mode="always_on",
+        energy_gate_enabled=energy_gate_enabled,
+        energy_gate_open_rms=energy_gate_open_rms,
+        energy_gate_close_rms=0.03,
+        energy_gate_hangover_ms=250.0,
+        mic_makeup_gain=1.0,
+        mic_drop_while_speaking=False,
+        audio_chunk_ms=100,
+        client_vad_speech_min_ms=200,
+        client_vad_silence_ms=300,
+        client_vad_drive_eos=True,
+    )
+    app._state = ConvState.IDLE
+    app._vad_state = "idle"
+    app._vad_speech_ms = 0
+    app._vad_silence_ms = 0
+    app._vad_eos_sent = False
+    app._vad_echo_segment = False
+    app._vad_onset_peak_rms = 0.0
+    app._eos_sent_this_turn = False
+    app._thinking_watchdog_task = None
+    app._client_vad = SimpleNamespace(is_speech=MagicMock(return_value=True), reset=MagicMock())
+    app.audio = SimpleNamespace(is_playing=False)
+    app.plugins = []
+    app._cancel_bargein_eos_fallback = MagicMock()
+    app._cancel_asr_watchdog = MagicMock()
+    app._cancel_wake_command_timeout = MagicMock()
+    app._barge_in_enabled = MagicMock(return_value=False)
+    app._set_state = lambda st: setattr(app, "_state", st)
+    app.send_asr_eos_once = AsyncMock(return_value=True)
+    app.slv = SimpleNamespace(is_reconnecting=MagicMock(return_value=False))
+    app._send_audio_nonblocking = AsyncMock()
+    app._broadcast = AsyncMock()
+    app._advertise_ready = None
+    app._last_mic_chunk_ts = 0.0
+    app._wake_mic_skip_until = 0.0
+    app._local_output_mic_suppress_until = 0.0
+    return app
+
+
+@pytest.mark.asyncio
+async def test_client_vad_onset_energy_gate_blocks_distant_and_keeps_tail():
+    app = _mk_idle_vad_app(energy_gate_enabled="true", energy_gate_open_rms="0.055")
+    quiet_chunk = (np.ones(1600, dtype=np.int16) * 1147).tobytes()   # rms ~= 0.035
+    loud_chunk = (np.ones(1600, dtype=np.int16) * 3932).tobytes()    # rms ~= 0.120
+    tail_chunk = (np.ones(1600, dtype=np.int16) * 655).tobytes()     # rms ~= 0.020
+    silence_chunk = np.zeros(1600, dtype=np.int16).tobytes()
+
+    steps = (
+        [(True, quiet_chunk)] * 5
+        + [(True, loud_chunk)] * 2
+        + [(True, tail_chunk)] * 3
+        + [(False, silence_chunk)] * 3
+    )
+
+    states_seen = []
+
+    async def fake_capture():
+        for speech, data in steps:
+            app._client_vad.is_speech = MagicMock(return_value=speech)
+            yield data
+            states_seen.append((app._vad_state, app._state))
+
+    app.audio.start_capture = fake_capture
+    await app._mic_pump()
+
+    # First 500ms of distant chatter (rms=0.035 < 0.055) never opens LISTENING.
+    assert all(vs == "idle" and st == ConvState.IDLE for vs, st in states_seen[:5])
+    # Next 200ms of near-field speech (rms=0.120 >= 0.055) opens speech/LISTENING.
+    assert states_seen[6] == ("speech", ConvState.LISTENING)
+    # Soft trailing syllables (rms=0.020) stay in speech without premature truncation.
+    assert all(vs == "speech" for vs, _ in states_seen[7:10])
+    # Trailing silence ends utterance cleanly with asr_eos.
+    app.send_asr_eos_once.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_client_vad_no_side_effect_when_energy_gate_disabled():
+    app = _mk_idle_vad_app(energy_gate_enabled=False, energy_gate_open_rms=0.055)
+    soft_chunk = (np.ones(1600, dtype=np.int16) * 328).tobytes()  # rms ~= 0.010
+
+    async def fake_capture():
+        for _ in range(2):
+            app._client_vad.is_speech = MagicMock(return_value=True)
+            yield soft_chunk
+
+    app.audio.start_capture = fake_capture
+    await app._mic_pump()
+
+    assert app._vad_state == "speech"
+    assert app._state == ConvState.LISTENING
