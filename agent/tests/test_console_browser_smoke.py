@@ -284,3 +284,40 @@ async def test_console_audio_volume_slider_and_ws_sync(unused_tcp_port, tmp_path
                 await browser.close()
     finally:
         await plugin.stop()
+
+
+@pytest.mark.asyncio
+async def test_console_asr_language_segmented_control(unused_tcp_port, tmp_path: Path):
+    pw = pytest.importorskip("playwright.async_api", reason="playwright not installed")
+
+    app = _mk_app(unused_tcp_port, with_kws=False)
+    app.config.slv_config = {"asr_language": "auto"}
+    app.config.metadata["agent_settings_state_path"] = str(tmp_path / "agent_settings.json")
+    app.slv.config = {"asr_language": "auto"}
+    plugin = DebugDashboardPlugin(app)
+    assert plugin.setup() is True
+    await plugin.start()
+    try:
+        async with pw.async_playwright() as p:
+            browser = await async_launch_chromium(p)
+            try:
+                page, page_errors, console_errors = await _open_console_page(
+                    browser, f"http://127.0.0.1:{unused_tcp_port}/console"
+                )
+                assert (await page.inner_text("#scAsrLang")).strip() == "自动"
+
+                await page.click("#btnSettings")
+                await page.wait_for_selector("#asrLangGroupBtns")
+                await page.click('.seg-btn[data-asr-lang="en"]')
+                await page.wait_for_function(
+                    "() => document.querySelector('.seg-btn[data-asr-lang=\"en\"]').getAttribute('aria-checked') === 'true' && document.getElementById('scAsrLang').textContent.trim() === 'English'",
+                    timeout=5000,
+                )
+                assert app.config.slv_config["asr_language"] == "en"
+                app.slv.reconnect.assert_awaited_once()
+                assert page_errors == []
+                assert console_errors == []
+            finally:
+                await browser.close()
+    finally:
+        await plugin.stop()

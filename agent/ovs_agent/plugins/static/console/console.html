@@ -155,6 +155,10 @@
             </dd>
           </div>
           <div class="kv-row">
+            <dt data-i18n="asrLanguage">识别语言</dt>
+            <dd id="scAsrLang">–</dd>
+          </div>
+          <div class="kv-row">
             <dt data-i18n="engineState">语音引擎</dt>
             <dd>
               <span class="dot" id="scEngineDot"></span>
@@ -188,6 +192,16 @@
 
     <div class="drawer-body" id="drawerBody">
       <section class="drawer-pane active" role="tabpanel" id="pane-voice" aria-labelledby="tabBtn-voice">
+        <div class="field-group" id="asrLangGroup">
+          <span class="field-label" data-i18n="asrLanguage">语音识别语言</span>
+          <div class="segmented-group" id="asrLangGroupBtns" role="radiogroup" aria-label="语音识别语言">
+            <button type="button" class="seg-btn" role="radio" data-asr-lang="auto" aria-checked="true" data-i18n="asrLang_auto">自动 (Auto)</button>
+            <button type="button" class="seg-btn" role="radio" data-asr-lang="zh" aria-checked="false" data-i18n="asrLang_zh">中文 (ZH)</button>
+            <button type="button" class="seg-btn" role="radio" data-asr-lang="en" aria-checked="false" data-i18n="asrLang_en">English (EN)</button>
+          </div>
+          <span class="field-hint muted" data-i18n="asrLangHint">短英文口令推荐选 English，中文场景选 中文，避免短词跨语种误识。</span>
+        </div>
+
         <div class="field-group">
           <label class="field-label" for="pipelineModeSelect" data-i18n="interactionMode">交互方式</label>
           <select id="pipelineModeSelect" class="input">

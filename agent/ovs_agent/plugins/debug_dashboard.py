@@ -74,6 +74,7 @@ async def _async_timeout(delay: float):
 _STATIC_DIR = Path(__file__).with_name("static")
 _INDEX_HTML = _STATIC_DIR / "dashboard.html"
 
+_ASR_LANGUAGES = ("auto", "en", "zh")
 _AGENT_SETTINGS_KEYS = (
     "pipeline_mode",
     "sleep_timeout_s",
@@ -81,7 +82,75 @@ _AGENT_SETTINGS_KEYS = (
     "wake_reply_text",
     "exit_words",
     "exit_reply_text",
+    "asr_language",
 )
+_DEFAULT_AGENT_SETTINGS_STATE_PATH = Path("/var/lib/ovs-agent/agent_settings.json")
+
+
+def _agent_settings_state_path(cfg: Any) -> Path:
+    meta = getattr(cfg, "metadata", None) or {}
+    raw = meta.get("agent_settings_state_path") if isinstance(meta, dict) else None
+    if not raw:
+        raw = os.environ.get("OVS_AGENT_SETTINGS_STATE_PATH")
+    return Path(str(raw)) if raw else _DEFAULT_AGENT_SETTINGS_STATE_PATH
+
+
+def load_agent_settings_overrides(cfg: Any, path: Path | str | None = None) -> list[str]:
+    """Load persisted agent setting overrides (e.g. ``asr_language``) into ``cfg``."""
+    if cfg is None:
+        return []
+    state_path = Path(path) if path is not None else _agent_settings_state_path(cfg)
+    if not state_path.is_file():
+        return []
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning("failed reading agent settings state %s: %s", state_path, exc)
+        return []
+    if not isinstance(raw, dict):
+        return []
+    applied: list[str] = []
+    if "asr_language" in raw:
+        val = raw["asr_language"]
+        if isinstance(val, str) and val in _ASR_LANGUAGES:
+            slv_cfg = getattr(cfg, "slv_config", None)
+            if not isinstance(slv_cfg, dict):
+                slv_cfg = {}
+                try:
+                    cfg.slv_config = slv_cfg
+                except Exception:
+                    pass
+            slv_cfg["asr_language"] = val
+            applied.append("asr_language")
+    return applied
+
+
+def _write_agent_settings_state_json(path: Path, updates: dict[str, Any]) -> None:
+    import tempfile
+
+    existing: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except Exception:
+            existing = {}
+    existing.update(updates)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(existing, fh, ensure_ascii=False)
+            fh.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 class DebugDashboardPlugin(Plugin):
@@ -176,6 +245,10 @@ class DebugDashboardPlugin(Plugin):
             self._control_api_keys = self._load_control_api_keys()
         except Exception:
             self._control_api_keys = []
+        try:
+            load_agent_settings_overrides(getattr(self.app, "config", None))
+        except Exception:
+            logger.debug("load_agent_settings_overrides skipped", exc_info=True)
 
         return True
 
@@ -1430,7 +1503,13 @@ class DebugDashboardPlugin(Plugin):
         wake_reply_text = ""
         exit_words: list[str] = list(DEFAULT_EXIT_WORDS)
         exit_reply_text = ""
+        asr_language = "auto"
         if cfg is not None:
+            slv_cfg = getattr(cfg, "slv_config", None) or {}
+            if isinstance(slv_cfg, dict):
+                raw_lang = slv_cfg.get("asr_language")
+                if isinstance(raw_lang, str) and raw_lang.strip():
+                    asr_language = raw_lang.strip()
             pipeline_mode = getattr(cfg, "pipeline_mode", "always_on")
             if not self._startup_pipeline_mode and isinstance(pipeline_mode, str):
                 self._startup_pipeline_mode = pipeline_mode
@@ -1484,6 +1563,7 @@ class DebugDashboardPlugin(Plugin):
             "wake_reply_text": wake_reply_text,
             "exit_words": exit_words,
             "exit_reply_text": exit_reply_text,
+            "asr_language": asr_language,
         }
 
     @staticmethod
@@ -1700,6 +1780,15 @@ class DebugDashboardPlugin(Plugin):
                     )
                 normalized[list_field] = cleaned
 
+        if "asr_language" in body:
+            lang = body["asr_language"]
+            if not isinstance(lang, str) or lang not in _ASR_LANGUAGES:
+                return web.json_response(
+                    {"ok": False, "error": f"asr_language must be one of {list(_ASR_LANGUAGES)}"},
+                    status=400,
+                )
+            normalized["asr_language"] = lang
+
         # Compute changed: normalized values that differ from current cfg,
         # were left unsaved by an earlier failure, or differ from on-disk configuration.
         src = getattr(cfg, "_source_path", None)
@@ -1739,6 +1828,16 @@ class DebugDashboardPlugin(Plugin):
         # Apply updates to cfg
         for k in changed:
             val = normalized[k]
+            if k == "asr_language":
+                slv_cfg = getattr(cfg, "slv_config", None)
+                if not isinstance(slv_cfg, dict):
+                    slv_cfg = {}
+                    cfg.slv_config = slv_cfg
+                slv_cfg["asr_language"] = val
+                slv_obj = getattr(self.app, "slv", None)
+                if slv_obj is not None and isinstance(getattr(slv_obj, "config", None), dict):
+                    slv_obj.config["asr_language"] = val
+                continue
             if k in ("wake_reply_text", "exit_reply_text") and isinstance(val, str) and "," in val:
                 items = [x.strip() for x in val.split(",") if x.strip()]
                 if len(items) > 1:
@@ -1765,24 +1864,65 @@ class DebugDashboardPlugin(Plugin):
 
         persisted = False
         persist_error: str | None = None
+        updates_to_persist = {k: normalized[k] for k in changed}
         src = getattr(cfg, "_source_path", None)
         if src is not None and changed:
-            try:
-                self._persist_agent_settings_to_yaml(
-                    Path(src), {k: normalized[k] for k in changed}
-                )
-                persisted = True
-                self._unsaved_agent_settings_fields.difference_update(changed)
-            except Exception as e:
-                persist_error = str(e)
+            src_path = Path(src)
+            if src_path.parent.exists() and os.access(src_path.parent, os.W_OK):
+                try:
+                    self._persist_agent_settings_to_yaml(src_path, updates_to_persist)
+                    persisted = True
+                    self._unsaved_agent_settings_fields.difference_update(changed)
+                except Exception as e:
+                    persist_error = str(e)
+                    persisted = False
+                    self._unsaved_agent_settings_fields.update(changed)
+                    logger.warning("persist agent_settings failed: %s", e)
+            elif src_path.parent.exists():
+                state_path = _agent_settings_state_path(cfg)
+                try:
+                    _write_agent_settings_state_json(state_path, updates_to_persist)
+                    persisted = True
+                    self._unsaved_agent_settings_fields.difference_update(changed)
+                    logger.info("YAML config dir %s not writable; persisted agent settings to %s", src_path.parent, state_path)
+                except Exception as e:
+                    persist_error = str(e)
+                    persisted = False
+                    self._unsaved_agent_settings_fields.update(changed)
+                    logger.warning("fallback agent_settings persist failed: %s", e)
+            else:
+                persist_error = f"config directory does not exist: {src_path.parent}"
                 persisted = False
                 self._unsaved_agent_settings_fields.update(changed)
-                logger.warning("persist agent_settings failed: %s", e)
+        elif changed and "asr_language" in changed:
+            meta = getattr(cfg, "metadata", None) or {}
+            if (isinstance(meta, dict) and meta.get("agent_settings_state_path")) or os.environ.get("OVS_AGENT_SETTINGS_STATE_PATH"):
+                try:
+                    _write_agent_settings_state_json(_agent_settings_state_path(cfg), updates_to_persist)
+                    persisted = True
+                    self._unsaved_agent_settings_fields.difference_update(changed)
+                except Exception as e:
+                    persist_error = str(e)
+                    logger.warning("agent_settings state persist failed: %s", e)
+
+        slv_reconnected: bool | None = None
+        if "asr_language" in changed:
+            slv_obj = getattr(self.app, "slv", None)
+            reconn = getattr(slv_obj, "reconnect", None)
+            if callable(reconn):
+                try:
+                    await reconn()
+                    slv_reconnected = True
+                except Exception as e:
+                    logger.warning("SLV reconnect after asr_language=%s failed: %s", normalized["asr_language"], e)
+                    slv_reconnected = False
 
         payload = self._build_agent_settings_payload()
         payload["ok"] = True
         payload["persisted"] = persisted
         payload["changed"] = list(changed)
+        if slv_reconnected is not None:
+            payload["slv_reconnected"] = slv_reconnected
         if persist_error is not None:
             payload["persist_error"] = persist_error
 
@@ -1816,6 +1956,13 @@ class DebugDashboardPlugin(Plugin):
         if not isinstance(raw, dict):
             raise ValueError(f"config root not a mapping: {type(raw).__name__}")
         for k, v in updated.items():
+            if k == "asr_language":
+                slv_cfg = raw.get("slv_config")
+                if not isinstance(slv_cfg, dict):
+                    slv_cfg = {}
+                    raw["slv_config"] = slv_cfg
+                slv_cfg["asr_language"] = v
+                continue
             if k in ("wake_reply_text", "exit_reply_text") and isinstance(v, str) and "," in v:
                 items = [x.strip() for x in v.split(",") if x.strip()]
                 if len(items) > 1:

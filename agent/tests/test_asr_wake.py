@@ -269,3 +269,111 @@ async def test_mic_pump_sleeping_asr_wake_reconnects_after_idle_over_30s():
 
     app.slv.reconnect.assert_awaited_once()
     app._send_audio_nonblocking.assert_awaited_once()
+
+
+def test_wake_watchdog_skips_asr_wake_source():
+    app = BaseApp.__new__(BaseApp)
+    asr_wake = AsrWakeSource(app, phrases=["Hey Jarvis"])
+    kws_like = SimpleNamespace(
+        name="runtime_kws",
+        last_chunk_ts=lambda: 123.0,
+        request_restart=lambda: None,
+    )
+    app.plugins = [asr_wake]
+    assert app._find_wake_source() is None
+    app.plugins = [asr_wake, kws_like]
+    assert app._find_wake_source() is kws_like
+
+
+@pytest.mark.asyncio
+async def test_agent_settings_asr_language_live_reconnect_and_persist(unused_tcp_port, tmp_path, monkeypatch):
+    import json
+    import logging
+    import os
+    from ovs_agent.plugins.debug_dashboard import load_agent_settings_overrides
+
+    ro_dir = tmp_path / "ro_cfg"
+    ro_dir.mkdir()
+    ro_yaml = ro_dir / "mode-a.yaml"
+    ro_yaml.write_text("pipeline_mode: wake_word\nslv_config:\n  asr_language: auto\n", encoding="utf-8")
+    state_json = tmp_path / "writable" / "agent_settings.json"
+
+    cfg = SimpleNamespace(
+        metadata={
+            "dashboard_port": unused_tcp_port,
+            "agent_settings_state_path": str(state_json),
+        },
+        pipeline_mode="wake_word",
+        sleep_timeout_s=30.0,
+        stop_words=[],
+        exit_words=[],
+        wake_reply_text="",
+        exit_reply_text="",
+        slv_config={"asr_language": "auto"},
+        _source_path=str(ro_yaml),
+    )
+    app = MagicMock()
+    app.name = "AsrLangApp"
+    app.config = cfg
+    app.events = EventBus()
+    app.plugins = []
+    app.broadcast = AsyncMock()
+    app.audio = AudioIO(input_device="mock-in", output_device="mock-out")
+    app.slv = SimpleNamespace(
+        _ws=None,
+        config={"asr_language": "auto"},
+        reconnect=AsyncMock(),
+        abort=AsyncMock(),
+        send_text=AsyncMock(),
+        flush_tts=AsyncMock(),
+    )
+    app.modes = None
+    app.has_tts = False
+    app.session = SimpleNamespace(history=[])
+
+    real_access = os.access
+    monkeypatch.setattr(
+        os,
+        "access",
+        lambda path, mode: False if path == ro_dir else real_access(path, mode),
+    )
+
+    plugin = DebugDashboardPlugin(app)
+    assert plugin.setup() is True
+    await plugin.start()
+    try:
+        base = f"http://127.0.0.1:{unused_tcp_port}"
+        async with aiohttp.ClientSession() as s:
+            g = await (await s.get(base + "/api/agent/settings")).json()
+            assert g["asr_language"] == "auto"
+
+            caps = await (await s.get(base + "/api/console/capabilities")).json()
+            assert caps["asr_language"] == "auto"
+
+            # Invalid value -> 400.
+            r_bad = await s.post(base + "/api/agent/settings", json={"asr_language": "fr"})
+            assert r_bad.status == 400
+            app.slv.reconnect.assert_not_awaited()
+
+            # Valid switch -> updates cfg + slv.config, reconnects, persists to fallback JSON.
+            r_ok = await s.post(base + "/api/agent/settings", json={"asr_language": "en"})
+            assert r_ok.status == 200
+            body = await r_ok.json()
+            assert body["asr_language"] == "en"
+            assert body["slv_reconnected"] is True
+            assert body["persisted"] is True
+            assert cfg.slv_config["asr_language"] == "en"
+            assert app.slv.config["asr_language"] == "en"
+            app.slv.reconnect.assert_awaited_once()
+            assert json.loads(state_json.read_text(encoding="utf-8"))["asr_language"] == "en"
+    finally:
+        await plugin.stop()
+
+    # Restart restores persisted asr_language via load_agent_settings_overrides().
+    cfg2 = SimpleNamespace(
+        metadata={"agent_settings_state_path": str(state_json)},
+        slv_config={"asr_language": "auto"},
+    )
+    applied = load_agent_settings_overrides(cfg2)
+    assert applied == ["asr_language"]
+    assert cfg2.slv_config["asr_language"] == "en"

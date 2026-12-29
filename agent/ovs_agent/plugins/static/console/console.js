@@ -103,6 +103,15 @@ const I18N = {
     lang_en_only: "英文专用",
     lang_zh_only: "中文专用",
     lang_multilingual: "多语种（ASR 唤醒）",
+    asrLanguage: "语音识别语言",
+    asrLang_auto: "自动 (Auto)",
+    asrLang_zh: "中文 (ZH)",
+    asrLang_en: "English (EN)",
+    asrLang_short_auto: "自动",
+    asrLang_short_zh: "中文",
+    asrLang_short_en: "English",
+    asrLangHint: "短英文口令推荐选 English，中文场景选 中文，避免短词跨语种误识。",
+    asrLangUpdated: "识别语言已切换",
     toggleTheme: "切换浅色/深色主题",
     toggleLang: "切换语言 (中 / EN)",
   },
@@ -204,6 +213,15 @@ const I18N = {
     lang_en_only: "EN only",
     lang_zh_only: "ZH only",
     lang_multilingual: "Multilingual (ASR Wake)",
+    asrLanguage: "ASR Language",
+    asrLang_auto: "Auto",
+    asrLang_zh: "中文 (ZH)",
+    asrLang_en: "English (EN)",
+    asrLang_short_auto: "Auto",
+    asrLang_short_zh: "中文",
+    asrLang_short_en: "English",
+    asrLangHint: "Use English for short English commands or Chinese for Chinese speech to avoid cross-language misrecognition.",
+    asrLangUpdated: "ASR language updated",
     toggleTheme: "Toggle light/dark theme",
     toggleLang: "Switch language (中 / EN)",
   },
@@ -236,6 +254,7 @@ const state = {
   outputVolume: 100,
   outputMuted: false,
   draggingVolume: false,
+  asrLanguage: "auto",
   audioDevices: { inputs: [], outputs: [] },
   ws: null,
   wsRetryTimer: null,
@@ -367,6 +386,7 @@ function applyLang(lang, persist = true) {
   renderConvState(state.convState);
   renderEngineStatus();
   if (state.caps) renderCapabilities(state.caps);
+  renderAsrLanguage(state.asrLanguage);
   renderTimeline();
   if ($("captionUser")?.classList.contains("placeholder")) {
     $("captionUser").textContent = t("waitingSpeech");
@@ -667,7 +687,19 @@ function renderCapabilities(caps) {
   });
 
   updateWakeLangWarning();
+  renderAsrLanguage(caps.asr_language || state.asrLanguage);
   renderEngineStatus();
+}
+
+function renderAsrLanguage(lang) {
+  const val = ["auto", "zh", "en"].includes(lang) ? lang : "auto";
+  state.asrLanguage = val;
+  document.querySelectorAll(".seg-btn[data-asr-lang]").forEach((btn) => {
+    const active = btn.dataset.asrLang === val;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-checked", String(active));
+  });
+  if ($("scAsrLang")) $("scAsrLang").textContent = t(`asrLang_short_${val}`);
 }
 
 // ── Audio Output Control & Device Enumeration ──────────────────────
@@ -957,6 +989,7 @@ async function loadAgentSettings() {
     if ($("sleepTimeoutInput") && data?.sleep_timeout_s != null) {
       $("sleepTimeoutInput").value = String(data.sleep_timeout_s);
     }
+    if (data?.asr_language) renderAsrLanguage(data.asr_language);
   } catch {
     // ignore
   }
@@ -1384,6 +1417,28 @@ function bindEvents() {
   });
   $("diagOutSelect")?.addEventListener("change", (e) => {
     patchAudioOutput({ device: e.target.value });
+  });
+
+  document.querySelectorAll(".seg-btn[data-asr-lang]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const next = btn.dataset.asrLang;
+      if (!next) return;
+      const prev = state.asrLanguage;
+      renderAsrLanguage(next);
+      const resp = await apiFetch("/api/agent/settings", {
+        method: "POST",
+        body: JSON.stringify({ asr_language: next }),
+      });
+      const data = await readJsonSafe(resp);
+      if (resp.ok && data?.ok !== false) {
+        if (state.caps) state.caps.asr_language = data?.asr_language || next;
+        renderAsrLanguage(data?.asr_language || next);
+        toast(t("asrLangUpdated"), "ok");
+      } else {
+        renderAsrLanguage(prev);
+        toast(data?.error || t("failed"), "error");
+      }
+    });
   });
 
   $("btnWakeValidate")?.addEventListener("click", async () => {

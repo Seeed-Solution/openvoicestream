@@ -794,6 +794,39 @@ html, body {
   background: var(--surface-subtle);
   margin-bottom: 14px;
 }
+
+.segmented-group {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--control-border);
+  background: var(--surface-2);
+}
+.seg-btn {
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.seg-btn:hover { color: var(--text); background: var(--surface); }
+.seg-btn[aria-checked="true"],
+.seg-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-dark);
+  color: var(--text);
+  font-weight: 600;
+}
+.seg-btn:focus-visible { outline: 2px solid var(--accent-dark); outline-offset: 1px; }
 .diag-box h3 { margin: 0 0 10px; font-size: 13px; font-weight: 600; }
 
 .debug-entry {
