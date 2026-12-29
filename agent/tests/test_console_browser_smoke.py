@@ -349,30 +349,41 @@ async def test_console_wake_phrase_tag_chips_crud(unused_tcp_port, tmp_path: Pat
                 await page.click("#btnSettings")
                 await page.wait_for_selector("#wakeTagBox")
 
+                # Redundant wakeword/TTS submit buttons are removed in favor of a single Save Settings CTA.
+                assert await page.locator("#btnWakeValidate").count() == 0
+                assert await page.locator("#btnWakeApply").count() == 0
+                assert await page.locator("#btnWakeTone").count() == 0
+                assert await page.locator("#btnApplySpeaker").count() == 0
+                assert await page.locator("#btnSaveVoiceSettings").is_disabled()
+
                 # Initial chip rendered with quota counter 1/8.
                 assert await page.locator(".wake-chip").count() == 1
                 assert (await page.inner_text("#wakePhraseCount")).strip() == "1/8"
 
-                # Enter turns phrase into a pill chip.
+                # Enter turns phrase into a pill chip and enables the unified Save Settings button.
                 await page.fill("#wakePhraseInput", "Hello Robot")
                 await page.keyboard.press("Enter")
                 assert await page.locator(".wake-chip").count() == 2
                 assert (await page.inner_text("#wakePhraseCount")).strip() == "2/8"
+                assert await page.locator("#btnSaveVoiceSettings").is_enabled()
 
-                # Uncommitted text is auto-committed on Apply and synced to stage chips.
+                # Uncommitted wake phrase + voice settings are saved atomically via Save Settings.
                 await page.fill("#wakePhraseInput", "你好小智")
-                await page.click("#btnWakeApply")
+                await page.fill("#wakeReplyInput", "我在听")
+                await page.click("#btnSaveVoiceSettings")
                 await page.wait_for_function(
-                    "() => document.querySelectorAll('.stage-wake-chip').length === 3",
+                    "() => document.querySelectorAll('.stage-wake-chip').length === 3 && document.getElementById('btnSaveVoiceSettings').disabled",
                     timeout=5000,
                 )
                 assert asr_wake.phrases == ("Hey Jarvis", "Hello Robot", "你好小智")
+                assert app.config.wake_reply_text == "我在听"
                 assert (await page.inner_text("#wakePhraseCount")).strip() == "3/8"
 
-                # Clicking × removes the chip and updates count.
+                # Clicking × removes the chip, updates count, and re-enables Save Settings.
                 await page.locator(".wake-chip-remove").first.click()
                 assert await page.locator(".wake-chip").count() == 2
                 assert (await page.inner_text("#wakePhraseCount")).strip() == "2/8"
+                assert await page.locator("#btnSaveVoiceSettings").is_enabled()
 
                 assert page_errors == []
                 assert console_errors == []

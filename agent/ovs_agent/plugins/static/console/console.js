@@ -59,8 +59,15 @@ const I18N = {
     wakeReply: "唤醒应答语",
     wakeReplyPlaceholder: "例如：我在，请讲",
     sleepTimeout: "休眠超时（秒，0 表示不自动休眠）",
-    saveSettings: "保存语音设置",
+    saveSettings: "保存设置",
+    instantSection: "即时切换",
+    instantSectionHint: "修改后立即生效",
+    wakeSection: "唤醒与交互规则",
+    wakeSectionHint: "保存后统一生效",
+    unsavedChanges: "有未保存的更改",
+    pipelineRestartHint: "交互方式已保存，需在「设备与诊断」中重启服务后生效。",
     ttsVoice: "TTS 音色",
+    ttsVoiceUpdated: "音色已切换",
     systemPrompt: "当前模式系统提示词",
     savePrompt: "保存提示词",
     resetDefault: "恢复默认",
@@ -169,8 +176,15 @@ const I18N = {
     wakeReply: "Wake Reply",
     wakeReplyPlaceholder: "e.g. I'm listening",
     sleepTimeout: "Sleep Timeout (seconds, 0 disables auto-sleep)",
-    saveSettings: "Save Voice Settings",
+    saveSettings: "Save Settings",
+    instantSection: "Instant Controls",
+    instantSectionHint: "Applied immediately",
+    wakeSection: "Wake & Interaction",
+    wakeSectionHint: "Saved together",
+    unsavedChanges: "Unsaved changes",
+    pipelineRestartHint: "Interaction mode saved; restart service in Devices & Diag to take effect.",
     ttsVoice: "TTS Voice",
+    ttsVoiceUpdated: "TTS voice updated",
     systemPrompt: "Active Mode System Prompt",
     savePrompt: "Save Prompt",
     resetDefault: "Reset Default",
@@ -256,6 +270,9 @@ const state = {
   draggingVolume: false,
   asrLanguage: "auto",
   wakeDirty: false,
+  loadedWakePhrases: [],
+  loadedVoiceSettings: null,
+  lastSpeakerId: "",
   audioDevices: { inputs: [], outputs: [] },
   ws: null,
   wsRetryTimer: null,
@@ -665,6 +682,7 @@ function renderCapabilities(caps) {
     $("stageWakeWrap").classList.toggle("hidden", !(kwEnabled && phrases.length > 0));
   }
   renderWakeHint(phrases);
+  state.loadedWakePhrases = phrases.slice();
   if (wakeTagInput && !state.wakeDirty) {
     wakeTagInput.setTags(phrases);
   }
@@ -680,10 +698,7 @@ function renderCapabilities(caps) {
 
   // KWS controls enable/disable
   wakeTagInput?.setDisabled(!kwEnabled);
-  ["btnWakeValidate", "btnWakeApply"].forEach((id) => {
-    const el = $(id);
-    if (el) el.disabled = !kwEnabled;
-  });
+  syncVoiceFormDirty();
 
   updateWakeLangWarning();
   renderAsrLanguage(caps.asr_language || state.asrLanguage);
@@ -1148,9 +1163,90 @@ async function loadAgentSettings() {
       $("sleepTimeoutInput").value = String(data.sleep_timeout_s);
     }
     if (data?.asr_language) renderAsrLanguage(data.asr_language);
+    state.loadedVoiceSettings = {
+      pipeline_mode: $("pipelineModeSelect")?.value || "always_on",
+      wake_reply_text: ($("wakeReplyInput")?.value || "").trim(),
+      sleep_timeout_s: Number($("sleepTimeoutInput")?.value ?? 30),
+    };
+    const pendingRestart = Boolean(
+      data?.pending_restart ||
+      (data?.pipeline_mode_active && data?.pipeline_mode && data.pipeline_mode_active !== data.pipeline_mode)
+    );
+    $("pipelineRestartHint")?.classList.toggle("hidden", !pendingRestart);
+    syncVoiceFormDirty();
   } catch {
     // ignore
   }
+}
+
+function setWakeError(msg) {
+  const el = $("wakeErrorBanner");
+  if (!el) return;
+  const text = String(msg || "").trim();
+  el.textContent = text;
+  el.classList.toggle("hidden", !text);
+}
+
+function arraysEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function isVoiceSettingsDirty() {
+  const kwEnabled = Boolean(state.caps?.wakeword?.enabled);
+  const pendingInput = ($("wakePhraseInput")?.value || "").trim();
+  const currentPhrases = wakeTagInput ? wakeTagInput.getTags() : [];
+  const wakeChanged = kwEnabled && (
+    Boolean(pendingInput) ||
+    !arraysEqual(currentPhrases, state.loadedWakePhrases)
+  );
+  if (wakeChanged) return true;
+  if (!state.loadedVoiceSettings) return false;
+  const curMode = $("pipelineModeSelect")?.value || "always_on";
+  const curReply = ($("wakeReplyInput")?.value || "").trim();
+  const curSleep = Number($("sleepTimeoutInput")?.value ?? 30);
+  return (
+    curMode !== state.loadedVoiceSettings.pipeline_mode ||
+    curReply !== state.loadedVoiceSettings.wake_reply_text ||
+    curSleep !== state.loadedVoiceSettings.sleep_timeout_s
+  );
+}
+
+function syncVoiceFormDirty() {
+  const dirty = isVoiceSettingsDirty();
+  const btn = $("btnSaveVoiceSettings");
+  if (btn) btn.disabled = !dirty;
+  $("voiceDirtyHint")?.classList.toggle("hidden", !dirty);
+}
+
+let wakeValidateTimer = null;
+function scheduleWakeValidate() {
+  if (wakeValidateTimer) clearTimeout(wakeValidateTimer);
+  if (!state.caps?.wakeword?.enabled) {
+    setWakeError("");
+    return;
+  }
+  const phrases = wakeTagInput ? wakeTagInput.getTags() : [];
+  if (phrases.length === 0) {
+    setWakeError("");
+    return;
+  }
+  wakeValidateTimer = setTimeout(async () => {
+    try {
+      const resp = await apiFetch("/api/wakeword/validate", {
+        method: "POST",
+        body: JSON.stringify({ phrases }),
+      });
+      const data = await readJsonSafe(resp);
+      if (resp.ok && data?.ok !== false) setWakeError("");
+      else setWakeError(data?.error || t("failed"));
+    } catch {
+      // ignore transient network failure during inline check
+    }
+  }, 260);
 }
 
 async function loadTtsSettings() {
@@ -1180,6 +1276,7 @@ async function loadTtsSettings() {
     if (rtResp.ok) {
       const rt = await rtResp.json();
       if (rt?.speaker_id != null) select.value = String(rt.speaker_id);
+      state.lastSpeakerId = select.value;
     }
   } catch {
     // TTS backend offline in standalone console mode
@@ -1538,12 +1635,22 @@ function bindEvents() {
     maxLen: 64,
     onChange: () => {
       state.wakeDirty = true;
+      setWakeError("");
       updateWakeLangWarning();
+      syncVoiceFormDirty();
+      scheduleWakeValidate();
     },
   });
+  $("wakePhraseInput")?.addEventListener("input", () => {
+    setWakeError("");
+    syncVoiceFormDirty();
+  });
+  $("pipelineModeSelect")?.addEventListener("change", syncVoiceFormDirty);
   $("wakeReplyInput")?.addEventListener("input", () => {
     updateCharCount("wakeReplyInput", "wakeReplyCount");
+    syncVoiceFormDirty();
   });
+  $("sleepTimeoutInput")?.addEventListener("input", syncVoiceFormDirty);
 
   const playTestTone = async () => {
     const resp = await apiFetch("/api/wakeword/test-tone", { method: "POST" });
@@ -1551,7 +1658,6 @@ function bindEvents() {
     else toast(t("failed"), "warn");
   };
   $("btnTestTone")?.addEventListener("click", playTestTone);
-  $("btnWakeTone")?.addEventListener("click", playTestTone);
   $("btnDiagTone")?.addEventListener("click", playTestTone);
 
   const volSlider = $("volumeSlider");
@@ -1598,65 +1704,97 @@ function bindEvents() {
     });
   });
 
-  $("btnWakeValidate")?.addEventListener("click", async () => {
-    const phrases = wakeTagInput ? wakeTagInput.commitInput() : [];
-    const resp = await apiFetch("/api/wakeword/validate", {
-      method: "POST",
-      body: JSON.stringify({ phrases }),
-    });
-    const data = await readJsonSafe(resp);
-    if (resp.ok) toast(`${t("validated")}: ${(data?.phrases || phrases).join(", ")}`, "ok");
-    else toast(data?.error || t("failed"), "error");
-  });
-
-  $("btnWakeApply")?.addEventListener("click", async () => {
-    const phrases = wakeTagInput ? wakeTagInput.commitInput() : [];
-    const resp = await apiFetch("/api/wakeword/runtime", {
-      method: "PATCH",
-      body: JSON.stringify({ phrases }),
-    });
-    const data = await readJsonSafe(resp);
-    if (resp.ok) {
-      const applied = data?.phrases || phrases;
-      state.wakeDirty = false;
-      wakeTagInput?.setTags(applied);
-      renderWakeHint(applied);
-      if ($("stageWakeWrap")) $("stageWakeWrap").classList.toggle("hidden", applied.length === 0);
-      toast(t("applied"), "ok");
-    } else {
-      toast(data?.error || t("failed"), "error");
-    }
-  });
-
   $("btnSaveVoiceSettings")?.addEventListener("click", async () => {
-    const sleepRaw = Number($("sleepTimeoutInput")?.value ?? 30);
-    const body = {
-      pipeline_mode: $("pipelineModeSelect")?.value || "always_on",
-      wake_reply_text: ($("wakeReplyInput")?.value || "").trim(),
-      sleep_timeout_s: Number.isFinite(sleepRaw) ? Math.min(86400, Math.max(0, sleepRaw)) : 30,
-    };
-    const resp = await apiFetch("/api/agent/settings", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-    const data = await readJsonSafe(resp);
-    if (resp.ok) {
-      renderPipelineControls(data?.pipeline_mode || body.pipeline_mode);
-      toast(t("saved"), "ok");
-    } else {
-      toast(data?.error || t("failed"), "error");
+    const btn = $("btnSaveVoiceSettings");
+    if (btn) btn.disabled = true;
+    try {
+      const kwEnabled = Boolean(state.caps?.wakeword?.enabled);
+      const phrases = kwEnabled && wakeTagInput ? wakeTagInput.commitInput() : [];
+      const wakeChanged = kwEnabled && !arraysEqual(phrases, state.loadedWakePhrases);
+
+      if (wakeChanged) {
+        const valResp = await apiFetch("/api/wakeword/validate", {
+          method: "POST",
+          body: JSON.stringify({ phrases }),
+        });
+        const valData = await readJsonSafe(valResp);
+        if (!valResp.ok || valData?.ok === false) {
+          const msg = valData?.error || t("failed");
+          setWakeError(msg);
+          toast(msg, "error");
+          return;
+        }
+        setWakeError("");
+
+        const kwResp = await apiFetch("/api/wakeword/runtime", {
+          method: "PATCH",
+          body: JSON.stringify({ phrases }),
+        });
+        const kwData = await readJsonSafe(kwResp);
+        if (!kwResp.ok || kwData?.ok === false) {
+          const msg = kwData?.error || t("failed");
+          setWakeError(msg);
+          toast(msg, "error");
+          return;
+        }
+        const applied = kwData?.phrases || phrases;
+        state.wakeDirty = false;
+        state.loadedWakePhrases = applied.slice();
+        wakeTagInput?.setTags(applied);
+        renderWakeHint(applied);
+        if ($("stageWakeWrap")) $("stageWakeWrap").classList.toggle("hidden", applied.length === 0);
+      }
+
+      const sleepRaw = Number($("sleepTimeoutInput")?.value ?? 30);
+      const body = {
+        pipeline_mode: $("pipelineModeSelect")?.value || "always_on",
+        wake_reply_text: ($("wakeReplyInput")?.value || "").trim(),
+        sleep_timeout_s: Number.isFinite(sleepRaw) ? Math.min(86400, Math.max(0, sleepRaw)) : 30,
+      };
+      const resp = await apiFetch("/api/agent/settings", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      const data = await readJsonSafe(resp);
+      if (resp.ok && data?.ok !== false) {
+        const savedMode = data?.pipeline_mode || body.pipeline_mode;
+        renderPipelineControls(savedMode);
+        state.loadedVoiceSettings = {
+          pipeline_mode: savedMode,
+          wake_reply_text: body.wake_reply_text,
+          sleep_timeout_s: body.sleep_timeout_s,
+        };
+        const pendingRestart = Boolean(
+          data?.pending_restart ||
+          (data?.pipeline_mode_active && data.pipeline_mode_active !== savedMode)
+        );
+        $("pipelineRestartHint")?.classList.toggle("hidden", !pendingRestart);
+        toast(t("saved"), "ok");
+      } else {
+        toast(data?.error || t("failed"), "error");
+      }
+    } finally {
+      syncVoiceFormDirty();
     }
   });
 
-  $("btnApplySpeaker")?.addEventListener("click", async () => {
-    const raw = $("ttsSpeakerSelect")?.value;
+  $("ttsSpeakerSelect")?.addEventListener("change", async (e) => {
+    const select = e.target;
+    const prev = state.lastSpeakerId;
+    const raw = select.value;
     const speakerId = raw === "" ? null : Number(raw);
     const resp = await apiFetch("/api/tts/runtime", {
       method: "PATCH",
       body: JSON.stringify({ speaker_id: speakerId }),
     });
-    if (resp.ok) toast(t("applied"), "ok");
-    else toast(t("failed"), "error");
+    const data = await readJsonSafe(resp);
+    if (resp.ok && data?.ok !== false) {
+      state.lastSpeakerId = raw;
+      toast(t("ttsVoiceUpdated"), "ok");
+    } else {
+      select.value = prev;
+      toast(data?.error || t("failed"), "error");
+    }
   });
 
   // LLM / prompt settings

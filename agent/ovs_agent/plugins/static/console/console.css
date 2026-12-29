@@ -896,6 +896,39 @@ html, body {
   line-height: 1.45;
 }
 
+.error-banner {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--err);
+  background: var(--err-soft);
+  color: var(--err);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.settings-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 12px;
+}
+
+.settings-section-title {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--text);
+}
+
+.settings-section-hint {
+  font-size: 11px;
+}
+
+.voice-save-row {
+  margin-top: 4px;
+}
+
 .divider { border: 0; border-top: 1px solid var(--border); margin: 18px 0; }
 
 .diag-box {
