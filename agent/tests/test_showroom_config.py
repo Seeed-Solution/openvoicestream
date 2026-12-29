@@ -568,6 +568,8 @@ def test_B40_compose_files_valid_j4012_and_rk3576(monkeypatch: pytest.MonkeyPatc
     assert j4012_services["director"]["environment"]["OVS_AGENT_SERVER_LOOP"] == "0"
     assert j4012_services["director"]["environment"]["DIALOGUE_ENABLED"] == "${DIALOGUE_ENABLED:-false}"
     assert j4012_services["director"]["environment"]["LLM_BACKEND"] == "${LLM_BACKEND:-noop}"
+    assert "/dev/bus/usb:/dev/bus/usb" in j4012_services["director"]["devices"]
+    assert "/sys/bus/usb:/sys/bus/usb:ro" in j4012_services["director"]["volumes"]
     assert any("mode-b2.yaml" in str(x) for x in j4012_services["director"]["command"])
 
     # RK3576 override: NO local edge-llm / minicpm5 service; B2 + action-only default; build: present.
@@ -1005,3 +1007,32 @@ async def test_showroom_asr_language_locking_replies_and_slv_payload(
     auto_en = await _run_mode("auto", "hello random background chatter")
     assert not cjk_re.search(auto_en)
     assert "demo" in auto_en.lower()
+
+
+def test_showroom_doa_lock_and_max_speech_yaml_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All 4 showroom YAMLs load client_vad_max_speech_s=8.0 and doa_lock defaults."""
+    for key in (
+        "CLIENT_VAD_MAX_SPEECH_S",
+        "DOA_LOCK_ENABLED",
+        "DOA_LOCK_TOLERANCE_DEG",
+        "DOA_LOCK_DURATION_S",
+        "XVF3800_AGC_MAX_GAIN",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    for cfg_path in (
+        REPO_ROOT / "agent" / "ovs_agent" / "apps" / "showroom_director" / "config.yaml",
+        DEPLOY_DIR / "mode-a.yaml",
+        DEPLOY_DIR / "mode-b1.yaml",
+        DEPLOY_DIR / "mode-b2.yaml",
+    ):
+        cfg = load_config(cfg_path)
+        meta = cfg.metadata
+        assert float(meta["client_vad_max_speech_s"]) == pytest.approx(8.0)
+        doa = meta["doa_lock"]
+        assert str(doa["enabled"]).lower() == "true"
+        assert float(doa["tolerance_deg"]) == pytest.approx(25.0)
+        assert float(doa["lock_duration_s"]) == pytest.approx(15.0)
+        assert float(doa["agc_max_gain"]) == pytest.approx(8.0)

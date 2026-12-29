@@ -953,6 +953,9 @@ async def test_showroom_console_capabilities_exposes_asr_wakeword(
                 caps = await r.json()
         assert caps["has_modes"] is False
         assert caps["has_kws"] is True
+        assert any(getattr(p, "name", "") == "doa_lock" for p in app.plugins)
+        assert isinstance(caps.get("doa_lock"), dict)
+        assert caps["doa_lock"]["enabled"] is True
         ww = caps["wakeword"]
         assert ww["backend"] == "asr"
         assert ww["model_name"] == "Qwen3-ASR-0.6B"

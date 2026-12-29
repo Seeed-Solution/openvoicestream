@@ -29,6 +29,7 @@ from ovs_agent.plugins.debug_dashboard import (
     load_agent_settings_overrides,
     resolve_agent_settings_state_path,
 )
+from ovs_agent.plugins.doa_lock import DoaLockPlugin
 from ovs_agent.tools import ToolRegistry
 from ovs_agent.wake_sources.asr_wake import AsrWakeSource, normalise_wake_phrases
 
@@ -370,6 +371,17 @@ class ShowroomDirectorApp(MultiModeApp):
                     cooldown_s=float(wake.get("cooldown_s", 2.0)),
                 )
             )
+
+        doa_cfg = meta.get("doa_lock") if isinstance(meta.get("doa_lock"), dict) else {}
+        self.register(
+            DoaLockPlugin(
+                self,
+                enabled=doa_cfg.get("enabled", True),
+                tolerance_deg=doa_cfg.get("tolerance_deg", 25.0),
+                lock_duration_s=doa_cfg.get("lock_duration_s", 15.0),
+                agc_max_gain=doa_cfg.get("agc_max_gain", 8.0),
+            )
+        )
 
         # Start catalog polling only after every construction step succeeded
         # (avoids leaking a task when construction fails partway).

@@ -67,6 +67,12 @@ log_level: INFO
 
 metadata:
   dashboard_port: 18000
+  client_vad_max_speech_s: "${CLIENT_VAD_MAX_SPEECH_S:-8.0}"
+  doa_lock:
+    enabled: "${DOA_LOCK_ENABLED:-true}"
+    tolerance_deg: "${DOA_LOCK_TOLERANCE_DEG:-25}"
+    lock_duration_s: "${DOA_LOCK_DURATION_S:-15}"
+    agc_max_gain: "${XVF3800_AGC_MAX_GAIN:-8.0}"
   wake_tone:
     hz: 880
     ms: 130
