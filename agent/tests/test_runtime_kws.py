@@ -607,3 +607,48 @@ async def test_runtime_kws_rotation_disabled_when_zero():
         assert source._warm_stream is None
     finally:
         await source.stop()
+
+
+@pytest.mark.asyncio
+async def test_showroom_director_kws_setup_publishes_compiled_and_rotates():
+    from ovs_agent.apps.showroom_director.app import ShowroomDirectorKwsSource
+
+    app = FakeApp()
+    backend = RotationFakeBackend()
+    source = ShowroomDirectorKwsSource(
+        app,
+        phrases=["你好展厅"],
+        compiler=FakeCompiler(),
+        backend=backend,
+        cooldown_s=0,
+    )
+    # Use short rotation window for deterministic offline testing.
+    source._stream_rotate_s = 0.4
+    source._stream_warmup_s = 0.2
+
+    assert source.setup() is True
+    assert source._compiled is not None
+    assert source._stream is backend.streams[0]
+    assert source._warm_stream is None
+    assert source._stream_samples == 0
+
+    chunk = np.zeros(1600, dtype=np.int16).tobytes()
+    await source.start()
+    try:
+        await asyncio.sleep(0.55)
+        await app.audio.q.put(chunk)  # 0.1s: primary only
+        await _wait_for_queue_empty(app.audio.q)
+        assert len(backend.streams) == 1
+
+        await app.audio.q.put(chunk)  # 0.2s: enters rotation window -> creates warm stream
+        await _wait_for_queue_empty(app.audio.q)
+        assert len(backend.streams) == 2
+        assert source._warm_stream is backend.streams[1]
+
+        await app.audio.q.put(chunk)  # 0.3s
+        await app.audio.q.put(chunk)  # 0.4s -> promotes warm stream
+        await _wait_for_queue_empty(app.audio.q)
+        assert source._stream is backend.streams[1]
+        assert source._warm_stream is None
+    finally:
+        await source.stop()

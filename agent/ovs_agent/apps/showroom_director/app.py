@@ -261,8 +261,7 @@ class ShowroomDirectorKwsSource(RuntimeKwsSource):
             return False
 
         self._precompiled = None
-        self._phrases = compiled.phrases
-        self._stream = stream
+        self._publish_stream(compiled, stream)
         logger.info("ShowroomDirectorKwsSource ready: %d phrase(s)", len(self._phrases))
         return True
 
