@@ -137,7 +137,15 @@
           </div>
           <div class="kv-row">
             <dt data-i18n="outputAudio">输出声卡</dt>
-            <dd><span class="dot" id="scOutDot"></span><span id="scOutName">–</span></dd>
+            <dd><span class="dot" id="scOutDot"></span><span id="scOutName" class="ellipsis">–</span></dd>
+          </div>
+          <div class="kv-row kv-volume-row">
+            <dt data-i18n="speakerVolume">扬声器音量</dt>
+            <dd class="volume-control">
+              <button type="button" id="btnMuteToggle" class="mute-btn" aria-pressed="false" title="静音" aria-label="静音">🔊</button>
+              <input type="range" id="volumeSlider" class="volume-slider" min="0" max="100" step="1" value="100" aria-label="扬声器音量" />
+              <span id="volumeValue" class="volume-value">100%</span>
+            </dd>
           </div>
           <div class="kv-row">
             <dt data-i18n="kwsModel">唤醒底模</dt>
@@ -281,12 +289,25 @@
           <h3 data-i18n="audioDevices">音频设备</h3>
           <dl class="kv-list">
             <div class="kv-row"><dt data-i18n="inputConfigured">输入配置</dt><dd id="diagInCfg" class="mono">–</dd></div>
-            <div class="kv-row"><dt data-i18n="inputResolved">输入实机</dt><dd id="diagInName">–</dd></div>
+            <div class="kv-row"><dt data-i18n="inputResolved">输入实机</dt><dd id="diagInName" class="ellipsis">–</dd></div>
             <div class="kv-row"><dt data-i18n="inputRate">输入采样率</dt><dd id="diagInRate" class="mono">–</dd></div>
             <div class="kv-row"><dt data-i18n="outputConfigured">输出配置</dt><dd id="diagOutCfg" class="mono">–</dd></div>
-            <div class="kv-row"><dt data-i18n="outputResolved">输出实机</dt><dd id="diagOutName">–</dd></div>
+            <div class="kv-row"><dt data-i18n="outputResolved">输出实机</dt><dd id="diagOutName" class="ellipsis">–</dd></div>
             <div class="kv-row"><dt data-i18n="outputRate">输出采样率</dt><dd id="diagOutRate" class="mono">–</dd></div>
           </dl>
+          <div class="field-group diag-output-picker">
+            <label class="field-label" for="diagOutSelect" data-i18n="selectOutputDevice">切换输出设备</label>
+            <div class="inline-row">
+              <select id="diagOutSelect" class="input">
+                <option value="auto" data-i18n="systemDefault">系统默认 (auto)</option>
+              </select>
+              <button type="button" id="btnDiagTone" class="btn btn-sm" data-i18n="testTone">试听提示音</button>
+            </div>
+          </div>
+          <div class="field-group diag-input-list-wrap">
+            <span class="field-label" data-i18n="availableInputs">可用输入设备</span>
+            <ul id="diagInputList" class="device-list"></ul>
+          </div>
         </div>
 
         <div class="diag-box">

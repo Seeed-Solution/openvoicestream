@@ -438,8 +438,10 @@ class DebugDashboardPlugin(Plugin):
                     is_exempt = True
                 protected = not is_exempt
             else:
-                protected = request.path.startswith("/api/control/") or any(
-                    request.path.startswith(prefix) for prefix in extra_prefixes
+                protected = (
+                    request.path.startswith("/api/control/")
+                    or (request.method != "GET" and request.path == "/api/audio/output")
+                    or any(request.path.startswith(prefix) for prefix in extra_prefixes)
                 )
             if protected:
                 keys = self._get_control_api_keys()

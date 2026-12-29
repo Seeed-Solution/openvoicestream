@@ -31,6 +31,14 @@ const I18N = {
     selfCheck: "音频与引擎自检",
     inputAudio: "输入声卡",
     outputAudio: "输出声卡",
+    speakerVolume: "扬声器音量",
+    mute: "静音",
+    unmute: "取消静音",
+    selectOutputDevice: "切换输出设备",
+    systemDefault: "系统默认 (auto)",
+    availableInputs: "可用输入设备",
+    noDevices: "未检测到音频设备",
+    outputSwitched: "输出设备已切换",
     kwsModel: "唤醒底模",
     engineState: "语音引擎",
     testTone: "试听提示音",
@@ -123,6 +131,14 @@ const I18N = {
     selfCheck: "Audio & Engine Check",
     inputAudio: "Input Device",
     outputAudio: "Output Device",
+    speakerVolume: "Speaker Volume",
+    mute: "Mute",
+    unmute: "Unmute",
+    selectOutputDevice: "Output Device",
+    systemDefault: "System default (auto)",
+    availableInputs: "Available Input Devices",
+    noDevices: "No audio devices detected",
+    outputSwitched: "Output device updated",
     kwsModel: "Wake Model",
     engineState: "Voice Engine",
     testTone: "Test Tone",
@@ -215,6 +231,10 @@ const state = {
   wsListeners: new Map(),
   extensionTabIds: new Set(),
   pttActive: false,
+  outputVolume: 100,
+  outputMuted: false,
+  draggingVolume: false,
+  audioDevices: { inputs: [], outputs: [] },
   ws: null,
   wsRetryTimer: null,
 };
@@ -575,20 +595,20 @@ function renderCapabilities(caps) {
   const audioIn = caps.audio?.input || {};
   const audioOut = caps.audio?.output || {};
   const inName = audioIn.resolved_name || audioIn.configured || "auto";
-  const outName = audioOut.resolved_name || audioOut.configured || "auto";
   if ($("stageInputDevice")) $("stageInputDevice").textContent = inName;
   if ($("stageMicDot")) $("stageMicDot").className = `dot ${audioIn.active ? "ok" : "warn"}`;
   if ($("scInDot")) $("scInDot").className = `dot ${audioIn.active ? "ok" : "warn"}`;
-  if ($("scInName")) $("scInName").textContent = `${inName} (${audioIn.sample_rate || 16000} Hz)`;
-  if ($("scOutDot")) $("scOutDot").className = `dot ${audioOut.active ? "ok" : "warn"}`;
-  if ($("scOutName")) $("scOutName").textContent = `${outName} (${audioOut.sample_rate || 24000} Hz)`;
-
+  if ($("scInName")) {
+    $("scInName").textContent = inName;
+    $("scInName").title = `${inName} (${audioIn.sample_rate || 16000} Hz · ${audioIn.resolution_source || audioIn.configured || "auto"})`;
+  }
   if ($("diagInCfg")) $("diagInCfg").textContent = audioIn.configured || "auto";
-  if ($("diagInName")) $("diagInName").textContent = inName;
+  if ($("diagInName")) {
+    $("diagInName").textContent = inName;
+    $("diagInName").title = inName;
+  }
   if ($("diagInRate")) $("diagInRate").textContent = `${audioIn.sample_rate || 16000} Hz`;
-  if ($("diagOutCfg")) $("diagOutCfg").textContent = audioOut.configured || "auto";
-  if ($("diagOutName")) $("diagOutName").textContent = outName;
-  if ($("diagOutRate")) $("diagOutRate").textContent = `${audioOut.sample_rate || 24000} Hz`;
+  renderAudioOutput(audioOut);
 
   // KWS self-check
   const kw = caps.wakeword || {};
@@ -646,6 +666,146 @@ function renderCapabilities(caps) {
 
   updateWakeLangWarning();
   renderEngineStatus();
+}
+
+// ── Audio Output Control & Device Enumeration ──────────────────────
+
+function renderAudioOutput(out = {}) {
+  const cfgName = out.configured || "auto";
+  const resolved = out.resolved_name || cfgName;
+  const sr = out.sample_rate || 24000;
+  const src = out.resolution_source || "";
+  const tip = `${resolved}${src ? ` · ${src}` : ""} · cfg=${cfgName} · ${sr} Hz`;
+
+  if ($("scOutDot")) $("scOutDot").className = `dot ${out.active ? "ok" : "warn"}`;
+  if ($("scOutName")) {
+    $("scOutName").textContent = resolved;
+    $("scOutName").title = tip;
+  }
+  if ($("diagOutCfg")) $("diagOutCfg").textContent = cfgName;
+  if ($("diagOutName")) {
+    $("diagOutName").textContent = resolved;
+    $("diagOutName").title = tip;
+  }
+  if ($("diagOutRate")) $("diagOutRate").textContent = `${sr} Hz`;
+
+  if (typeof out.volume === "number" && Number.isFinite(out.volume)) {
+    state.outputVolume = Math.max(0, Math.min(100, Math.round(out.volume)));
+  }
+  if (typeof out.muted === "boolean") {
+    state.outputMuted = out.muted;
+  }
+  const slider = $("volumeSlider");
+  if (slider && !state.draggingVolume) {
+    slider.value = String(state.outputVolume);
+  }
+  const valEl = $("volumeValue");
+  if (valEl && !state.draggingVolume) {
+    valEl.textContent = `${state.outputVolume}%`;
+  }
+  const muteBtn = $("btnMuteToggle");
+  if (muteBtn) {
+    muteBtn.classList.toggle("muted", state.outputMuted);
+    muteBtn.setAttribute("aria-pressed", String(state.outputMuted));
+    muteBtn.textContent = state.outputMuted ? "🔇" : "🔊";
+    const label = state.outputMuted ? t("unmute") : t("mute");
+    muteBtn.setAttribute("title", label);
+    muteBtn.setAttribute("aria-label", label);
+  }
+  const sel = $("diagOutSelect");
+  if (sel) {
+    const targetVal = cfgName === "auto" ? "auto" : cfgName;
+    if ([...sel.options].some((o) => o.value === targetVal)) {
+      sel.value = targetVal;
+    }
+  }
+}
+
+function renderAudioDeviceLists(data) {
+  const inputs = Array.isArray(data?.inputs) ? data.inputs : [];
+  const outputs = Array.isArray(data?.outputs) ? data.outputs : [];
+  state.audioDevices = { inputs, outputs };
+
+  const sel = $("diagOutSelect");
+  if (sel) {
+    const curCfg = data?.status?.output?.configured || state.caps?.audio?.output?.configured || "auto";
+    sel.textContent = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "auto";
+    defOpt.textContent = t("systemDefault");
+    sel.appendChild(defOpt);
+    for (const dev of outputs) {
+      const opt = document.createElement("option");
+      opt.value = dev.name;
+      opt.textContent = `${dev.name}${dev.is_default ? " ★" : ""}`;
+      sel.appendChild(opt);
+    }
+    if (curCfg !== "auto" && ![...sel.options].some((o) => o.value === curCfg)) {
+      const custom = document.createElement("option");
+      custom.value = curCfg;
+      custom.textContent = curCfg;
+      sel.appendChild(custom);
+    }
+    sel.value = curCfg || "auto";
+  }
+
+  const list = $("diagInputList");
+  if (list) {
+    list.textContent = "";
+    if (inputs.length === 0) {
+      const li = document.createElement("li");
+      li.className = "dev-empty";
+      li.textContent = t("noDevices");
+      list.appendChild(li);
+    } else {
+      for (const dev of inputs) {
+        const li = document.createElement("li");
+        const nm = document.createElement("span");
+        nm.className = "ellipsis";
+        nm.textContent = `${dev.name}${dev.is_default ? " ★" : ""}`;
+        nm.title = dev.name;
+        const meta = document.createElement("span");
+        meta.className = "dev-meta";
+        meta.textContent = `${dev.channels}ch · ${dev.default_samplerate || 0}Hz`;
+        li.append(nm, meta);
+        list.appendChild(li);
+      }
+    }
+  }
+}
+
+async function loadAudioDevices() {
+  try {
+    const resp = await apiFetch("/api/audio/devices", { cache: "no-store" });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    renderAudioDeviceLists(data);
+    if (data?.status?.output) renderAudioOutput(data.status.output);
+  } catch {
+    // offline / standalone fallback
+  }
+}
+
+async function patchAudioOutput(payload, { silent = false } = {}) {
+  try {
+    const resp = await apiFetch("/api/audio/output", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+    const data = await readJsonSafe(resp);
+    if (!resp.ok) {
+      toast(`${t("failed")}: ${data?.error || resp.status}`, "error");
+      renderAudioOutput(state.caps?.audio?.output || {});
+      return null;
+    }
+    if (state.caps?.audio) state.caps.audio.output = { ...state.caps.audio.output, ...data };
+    renderAudioOutput(data);
+    if (!silent && "device" in payload) toast(t("outputSwitched"), "ok");
+    return data;
+  } catch (err) {
+    toast(`${t("failed")}: ${err.message || err}`, "error");
+    return null;
+  }
 }
 
 // ── KWS Chinese-primary English phrase warning ─────────────────────
@@ -933,6 +1093,9 @@ function handleWsMessage(msg) {
   } else if (ev === "on_mode_change" && data?.mode) {
     state.currentMode = data.mode;
     renderModeMenu();
+  } else if (ev === "on_audio_output_change" && data) {
+    if (state.caps?.audio) state.caps.audio.output = { ...state.caps.audio.output, ...data };
+    renderAudioOutput(data);
   } else if (ev === "on_error" && data) {
     toast(data.message || "Error", "error");
     pushTimeline("system", data.message || "Error");
@@ -1110,7 +1273,10 @@ function bindEvents() {
     applyLang(state.lang === "en" ? "zh" : "en");
   });
   $("btnSettings")?.addEventListener("click", () => openDrawer("voice"));
-  $("btnOpenDiag")?.addEventListener("click", () => openDrawer("device"));
+  $("btnOpenDiag")?.addEventListener("click", () => {
+    openDrawer("device");
+    loadAudioDevices();
+  });
   $("btnDrawerClose")?.addEventListener("click", closeDrawer);
   $("drawerBackdrop")?.addEventListener("click", closeDrawer);
   document.addEventListener("keydown", (e) => {
@@ -1194,6 +1360,29 @@ function bindEvents() {
   };
   $("btnTestTone")?.addEventListener("click", playTestTone);
   $("btnWakeTone")?.addEventListener("click", playTestTone);
+  $("btnDiagTone")?.addEventListener("click", playTestTone);
+
+  const volSlider = $("volumeSlider");
+  if (volSlider) {
+    volSlider.addEventListener("pointerdown", () => { state.draggingVolume = true; });
+    volSlider.addEventListener("mousedown", () => { state.draggingVolume = true; });
+    volSlider.addEventListener("pointerup", () => { state.draggingVolume = false; });
+    volSlider.addEventListener("mouseup", () => { state.draggingVolume = false; });
+    volSlider.addEventListener("blur", () => { state.draggingVolume = false; });
+    volSlider.addEventListener("input", () => {
+      if ($("volumeValue")) $("volumeValue").textContent = `${volSlider.value}%`;
+    });
+    volSlider.addEventListener("change", () => {
+      state.draggingVolume = false;
+      patchAudioOutput({ volume: Number(volSlider.value) }, { silent: true });
+    });
+  }
+  $("btnMuteToggle")?.addEventListener("click", () => {
+    patchAudioOutput({ muted: !state.outputMuted }, { silent: true });
+  });
+  $("diagOutSelect")?.addEventListener("change", (e) => {
+    patchAudioOutput({ device: e.target.value });
+  });
 
   $("btnWakeValidate")?.addEventListener("click", async () => {
     const phrases = parsePhrasesInput();
@@ -1348,6 +1537,7 @@ async function boot() {
       loadAgentSettings(),
       loadTtsSettings(),
       loadLlmConfig(),
+      loadAudioDevices(),
     ]);
     await loadExtensions(caps.extensions);
   }

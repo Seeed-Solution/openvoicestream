@@ -527,6 +527,7 @@ async def test_dashboard_passwordless_default_cross_origin_guard_and_optional_ap
                 assert r.status == 200
                 caps = await r.json()
                 assert caps["default_view"] == "console"
+                assert caps["has_modes"] is False
                 ext_ids = [ext["id"] for ext in caps["extensions"]]
                 assert "action_bridge" in ext_ids
             async with http.get(f"{base}/static/dashboard.js") as r:
