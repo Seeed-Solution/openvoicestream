@@ -130,6 +130,12 @@ def _strip_for_signal(text: str) -> str:
     return "".join(out).lower()
 
 
+def _parse_bool_flag(raw: object) -> bool:
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    return bool(raw)
+
+
 def _is_low_signal_text(text: str) -> bool:
     """Return True when ``text`` is empty, 1 visible char, or a pure filler."""
     stripped = _strip_for_signal(text)
@@ -1948,7 +1954,7 @@ class BaseApp:
             # ── continuous-dialogue mic-pump enhancements (opt-in via config) ──
             # All default OFF so existing deployments are unchanged; a solution
             # tunes these in its agent.yaml for its specific mic / acoustics.
-            gate_enabled = bool(getattr(self.config, "energy_gate_enabled", False))
+            gate_enabled = _parse_bool_flag(getattr(self.config, "energy_gate_enabled", False))
             gate_open = float(getattr(self.config, "energy_gate_open_rms", 0.08))
             gate_close = float(getattr(self.config, "energy_gate_close_rms", 0.05))
             gate_hangover_ms = float(getattr(self.config, "energy_gate_hangover_ms", 250.0))
@@ -2196,7 +2202,10 @@ class BaseApp:
 
                 # Update VAD first; it may transition idle→speech this chunk.
                 try:
-                    await self._update_vad(chunk, chunk_ms)
+                    if gate_enabled and gate_open > 0.0:
+                        await self._update_vad(chunk, chunk_ms, rms=rms, min_onset_rms=gate_open)
+                    else:
+                        await self._update_vad(chunk, chunk_ms)
                 except Exception:
                     logger.exception("client VAD update failed")
 
@@ -3222,7 +3231,14 @@ class BaseApp:
         else:
             self._set_state(ConvState.IDLE)
 
-    async def _update_vad(self, chunk: bytes, chunk_ms: int) -> None:
+    async def _update_vad(
+        self,
+        chunk: bytes,
+        chunk_ms: int,
+        *,
+        rms: float | None = None,
+        min_onset_rms: float | None = None,
+    ) -> None:
         """Client-side speech-end detector. Sends asr_eos to SLV after a
         period of silence following speech, so Paraformer has accumulated
         enough audio to produce a non-empty final."""
@@ -3240,10 +3256,18 @@ class BaseApp:
         ):
             return
         is_speech = self._client_vad.is_speech(chunk)
+        onset_gated = min_onset_rms is not None and min_onset_rms > 0.0 and rms is not None
         if self._vad_state == "idle":
             if is_speech:
                 self._vad_speech_ms += chunk_ms
+                if onset_gated:
+                    self._vad_onset_peak_rms = max(float(getattr(self, "_vad_onset_peak_rms", 0.0)), float(rms))
                 if self._vad_speech_ms >= self.config.client_vad_speech_min_ms:
+                    if onset_gated and float(getattr(self, "_vad_onset_peak_rms", 0.0)) < float(min_onset_rms):
+                        self._vad_speech_ms = 0
+                        self._vad_onset_peak_rms = 0.0
+                        return
+                    self._vad_onset_peak_rms = 0.0
                     self._vad_state = "speech"
                     self._vad_silence_ms = 0
                     self._vad_eos_sent = False
@@ -3320,6 +3344,7 @@ class BaseApp:
                         self._set_state(ConvState.LISTENING)
             else:
                 self._vad_speech_ms = 0
+                self._vad_onset_peak_rms = 0.0
         elif self._vad_state == "speech":
             if not is_speech:
                 self._vad_silence_ms += chunk_ms
