@@ -1735,7 +1735,7 @@ class DebugDashboardPlugin(Plugin):
 
     def _runtime_kws(self):  # noqa: ANN001
         for plugin in getattr(self.app, "plugins", []) or []:
-            if getattr(plugin, "name", "") == "runtime_kws":
+            if getattr(plugin, "is_runtime_wake_source", False) or getattr(plugin, "name", "") == "runtime_kws":
                 return plugin
         return None
 
