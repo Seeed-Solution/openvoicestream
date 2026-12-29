@@ -447,7 +447,10 @@ def test_B22_all_scenario_configs_construct_app(
     assert app.config.slv_config["tts_language"] == "auto"
     assert app.config.metadata["wakeword"]["phrases"] == ["HELLO ROBOT", "你好小智"]
     assert isinstance(app.config.sleep_timeout_s, float)
-    assert app.config.sleep_timeout_s == pytest.approx(90.0)
+    assert app.config.sleep_timeout_s == pytest.approx(20.0)
+    assert str(app.config.energy_gate_enabled).lower() == "true"
+    assert float(app.config.energy_gate_open_rms) == pytest.approx(0.055)
+    assert float(app.config.metadata["wakeword"]["min_rms"]) == pytest.approx(0.055)
 
     # Contract v1.1: stop holds pose in place (no homing on stop), so no reply may claim "回到原位".
     replies_dump = repr(app.showroom_config.replies)
@@ -868,7 +871,7 @@ def test_showroom_kws_fallback_bad_env_good_and_missing_assets(
                     "model_name": "Qwen3-ASR-0.6B",
                     "phrases": phrases,
                     "state_path": str(state_path),
-                    "min_rms": "0.035",
+                    "min_rms": "0.055",
                     "silence_ms": "450",
                     "max_speech_ms": "3000",
                     "cooldown_s": "2.0",

@@ -1050,6 +1050,9 @@ def test_showroom_asr_wake_yaml_and_compose_defaults(
     import yaml
 
     for key in (
+        "SLEEP_TIMEOUT_S",
+        "ENERGY_GATE_ENABLED",
+        "ENERGY_GATE_OPEN_RMS",
         "WAKEWORD_BACKEND",
         "WAKEWORD_MODEL_NAME",
         "WAKEWORD_MIN_RMS",
@@ -1067,10 +1070,13 @@ def test_showroom_asr_wake_yaml_and_compose_defaults(
         DEPLOY_DIR / "mode-b2.yaml",
     ):
         cfg = load_config(cfg_path)
+        assert float(cfg.sleep_timeout_s) == pytest.approx(20.0)
+        assert str(cfg.energy_gate_enabled).lower() == "true"
+        assert float(cfg.energy_gate_open_rms) == pytest.approx(0.055)
         wake = cfg.metadata["wakeword"]
         assert wake["backend"] == "asr"
         assert wake["model_name"] == "Qwen3-ASR-0.6B"
-        assert str(wake["min_rms"]) == "0.035"
+        assert str(wake["min_rms"]) == "0.055"
         assert str(wake["silence_ms"]) == "450"
         assert str(wake["max_speech_ms"]) == "3000"
         assert "model" not in wake
@@ -1079,9 +1085,12 @@ def test_showroom_asr_wake_yaml_and_compose_defaults(
     for fname in ("docker-compose.j4012.yml", "docker-compose.rk3576.yml"):
         raw = yaml.safe_load((DEPLOY_DIR / fname).read_text(encoding="utf-8"))
         env_map = raw["services"]["director"]["environment"]
+        assert env_map["SLEEP_TIMEOUT_S"] == "${SLEEP_TIMEOUT_S:-20}"
+        assert env_map["ENERGY_GATE_ENABLED"] == "${ENERGY_GATE_ENABLED:-true}"
+        assert env_map["ENERGY_GATE_OPEN_RMS"] == "${ENERGY_GATE_OPEN_RMS:-0.055}"
         assert env_map["WAKEWORD_BACKEND"] == "${WAKEWORD_BACKEND:-asr}"
         assert env_map["WAKEWORD_MODEL_NAME"] == "${WAKEWORD_MODEL_NAME:-Qwen3-ASR-0.6B}"
-        assert env_map["WAKEWORD_MIN_RMS"] == "${WAKEWORD_MIN_RMS:-0.035}"
+        assert env_map["WAKEWORD_MIN_RMS"] == "${WAKEWORD_MIN_RMS:-0.055}"
         assert env_map["WAKEWORD_SILENCE_MS"] == "${WAKEWORD_SILENCE_MS:-450}"
         assert env_map["WAKEWORD_MAX_SPEECH_MS"] == "${WAKEWORD_MAX_SPEECH_MS:-3000}"
         for removed in (
