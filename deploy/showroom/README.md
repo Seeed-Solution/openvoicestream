@@ -73,7 +73,10 @@ cp deploy/showroom/.env.example deploy/showroom/.env
 - `DIALOGUE_ENABLED=false`、`LLM_BACKEND=noop`、`LLM_BASE_URL=`（默认仅动作模式，零 LLM）
 - **语言配置（默认英文为主、中英自动识别）**：
   - `LANGUAGE=en`：仅用于 `speech` 前置的 `profile-init` 解析语音 profile（在 J4012 上 `en` 与 `zh` 均映射到 `jetson-edgellm-v091-matcha`，即 Qwen3-ASR + `matcha-icefall-zh-en`；注意 `orin_nx_v091` 英文状态仍为 `untested`，无真机英文 WER 数据）。
-  - `ASR_LANGUAGE=auto`、`TTS_LANGUAGE=auto`：默认每句自动识别/合成中英文；如需现场退回固定单语，在 `.env` 单独改为 `en` 或 `zh` 并重建 `director` 容器即可（无需改 YAML 或重新构建镜像）。现场若固定 `ASR_LANGUAGE`，建议 `TTS_LANGUAGE` 保持 `auto`，否则中文开场白会用英文前端合成。
+  - `ASR_LANGUAGE=auto`、`TTS_LANGUAGE=auto`：`ASR_LANGUAGE` 支持 `auto` / `en` / `zh`（短英文口令场景推荐 `en`，纯中文展厅推荐 `zh`，混合场景保留 `auto`）。
+    - **部署期配置**：执行 `deploy/showroom/showroom.sh setup --asr-language <auto|en|zh>` 写入 `.env`（未传时保留已有值或默认 `auto`）。
+    - **运行期切换**：在 `/console`「设置 → 语音与唤醒」通过 `auto / en / zh` 3 档分段按钮实时切换（触发 `SLV` 重连生效），变更自动持久化到 `/var/lib/ovs-agent/agent_settings.json`（只读配置目录下跳过 YAML 写回且不报 `CRITICAL`），重启后优先生效。
+    - 若现场固定 `ASR_LANGUAGE`，建议 `TTS_LANGUAGE` 保持 `auto`，否则中文开场白会用英文前端合成。
   - `SHOWROOM_PRIMARY_LANGUAGE=en`：无对应用户话语的播报（如按钮错误、后台 `stop_failed` 告警）使用的默认语言（`en` 或 `zh`）。
 - **双唤醒词配置（默认 `AsrWakeSource` 复用常驻 `Qwen3-ASR-0.6B`，英文 `HELLO ROBOT` + 中文 `你好小智`）**：
   - `WAKEWORD_BACKEND=asr`、`WAKEWORD_PHRASE="HELLO ROBOT"`、`WAKEWORD_PHRASE_2=你好小智`、`WAKEWORD_MIN_RMS=0.035`（含空格的值须加双引号以兼容 `source deploy/showroom/.env`；留空 `WAKEWORD_PHRASE_2=` 可停用第二个唤醒词；直接支持任意中英文短语，无需额外 `sherpa-onnx` 唤醒模型或词典限制）。

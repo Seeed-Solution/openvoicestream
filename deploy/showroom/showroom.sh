@@ -33,21 +33,23 @@ usage() {
   cat <<'EOF'
 Usage:
   deploy/showroom/showroom.sh setup [--target auto|j4012|rk3576] [--reachy|--no-reachy]
-                                    [--env-file <path>] [--arm-env <path>] [--non-interactive]
+                                    [--asr-language auto|en|zh] [--env-file <path>]
+                                    [--arm-env <path>] [--non-interactive]
   deploy/showroom/showroom.sh up    [--target auto|j4012|rk3576] [--env-file <path>] [--build]
   deploy/showroom/showroom.sh down  [--target auto|j4012|rk3576] [--env-file <path>]
   deploy/showroom/showroom.sh status [--target auto|j4012|rk3576] [--env-file <path>]
   deploy/showroom/showroom.sh logs  [--target auto|j4012|rk3576] [--env-file <path>] [service] [-f] [--tail <n>]
 
 Options:
-  --target <name>    Target board: auto (default), j4012, or rk3576 (RK3588 is rejected)
-  --reachy           Use mode-b2.yaml (wired Reachy Mini + box + arm)
-  --no-reachy        Use mode-a.yaml (box + arm only, no Reachy Mini)
-  --env-file <path>  Path to .env file (default: deploy/showroom/.env)
-  --arm-env <path>   Read REBOT_TRIGGER_TOKEN from the arm repo's .env (value is never printed)
-  --build            Force director image rebuild during `up`
-  --non-interactive  Do not prompt for interactive input during `setup`
-  -h, --help         Show this help message
+  --target <name>       Target board: auto (default), j4012, or rk3576 (RK3588 is rejected)
+  --reachy              Use mode-b2.yaml (wired Reachy Mini + box + arm)
+  --no-reachy           Use mode-a.yaml (box + arm only, no Reachy Mini)
+  --asr-language <lang> Set ASR_LANGUAGE in .env: auto (default), en, or zh
+  --env-file <path>     Path to .env file (default: deploy/showroom/.env)
+  --arm-env <path>      Read REBOT_TRIGGER_TOKEN from the arm repo's .env (value is never printed)
+  --build               Force director image rebuild during `up`
+  --non-interactive     Do not prompt for interactive input during `setup`
+  -h, --help            Show this help message
 EOF
 }
 
@@ -101,6 +103,31 @@ has_env_key() {
 append_env_kv() {
   local file="$1" key="$2" val="$3"
   printf '%s=%s\n' "${key}" "${val}" >> "${file}"
+}
+
+set_env_kv() {
+  local file="$1" key="$2" val="$3"
+  if has_env_key "${file}" "${key}"; then
+    local tmp
+    tmp="$(mktemp "${file}.tmp.XXXXXX")"
+    chmod 600 "${tmp}"
+    awk -v k="${key}" -v v="${val}" '
+      BEGIN { prefix = k "="; done = 0 }
+      index($0, prefix) == 1 { print prefix v; done = 1; next }
+      { print }
+    ' "${file}" > "${tmp}"
+    mv "${tmp}" "${file}"
+  else
+    append_env_kv "${file}" "${key}" "${val}"
+  fi
+}
+
+validate_asr_language() {
+  local lang="$1"
+  case "${lang}" in
+    auto|en|zh) return 0 ;;
+    *) die "invalid --asr-language: '${lang}' (expected: auto|en|zh)" ;;
+  esac
 }
 
 generate_secret() {
@@ -299,6 +326,11 @@ cmd_setup() {
   local arm_env="$3"
   local reachy_mode="$4"
   local non_interactive="$5"
+  local asr_language="${6:-}"
+
+  if [[ -n "${asr_language}" ]]; then
+    validate_asr_language "${asr_language}"
+  fi
 
   check_docker_compose
   check_arch
@@ -359,7 +391,12 @@ cmd_setup() {
   add_if_missing "LLM_BASE_URL" ""
   add_if_missing "LLM_API_KEY" "EMPTY"
   add_if_missing "LANGUAGE" "en"
-  add_if_missing "ASR_LANGUAGE" "auto"
+  if [[ -n "${asr_language}" ]]; then
+    set_env_kv "${env_file}" "ASR_LANGUAGE" "${asr_language}"
+    added+=("ASR_LANGUAGE=${asr_language}")
+  else
+    add_if_missing "ASR_LANGUAGE" "auto"
+  fi
   add_if_missing "TTS_LANGUAGE" "auto"
   add_if_missing "SHOWROOM_PRIMARY_LANGUAGE" "en"
   add_if_missing "PIPELINE_MODE" "wake_word"
@@ -563,6 +600,7 @@ main() {
   local env_file="${DEFAULT_ENV_FILE}"
   local arm_env=""
   local reachy_mode=""
+  local asr_language=""
   local force_build=0
   local non_interactive=0
   local -a extra_args=()
@@ -575,6 +613,11 @@ main() {
       --env-file=*) env_file="${1#*=}"; shift ;;
       --arm-env) arm_env="${2:-}"; shift 2 ;;
       --arm-env=*) arm_env="${1#*=}"; shift ;;
+      --asr-language)
+        [[ $# -ge 2 ]] || die "--asr-language requires a value (auto|en|zh)"
+        asr_language="$2"; validate_asr_language "${asr_language}"; shift 2 ;;
+      --asr-language=*)
+        asr_language="${1#*=}"; validate_asr_language "${asr_language}"; shift ;;
       --reachy) reachy_mode="yes"; shift ;;
       --no-reachy) reachy_mode="no"; shift ;;
       --build) force_build=1; shift ;;
@@ -588,7 +631,7 @@ main() {
   target="$(resolve_target "${target_req}")"
 
   case "${subcmd}" in
-    setup) cmd_setup "${target}" "${env_file}" "${arm_env}" "${reachy_mode}" "${non_interactive}" ;;
+    setup) cmd_setup "${target}" "${env_file}" "${arm_env}" "${reachy_mode}" "${non_interactive}" "${asr_language}" ;;
     up) cmd_up "${target}" "${env_file}" "${force_build}" ;;
     down) cmd_down "${target}" "${env_file}" ;;
     status) cmd_status "${target}" "${env_file}" ;;

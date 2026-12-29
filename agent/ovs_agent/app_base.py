@@ -1798,6 +1798,8 @@ class BaseApp:
         """Locate the wake source exposing the heartbeat/restart hooks
         (duck-typed so app_base needn't import OpenWakeWordSource)."""
         for p in self.plugins:
+            if getattr(p, "asr_sleep_wake", False):
+                continue
             if callable(getattr(p, "last_chunk_ts", None)) and callable(
                 getattr(p, "request_restart", None)
             ):

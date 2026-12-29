@@ -182,6 +182,7 @@ class ShowroomDirectorApp(MultiModeApp):
     AUDIO_IO_CLASS = TappedAudioIO
     dashboard_default_view: str = "console"
     has_modes: bool = False
+    dashboard_settings_skip_keys: tuple[str, ...] = ("exit_words",)
     dashboard_control_auth_prefixes: tuple[str, ...] = ("/api/showroom/",)
 
     def __init__(self, config: Any) -> None:
