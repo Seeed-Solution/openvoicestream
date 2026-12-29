@@ -311,6 +311,6 @@ def test_runtime_kws_status_language_profiles_and_audio_offline():
     audio = AudioIO(input_device="USB-Mic-Test", output_device="USB-Spk-Test", input_sr=16000, output_sr=24000)
     ds = audio.device_status()
     assert ds == {
-        "input": {"configured": "USB-Mic-Test", "resolved_name": "USB-Mic-Test", "sample_rate": 16000, "active": False},
-        "output": {"configured": "USB-Spk-Test", "resolved_name": "USB-Spk-Test", "sample_rate": 24000, "active": False},
+        "input": {"configured": "USB-Mic-Test", "resolved_name": "USB-Mic-Test", "resolution_source": "explicit", "sample_rate": 16000, "active": False},
+        "output": {"configured": "USB-Spk-Test", "resolved_name": "USB-Spk-Test", "resolution_source": "explicit", "sample_rate": 24000, "active": False, "volume": 100, "muted": False},
     }

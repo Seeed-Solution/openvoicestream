@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from .audio_api import AudioOutputApi, _empty_audio_status
+
 ExtensionSlot = Literal["header_badge", "side_panel", "settings_tab"]
 
 _EXT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -112,6 +114,7 @@ class ConsoleHost:
         self._dashboard = dashboard
         self._extensions: dict[str, ConsoleExtensionSpec] = {}
         self._mounted = False
+        self.audio_api = AudioOutputApi(dashboard)
         self._console_static_dir = Path(__file__).with_name("static") / "console"
         self._console_html = self._console_static_dir / "console.html"
 
@@ -139,6 +142,7 @@ class ConsoleHost:
         web_app.router.add_get("/console", self.handle_console)
         web_app.router.add_get("/debug", self._dashboard._handle_index)
         web_app.router.add_get("/api/console/capabilities", self.handle_capabilities)
+        self.audio_api.mount(web_app)
         if self._console_static_dir.is_dir():
             web_app.router.add_static("/static/console/", str(self._console_static_dir.resolve()), show_index=False, follow_symlinks=False)
         for spec in self._extensions.values():
@@ -208,12 +212,7 @@ class ConsoleHost:
         except Exception:
             audio = None
         if audio is None:
-            in_sr = int(getattr(cfg, "audio_input_sample_rate", 16000) or 16000)
-            out_sr = int(getattr(cfg, "audio_output_sample_rate", 24000) or 24000)
-            audio = {
-                "input": {"configured": "auto", "resolved_name": "auto", "sample_rate": in_sr, "active": False},
-                "output": {"configured": "auto", "resolved_name": "auto", "sample_rate": out_sr, "active": False},
-            }
+            audio = _empty_audio_status(cfg)
 
         has_tts_attr = getattr(app, "has_tts", None)
         cfg_tts = getattr(cfg, "tts_enabled", None)

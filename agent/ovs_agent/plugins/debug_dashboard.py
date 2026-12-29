@@ -218,7 +218,7 @@ class DebugDashboardPlugin(Plugin):
                             {"ok": False, "code": "FORBIDDEN", "error": "cross-origin request blocked", "request_id": uuid.uuid4().hex},
                             status=403,
                         )
-            if request.path.startswith("/api/control/"):
+            if request.path.startswith("/api/control/") or (request.method != "GET" and request.path == "/api/audio/output"):
                 keys = self._get_control_api_keys()
                 if keys:
                     if not self._check_control_auth(request, keys):

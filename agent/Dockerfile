@@ -38,11 +38,8 @@ RUN if [ -n "$APT_MIRROR" ]; then \
 
 WORKDIR /opt/slv
 
-# Agent source (self-contained; no SLV server tree needed).
-COPY agent /opt/slv/agent
-
-ENV PYTHONPATH=/opt/slv/agent
-
+# Install runtime dependencies and download wake-word/KWS models before
+# copying agent source so code/UI edits reuse these expensive layers.
 RUN pip install --no-cache-dir \
         "websockets>=12" \
         "sounddevice>=0.4" \
@@ -58,8 +55,7 @@ RUN pip install --no-cache-dir \
         "pypinyin==0.55.0" \
         "pyaudio>=0.2.13" \
         "onnxruntime>=1.17" \
-        "scipy>=1.10" \
-    && pip install --no-cache-dir /opt/slv/agent
+        "scipy>=1.10"
 
 RUN python -c "import openwakeword.utils; openwakeword.utils.download_models()"
 
@@ -73,6 +69,13 @@ RUN mkdir -p /opt/ovs/models \
     && test -f "/opt/ovs/models/${KWS_MODEL_NAME}/tokens.txt" \
     && test -f "/opt/ovs/models/${KWS_MODEL_NAME}/en.phone" \
     && rm -f /tmp/kws.tar.bz2
+
+# Agent source (self-contained; no SLV server tree needed).
+COPY agent /opt/slv/agent
+
+ENV PYTHONPATH=/opt/slv/agent
+
+RUN pip install --no-cache-dir --no-deps /opt/slv/agent
 
 RUN python -c "\
 from pathlib import Path; \

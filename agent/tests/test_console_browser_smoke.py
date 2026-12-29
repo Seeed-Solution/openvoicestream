@@ -244,3 +244,58 @@ async def test_console_dual_theme_and_kws_english_warning(unused_tcp_port):
                 await browser.close()
     finally:
         await plugin.stop()
+
+
+@pytest.mark.asyncio
+async def test_console_audio_volume_slider_and_ws_sync(unused_tcp_port, tmp_path: Path):
+    import aiohttp
+
+    pw = pytest.importorskip("playwright.async_api", reason="playwright not installed")
+
+    app = _mk_app(unused_tcp_port, with_kws=False)
+    app.config.metadata["audio_output_state_path"] = str(tmp_path / "audio_output.json")
+    plugin = DebugDashboardPlugin(app)
+    assert plugin.setup() is True
+    await plugin.start()
+    try:
+        async with pw.async_playwright() as p:
+            browser = await _launch_browser(p)
+            try:
+                base = f"http://127.0.0.1:{unused_tcp_port}"
+                page, page_errors, console_errors = await _open_console_page(
+                    browser, base + "/console"
+                )
+
+                # User changes slider -> triggers PATCH /api/audio/output.
+                await page.locator("#volumeSlider").evaluate(
+                    """(el) => {
+                        el.value = '65';
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    }"""
+                )
+                await page.wait_for_timeout(150)
+                assert int(round(app.audio.output_volume * 100)) == 65
+                assert (await page.inner_text("#volumeValue")).strip() == "65%"
+
+                # Simulate external service calling PATCH /api/audio/output directly.
+                async with aiohttp.ClientSession() as s:
+                    r = await s.patch(
+                        base + "/api/audio/output",
+                        json={"volume": 42, "muted": True},
+                    )
+                    assert r.status == 200
+
+                # Console UI updates in real time via WS on_audio_output_change.
+                await page.wait_for_function(
+                    "() => document.getElementById('volumeSlider').value === '42' && document.getElementById('btnMuteToggle').getAttribute('aria-pressed') === 'true'",
+                    timeout=5000,
+                )
+                assert (await page.inner_text("#volumeValue")).strip() == "42%"
+
+                assert page_errors == []
+                assert console_errors == []
+            finally:
+                await browser.close()
+    finally:
+        await plugin.stop()
