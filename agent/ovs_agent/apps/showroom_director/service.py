@@ -25,7 +25,7 @@ from typing import Any, Callable
 
 from .arm_client import ArmClient, ArmStopResponse, ArmTriggerResponse
 from .catalog import ActionSnapshot, build_yaml_snapshot
-from .config import ShowroomConfig, normalize_phrase
+from .config import ShowroomConfig, locked_reply_language, normalize_phrase
 
 logger = logging.getLogger(__name__)
 
@@ -321,11 +321,19 @@ class ShowroomService:
                 return False
         return True
 
+    def _locked_language(self, ctx: Any = None) -> str | None:
+        cfg = getattr(ctx, "config", None) or getattr(self.app, "config", None)
+        return locked_reply_language(cfg)
+
     async def _speak_stop_failed_alert(
         self, *, ctx: Any = None, utterance: str | None = None
     ) -> str:
         """Speak stop_failed emergency alert with playback protection enabled."""
-        text = self.config.reply_text("stop_failed", utterance=utterance)
+        text = self.config.reply_text(
+            "stop_failed",
+            utterance=utterance,
+            locked_language=self._locked_language(ctx),
+        )
         self._stop_failed_alert_active = True
         self._stop_failed_alert_started_at = time.monotonic()
         self._stop_failed_alert_saw_playback = False
@@ -746,7 +754,7 @@ class ShowroomService:
                 request_id,
             )
             await self._speak_text(
-                self.config.reply_text("stop_failed"),
+                self.config.reply_text("stop_failed", locked_language=self._locked_language()),
                 rearm_audio=True,
                 best_effort=True,
             )
@@ -847,8 +855,9 @@ class ShowroomService:
     ) -> TriggerResult:
         """Trigger a configured arm action through the shared service."""
         request_id = self._uuid_factory()
+        locked_lang = self._locked_language(ctx)
         if not getattr(self.arm_client, "is_paired", True):
-            reply = self.config.reply_text("arm_unpaired", utterance=utterance)
+            reply = self.config.reply_text("arm_unpaired", utterance=utterance, locked_language=locked_lang)
             if speak:
                 await self._speak_text(
                     reply,
@@ -880,7 +889,7 @@ class ShowroomService:
         snap = snapshot if snapshot is not None else self._current_snapshot()
         action_cfg = snap.actions.get(action_key)
         if action_cfg is None:
-            reply = self.config.error_reply("UNKNOWN_ACTION", utterance=utterance)
+            reply = self.config.error_reply("UNKNOWN_ACTION", utterance=utterance, locked_language=locked_lang)
             if speak:
                 await self._speak_text(reply, ctx=ctx, best_effort=(ctx is None))
             spoken = reply if speak else ""
@@ -999,7 +1008,7 @@ class ShowroomService:
 
         # Determine honest non-started reply.
         if resp.error_kind == "unpaired":
-            reply = self.config.reply_text("arm_unpaired", utterance=utterance)
+            reply = self.config.reply_text("arm_unpaired", utterance=utterance, locked_language=locked_lang)
             code = "ARM_UNPAIRED"
         elif resp.http_status in (401, 403):
             self._arm_auth_required = True
@@ -1011,23 +1020,23 @@ class ShowroomService:
                 request_id,
                 source,
             )
-            reply = self.config.reply_text("auth_error", utterance=utterance)
+            reply = self.config.reply_text("auth_error", utterance=utterance, locked_language=locked_lang)
             code = resp.code or ("UNAUTHORIZED" if resp.http_status == 401 else "FORBIDDEN")
         elif resp.http_status == 202 and resp.status == "stopped":
-            reply = self.config.reply_text("stopped", utterance=utterance)
+            reply = self.config.reply_text("stopped", utterance=utterance, locked_language=locked_lang)
             code = "STOPPED"
         elif resp.error_kind in ("timeout", "disconnected") or (
             any_attempt_uncertain and resp.error_kind in ("connect_refused", "connect_timeout")
         ):
             # Connection drop/reset or read timeout: request may have reached arm.
             # Report honestly as uncertain (NOT "offline").
-            reply = self.config.reply_text("timeout", utterance=utterance)
+            reply = self.config.reply_text("timeout", utterance=utterance, locked_language=locked_lang)
             code = "TIMEOUT" if resp.error_kind == "timeout" else "UNCERTAIN_TRANSPORT"
         elif resp.error_kind in ("connect_refused", "connect_timeout"):
-            reply = self.config.reply_text("ARM_OFFLINE", utterance=utterance)
+            reply = self.config.reply_text("ARM_OFFLINE", utterance=utterance, locked_language=locked_lang)
             code = "ARM_OFFLINE"
         elif resp.error_kind == "invalid_json":
-            reply = self.config.reply_text("unknown", utterance=utterance)
+            reply = self.config.reply_text("unknown", utterance=utterance, locked_language=locked_lang)
             code = "INVALID_RESPONSE"
         elif resp.http_status == 202:
             # 202 with unexpected/missing status != "running" — NEVER claim started!
@@ -1036,11 +1045,11 @@ class ShowroomService:
                 resp.status,
                 resp.run_id,
             )
-            reply = self.config.reply_text("unknown", utterance=utterance)
+            reply = self.config.reply_text("unknown", utterance=utterance, locked_language=locked_lang)
             code = "UNEXPECTED_STATUS"
         else:
             code = resp.code
-            reply = self.config.error_reply(code, utterance=utterance)
+            reply = self.config.error_reply(code, utterance=utterance, locked_language=locked_lang)
 
         if speak:
             await self._speak_text(

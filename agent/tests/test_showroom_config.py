@@ -918,3 +918,89 @@ def test_showroom_kws_fallback_bad_env_good_and_missing_assets(
         _make_wake_cfg(missing_state, ["HELLO ROBOT", "你好小智"], backend="disabled")
     )
     assert not any(isinstance(p, AsrWakeSource) for p in app_disabled.plugins)
+
+
+@pytest.mark.asyncio
+async def test_showroom_asr_language_locking_replies_and_slv_payload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from ovs_agent.apps.showroom_director.config import parse_showroom_config
+    from ovs_agent.apps.showroom_director.mode import ShowroomMode
+    from ovs_agent.apps.showroom_director.router import ShowroomRouter
+    from ovs_agent.slv_client import SLVClient
+
+    cjk_re = re.compile(r"[\u4e00-\u9fff]")
+    raw = _valid_raw_showroom()
+    raw["primary_language"] = "zh"
+    raw["dialogue_enabled"] = False
+    raw["actions"] = {"dance": {"phrases": ["dance", "跳舞"], "start": "Watch me go."}}
+    raw["replies"] = {
+        "ARM_BUSY": "The arm is busy right now.",
+        "ARM_IN_TELEOP": "The arm is in teleoperation mode.",
+        "ARM_OFFLINE": "The arm is offline right now.",
+        "ARM_ESTOP": "The arm is locked.",
+        "action_only_hint": "To see a demo, try one of the phrases on the sign.",
+        "unknown": "The arm did not begin that motion.",
+    }
+    raw["replies_zh"] = {
+        "ARM_BUSY": "机械臂正在忙，请稍等一下。",
+        "ARM_IN_TELEOP": "机械臂正在遥操作模式中。",
+        "ARM_OFFLINE": "机械臂目前离线。",
+        "ARM_ESTOP": "机械臂已锁定。",
+        "action_only_hint": "想看表演，请照着提示牌上的话跟我说。",
+        "unknown": "机械臂暂时没有开始动作。",
+    }
+    sr_cfg = parse_showroom_config(raw)
+
+    # 1) asr_language == "en": SLVClient sends language="en", and Chinese noise replies strictly in English.
+    slv = SLVClient("ws://127.0.0.1:8621/v2v/stream", config={"asr_language": "en", "sample_rate": 16000})
+    payload = slv._session_update_payload()
+    assert payload["session"]["audio"]["input"]["transcription"]["language"] == "en"
+
+    en_direct = sr_cfg.reply_text("action_only_hint", utterance="四閪人。", locked_language="en")
+    assert not cjk_re.search(en_direct)
+    assert "demo" in en_direct.lower()
+
+    # Empty utterance with locked_language="en" must also ignore primary_language="zh".
+    assert not cjk_re.search(sr_cfg.reply_text("ARM_OFFLINE", utterance=None, locked_language="en"))
+
+    async def _run_mode(asr_lang: str, utterance: str) -> str:
+        spoken: list[str] = []
+        service = SimpleNamespace(
+            record_asr=lambda *a, **k: None,
+            record_route=lambda *a, **k: None,
+            record_spoken_text=lambda *a, **k: None,
+            clear_active_early_stop=lambda: None,
+            is_own_tts_echo=lambda _t: False,
+        )
+        mode = ShowroomMode(
+            ShowroomRouter(sr_cfg.actions, stop_phrases=sr_cfg.stop_phrases),
+            service,  # type: ignore[arg-type]
+            sr_cfg,
+        )
+        ctx = SimpleNamespace(
+            config=SimpleNamespace(slv_config={"asr_language": asr_lang}),
+            speak=AsyncMock(side_effect=lambda txt: spoken.append(txt)),
+        )
+        await mode.on_user_utterance(ctx, utterance)
+        assert len(spoken) == 1
+        return spoken[0]
+
+    reply_en_locked = await _run_mode("en", "四閪人。")
+    assert not cjk_re.search(reply_en_locked)
+    assert "demo" in reply_en_locked.lower()
+
+    # 2) asr_language == "zh": English utterance is forced to reply in Chinese.
+    reply_zh_locked = await _run_mode("zh", "hello random background chatter")
+    assert cjk_re.search(reply_zh_locked)
+
+    # 3) asr_language == "auto": detects utterance language automatically.
+    assert cjk_re.search(await _run_mode("auto", "你好请问你在吗"))
+    auto_en = await _run_mode("auto", "hello random background chatter")
+    assert not cjk_re.search(auto_en)
+    assert "demo" in auto_en.lower()

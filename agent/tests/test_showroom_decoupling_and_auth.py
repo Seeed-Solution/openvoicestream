@@ -188,6 +188,7 @@ def _make_config(
         tools_enabled=False,
         pipeline_mode="always_on",
         default_mode="showroom",
+        slv_config={"asr_language": "auto", "tts_language": "auto"},
         metadata={
             "dashboard_port": 0,
             "showroom": _base_showroom_meta(tmp_path, arm=arm, omit_arm=omit_arm),
