@@ -1,6 +1,7 @@
 """Lightweight console view & 3-slot UI extension host for DebugDashboardPlugin."""
 from __future__ import annotations
 
+import html
 import json
 import re
 from dataclasses import dataclass, field
@@ -154,6 +155,13 @@ class ConsoleHost:
             text = self._console_html.read_text(encoding="utf-8")
         except FileNotFoundError:
             return web.Response(status=500, text="console.html not found")
+        token = html.escape(str(getattr(self._dashboard, "_mcp_admin_token", "") or ""), quote=True)
+        if token:
+            meta_tag = f'<meta name="ovs-admin-token" content="{token}">'
+            if "<head>" in text:
+                text = text.replace("<head>", f"<head>\n  {meta_tag}", 1)
+            elif "</head>" in text:
+                text = text.replace("</head>", f"  {meta_tag}\n</head>", 1)
         return web.Response(text=text, content_type="text/html", headers={"Cache-Control": "no-store, no-cache, must-revalidate, private"})
 
     def _build_capabilities(self) -> dict[str, Any]:

@@ -189,11 +189,32 @@ async def test_console_dual_theme_and_kws_english_warning(unused_tcp_port):
                     browser, f"http://127.0.0.1:{unused_tcp_port}/console"
                 )
 
-                # zh_en_zh_primary model + English-only wake phrase shows yellow warning.
+                # Empty assistant reply row is hidden; waveform strip is compact (56-64px).
+                assert await page.locator("#captionAssistantRow").is_hidden()
+                wave_box = await page.locator(".wave-wrap").bounding_box()
+                assert wave_box is not None and 56 <= round(wave_box["height"]) <= 64
+
+                # Self-check & settings must not expose raw internal enums.
+                sc_text = await page.inner_text("#selfCheckCard")
+                assert "zh_en_zh_primary" not in sc_text
+                assert "中英混合（中文优先）" in sc_text
+                token_meta = await page.evaluate(
+                    "document.querySelector('meta[name=\"ovs-admin-token\"]')?.getAttribute('content') || ''"
+                )
+                assert token_meta != ""
+
+                # zh_en_zh_primary model + English-only wake phrase shows yellow warning without raw enum.
                 await page.click("#btnSettings")
                 await page.wait_for_selector("#settingsDrawer:not(.hidden)")
+                drawer_text = await page.inner_text("#settingsDrawer")
+                assert "(wake_word)" not in drawer_text
+                assert "(always_on)" not in drawer_text
+                assert "(push_to_talk)" not in drawer_text
+                assert "zh_en_zh_primary" not in drawer_text
                 await page.fill("#wakePhraseInput", "HELLO ROBOT")
                 assert await page.locator("#wakeLangWarn").is_visible()
+                warn_text = await page.inner_text("#wakeLangWarn")
+                assert "zh_en_zh_primary" not in warn_text
 
                 # Close drawer, toggle dark theme, verify persistence across reload.
                 await page.click("#btnDrawerClose")

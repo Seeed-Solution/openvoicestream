@@ -213,7 +213,7 @@ class DebugDashboardPlugin(Plugin):
                         origin_host = urlsplit(origin).netloc
                     except Exception:
                         origin_host = ""
-                    if not origin_host or not req_host or origin_host != req_host:
+                    if not origin_host or not req_host or origin_host.lower() != req_host.lower():
                         return web.json_response(
                             {"ok": False, "code": "FORBIDDEN", "error": "cross-origin request blocked", "request_id": uuid.uuid4().hex},
                             status=403,

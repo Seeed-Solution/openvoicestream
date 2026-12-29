@@ -165,12 +165,51 @@ async def test_security_traversal_and_cross_origin(unused_tcp_port, tmp_path: Pa
             )
             assert r.status == 403
 
-            # Same-origin write succeeds.
+            # Same-origin write succeeds (including case-insensitive host per RFC 6454).
             r = await s.post(
                 base + "/api/control/abort",
-                headers={"Origin": base},
+                headers={"Host": f"localhost:{unused_tcp_port}", "Origin": f"http://LOCALHOST:{unused_tcp_port}"},
             )
             assert r.status == 200
+    finally:
+        await plugin.stop()
+
+
+@pytest.mark.asyncio
+async def test_console_injects_admin_token_for_restart(unused_tcp_port):
+    app = _mk_app(unused_tcp_port)
+    plugin = DebugDashboardPlugin(app)
+    assert plugin.setup() is True
+    await plugin.start()
+    try:
+        mock_watchdog = SimpleNamespace(
+            trigger_restart=AsyncMock(),
+            is_restarting=False,
+            shutdown=AsyncMock(),
+        )
+        plugin._restart_watchdog = mock_watchdog
+
+        base = f"http://127.0.0.1:{unused_tcp_port}"
+        async with aiohttp.ClientSession() as s:
+            console_html = await (await s.get(base + "/console")).text()
+            m = re.search(r'<meta\s+name="ovs-admin-token"\s+content="([^"]+)"', console_html)
+            assert m is not None, "missing ovs-admin-token meta tag in /console"
+            token = m.group(1)
+
+            # Without token -> 401.
+            r_no_tok = await s.post(
+                base + "/api/control/restart_agent",
+                headers={"Origin": base},
+            )
+            assert r_no_tok.status == 401
+
+            # With token parsed from /console -> 200 and watchdog invoked.
+            r_ok = await s.post(
+                base + "/api/control/restart_agent",
+                headers={"Origin": base, "X-Admin-Token": token},
+            )
+            assert r_ok.status == 200
+            mock_watchdog.trigger_restart.assert_awaited_once()
     finally:
         await plugin.stop()
 

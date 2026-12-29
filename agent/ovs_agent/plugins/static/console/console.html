@@ -84,7 +84,7 @@
             <span class="caption-role" data-i18n="roleUser">识别</span>
             <p id="captionUser" class="caption-user" data-i18n-empty="waitingSpeech">等待语音输入…</p>
           </div>
-          <div class="caption-row caption-assistant-row">
+          <div class="caption-row caption-assistant-row hidden" id="captionAssistantRow">
             <span class="caption-role" data-i18n="roleAssistant">回复</span>
             <p id="captionAssistant" class="caption-assistant"></p>
           </div>
@@ -141,8 +141,8 @@
           </div>
           <div class="kv-row">
             <dt data-i18n="kwsModel">唤醒底模</dt>
-            <dd>
-              <span id="scKwsModel">–</span>
+            <dd class="kv-kws">
+              <span id="scKwsModel" class="ellipsis">–</span>
               <span id="scKwsLang" class="lang-chip hidden">–</span>
             </dd>
           </div>
@@ -183,9 +183,9 @@
         <div class="field-group">
           <label class="field-label" for="pipelineModeSelect" data-i18n="interactionMode">交互方式</label>
           <select id="pipelineModeSelect" class="input">
-            <option value="wake_word" data-i18n="pmWakeWord">唤醒词 (wake_word)</option>
-            <option value="always_on" data-i18n="pmAlwaysOn">常开监听 (always_on)</option>
-            <option value="push_to_talk" data-i18n="pmPtt">按住说话 (push_to_talk)</option>
+            <option value="wake_word" data-i18n="pmWakeWord">唤醒词</option>
+            <option value="always_on" data-i18n="pmAlwaysOn">常开监听</option>
+            <option value="push_to_talk" data-i18n="pmPtt">按住说话</option>
           </select>
         </div>
 
@@ -196,7 +196,7 @@
           </div>
           <input type="text" id="wakePhraseInput" class="input" maxlength="200" data-i18n-placeholder="wakePlaceholder" placeholder="多个短语用逗号分隔" />
           <div id="wakeLangWarn" class="warn-banner hidden" role="alert" data-i18n="wakeEnWarn">
-            当前底模为中文优先 (zh_en_zh_primary)，纯英文短语灵敏度可能偏低，建议搭配中文音译或切换英文底模。
+            当前底模偏向中文识别，纯英文短语灵敏度可能偏低，建议搭配中文短语或切换英文底模。
           </div>
           <div class="field-meta">
             <span id="kwsMetaText" class="muted"></span>
@@ -294,7 +294,7 @@
           <dl class="kv-list">
             <div class="kv-row"><dt>WebSocket</dt><dd id="diagWs">–</dd></div>
             <div class="kv-row"><dt data-i18n="reconnects">重连次数</dt><dd id="diagReconnects" class="mono">0</dd></div>
-            <div class="kv-row"><dt data-i18n="kwsModel">唤醒底模</dt><dd id="diagKwsModel" class="mono">–</dd></div>
+            <div class="kv-row"><dt data-i18n="kwsModel">唤醒底模</dt><dd id="diagKwsModel" class="mono ellipsis">–</dd></div>
             <div class="kv-row"><dt>Tokens Type</dt><dd id="diagKwsType" class="mono">–</dd></div>
             <div class="kv-row"><dt data-i18n="langProfile">语种倾向</dt><dd id="diagKwsLang" class="mono">–</dd></div>
           </dl>

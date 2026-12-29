@@ -40,12 +40,12 @@ const I18N = {
     tabLlm: "模型与提示词",
     tabDevice: "设备与诊断",
     interactionMode: "交互方式",
-    pmWakeWord: "唤醒词 (wake_word)",
-    pmAlwaysOn: "常开监听 (always_on)",
-    pmPtt: "按住说话 (push_to_talk)",
+    pmWakeWord: "唤醒词",
+    pmAlwaysOn: "常开监听",
+    pmPtt: "按住说话",
     wakePhrase: "唤醒短语",
     wakePlaceholder: "多个短语用逗号分隔",
-    wakeEnWarn: "当前底模为中文优先 (zh_en_zh_primary)，纯英文短语灵敏度可能偏低，建议搭配中文音译或切换英文底模。",
+    wakeEnWarn: "当前底模偏向中文识别，纯英文短语灵敏度可能偏低，建议搭配中文短语或切换英文底模。",
     validate: "验证",
     apply: "应用",
     wakeReply: "唤醒应答语",
@@ -91,6 +91,9 @@ const I18N = {
     state_speaking: "播报中",
     state_sleeping: "休眠中",
     state_barged_in: "已打断",
+    lang_zh_en_zh_primary: "中英混合（中文优先）",
+    lang_en_only: "英文专用",
+    lang_zh_only: "中文专用",
     toggleTheme: "切换浅色/深色主题",
     toggleLang: "切换语言 (中 / EN)",
   },
@@ -129,12 +132,12 @@ const I18N = {
     tabLlm: "Model & Prompt",
     tabDevice: "Devices & Diag",
     interactionMode: "Interaction Mode",
-    pmWakeWord: "Wake Word (wake_word)",
-    pmAlwaysOn: "Always On (always_on)",
-    pmPtt: "Push to Talk (push_to_talk)",
+    pmWakeWord: "Wake Word",
+    pmAlwaysOn: "Always On",
+    pmPtt: "Push to Talk",
     wakePhrase: "Wake Phrases",
     wakePlaceholder: "Separate multiple phrases with commas",
-    wakeEnWarn: "Current model is Chinese-primary (zh_en_zh_primary); English-only phrases may have lower sensitivity.",
+    wakeEnWarn: "Current model is tuned for Chinese; English-only phrases may have lower sensitivity. Consider adding a Chinese phrase or switching to an English model.",
     validate: "Validate",
     apply: "Apply",
     wakeReply: "Wake Reply",
@@ -180,6 +183,9 @@ const I18N = {
     state_speaking: "Speaking",
     state_sleeping: "Sleeping",
     state_barged_in: "Interrupted",
+    lang_zh_en_zh_primary: "ZH/EN (ZH primary)",
+    lang_en_only: "EN only",
+    lang_zh_only: "ZH only",
     toggleTheme: "Toggle light/dark theme",
     toggleLang: "Switch language (中 / EN)",
   },
@@ -244,12 +250,34 @@ function toast(message, kind = "info") {
   window.setTimeout(() => el.remove(), 3400);
 }
 
+function getAdminToken() {
+  const meta = document.querySelector('meta[name="ovs-admin-token"]');
+  return meta ? String(meta.getAttribute("content") || "").trim() : "";
+}
+
+function formatLanguageProfile(profile) {
+  const key = String(profile || "").trim();
+  if (!key) return "";
+  const i18nKey = `lang_${key}`;
+  const dict = I18N[state.lang] || I18N.zh;
+  return dict[i18nKey] ?? I18N.en[i18nKey] ?? key;
+}
+
 function apiFetch(url, options = {}) {
-  const headers = new Headers(options.headers || {});
-  if (typeof options.body === "string" && !headers.has("Content-Type")) {
+  const { admin = false, ...fetchOpts } = options;
+  const headers = new Headers(fetchOpts.headers || {});
+  if (typeof fetchOpts.body === "string" && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  return fetch(url, { credentials: "same-origin", ...options, headers });
+  const needsAdmin =
+    admin ||
+    (typeof url === "string" &&
+      (url.startsWith("/api/control/restart_agent") || url.startsWith("/api/mcp/")));
+  if (needsAdmin && !headers.has("X-Admin-Token")) {
+    const token = getAdminToken();
+    if (token) headers.set("X-Admin-Token", token);
+  }
+  return fetch(url, { credentials: "same-origin", ...fetchOpts, headers });
 }
 
 async function readJsonSafe(resp) {
@@ -260,9 +288,9 @@ async function readJsonSafe(resp) {
   }
 }
 
-async function postControl(path, body = undefined) {
+async function postControl(path, body = undefined, { admin = false } = {}) {
   try {
-    const opts = { method: "POST" };
+    const opts = { method: "POST", admin };
     if (body !== undefined) opts.body = JSON.stringify(body);
     const resp = await apiFetch(path, opts);
     const data = await readJsonSafe(resp);
@@ -316,6 +344,7 @@ function applyLang(lang, persist = true) {
 
   renderConvState(state.convState);
   renderEngineStatus();
+  if (state.caps) renderCapabilities(state.caps);
   renderTimeline();
   if ($("captionUser")?.classList.contains("placeholder")) {
     $("captionUser").textContent = t("waitingSpeech");
@@ -334,14 +363,14 @@ function applyLang(lang, persist = true) {
 const waveCanvas = $("waveCanvas");
 const waveCtx = waveCanvas ? waveCanvas.getContext("2d") : null;
 let waveWidth = 600;
-let waveHeight = 152;
+let waveHeight = 60;
 let waveDpr = 1;
 
 function resizeWaveform() {
   if (!waveCanvas || !waveCtx) return;
   const rect = waveCanvas.parentElement?.getBoundingClientRect();
   waveWidth = Math.max(200, Math.round(rect?.width || 600));
-  waveHeight = Math.max(80, Math.round(rect?.height || 152));
+  waveHeight = Math.max(48, Math.round(rect?.height || 60));
   waveDpr = Math.min(window.devicePixelRatio || 1, 2);
   waveCanvas.width = Math.round(waveWidth * waveDpr);
   waveCanvas.height = Math.round(waveHeight * waveDpr);
@@ -564,21 +593,29 @@ function renderCapabilities(caps) {
   // KWS self-check
   const kw = caps.wakeword || {};
   const kwEnabled = Boolean(caps.has_kws || kw.enabled);
-  const kwModel = kw.model_name || (kwEnabled ? "runtime_kws" : t("kwsDisabled"));
-  const kwLang = kwEnabled ? (kw.language_profile || "") : "";
-  if ($("scKwsModel")) $("scKwsModel").textContent = kwModel;
+  const kwModelRaw = kw.model_name || (kwEnabled ? "runtime_kws" : t("kwsDisabled"));
+  const kwLangLabel = kwEnabled ? formatLanguageProfile(kw.language_profile) : "";
+  const kwShortLabel = kwEnabled ? (kwLangLabel || kwModelRaw) : t("kwsDisabled");
+  if ($("scKwsModel")) {
+    $("scKwsModel").textContent = kwShortLabel;
+    $("scKwsModel").title = kwEnabled ? kwModelRaw : "";
+  }
   const kwChip = $("scKwsLang");
   if (kwChip) {
-    kwChip.textContent = kwLang;
-    kwChip.classList.toggle("hidden", !kwLang);
+    kwChip.textContent = kwLangLabel;
+    kwChip.classList.toggle("hidden", !kwEnabled || !kwLangLabel || kwShortLabel === kwLangLabel);
   }
-  if ($("diagKwsModel")) $("diagKwsModel").textContent = kwEnabled ? kwModel : t("kwsDisabled");
+  if ($("diagKwsModel")) {
+    $("diagKwsModel").textContent = kwEnabled ? kwModelRaw : t("kwsDisabled");
+    $("diagKwsModel").title = kwEnabled ? kwModelRaw : "";
+  }
   if ($("diagKwsType")) $("diagKwsType").textContent = kw.tokens_type || "–";
-  if ($("diagKwsLang")) $("diagKwsLang").textContent = kwLang || "–";
+  if ($("diagKwsLang")) $("diagKwsLang").textContent = kwLangLabel || "–";
   if ($("kwsMetaText")) {
     $("kwsMetaText").textContent = kwEnabled
-      ? `${kwModel}${kw.tokens_type ? ` · ${kw.tokens_type}` : ""}${kwLang ? ` · ${kwLang}` : ""}`
+      ? [kwLangLabel, kw.tokens_type].filter(Boolean).join(" · ")
       : t("kwsDisabled");
+    $("kwsMetaText").title = kwEnabled ? kwModelRaw : "";
   }
   const phrases = Array.isArray(kw.phrases) ? kw.phrases : [];
   if ($("stageWakeWrap")) {
@@ -838,6 +875,14 @@ function emitWsEvent(eventName, data, msg) {
   }
 }
 
+function setAssistantCaption(text) {
+  const row = $("captionAssistantRow");
+  const el = $("captionAssistant");
+  const val = String(text || "");
+  if (el) el.textContent = val;
+  if (row) row.classList.toggle("hidden", !val.trim());
+}
+
 function handleWsMessage(msg) {
   const ev = msg?.event;
   const data = msg?.data;
@@ -878,11 +923,11 @@ function handleWsMessage(msg) {
       u.textContent = text;
     }
     state.assistantStream = "";
-    if ($("captionAssistant")) $("captionAssistant").textContent = "";
+    setAssistantCaption("");
     pushTimeline("user", text);
   } else if (ev === "on_assistant_token") {
     state.assistantStream += String(data || "");
-    if ($("captionAssistant")) $("captionAssistant").textContent = state.assistantStream;
+    setAssistantCaption(state.assistantStream);
   } else if (ev === "on_assistant_done") {
     if (state.assistantStream.trim()) pushTimeline("assistant", state.assistantStream);
   } else if (ev === "on_mode_change" && data?.mode) {
@@ -1266,7 +1311,7 @@ function bindEvents() {
   $("btnReconnect")?.addEventListener("click", () => postControl("/api/control/reconnect"));
   $("btnRestartMic")?.addEventListener("click", () => postControl("/api/control/restart_mic"));
   $("btnRestartAgent")?.addEventListener("click", () => {
-    if (window.confirm(t("restartConfirm"))) postControl("/api/control/restart_agent");
+    if (window.confirm(t("restartConfirm"))) postControl("/api/control/restart_agent", undefined, { admin: true });
   });
 
   window.addEventListener("resize", resizeWaveform);
