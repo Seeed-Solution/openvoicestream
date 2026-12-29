@@ -64,6 +64,7 @@ services:
       OVS_AUTO_DOWNLOAD_ARTIFACTS: ${OVS_AUTO_DOWNLOAD_ARTIFACTS:-1}
       TTS_PROVIDER: cuda
       STREAMING_ASR_PROVIDER: cuda
+      OVS_ASR_FORCE_ACCUMULATE: ${OVS_ASR_FORCE_ACCUMULATE:-1}
       CUDA_MODULE_LOADING: LAZY
     volumes:
       - showroom-resolved-profile:/opt/voice/resolved:ro

@@ -555,6 +555,7 @@ def test_B40_compose_files_valid_j4012_and_rk3576(monkeypatch: pytest.MonkeyPatc
 
     j4012_raw = yaml.safe_load(j4012_path.read_text(encoding="utf-8"))
     rk3576_raw = yaml.safe_load(rk3576_override_path.read_text(encoding="utf-8"))
+    assert j4012_raw["services"]["speech"]["environment"]["OVS_ASR_FORCE_ACCUMULATE"] == "${OVS_ASR_FORCE_ACCUMULATE:-1}"
 
     # J4012 (v1.5 first-field default): NO edge-llm service, B2 + action-only default,
     # OVS_AUTO_DOWNLOAD_ARTIFACTS defaults to 1, director has local build:.

@@ -79,11 +79,11 @@ cp deploy/showroom/.env.example deploy/showroom/.env
     - 若现场固定 `ASR_LANGUAGE`，建议 `TTS_LANGUAGE` 保持 `auto`，否则中文开场白会用英文前端合成。
   - `SHOWROOM_PRIMARY_LANGUAGE=en`：无对应用户话语的播报（如按钮错误、后台 `stop_failed` 告警）使用的默认语言（`en` 或 `zh`）。
 - **双唤醒词配置（默认 `AsrWakeSource` 复用常驻 `Qwen3-ASR-0.6B`，英文 `HELLO ROBOT` + 中文 `你好小智`）**：
-  - `WAKEWORD_BACKEND=asr`、`WAKEWORD_PHRASE="HELLO ROBOT"`、`WAKEWORD_PHRASE_2=你好小智`、`WAKEWORD_MIN_RMS=0.035`（含空格的值须加双引号以兼容 `source deploy/showroom/.env`；留空 `WAKEWORD_PHRASE_2=` 可停用第二个唤醒词；直接支持任意中英文短语，无需额外 `sherpa-onnx` 唤醒模型或词典限制）。
+  - `WAKEWORD_BACKEND=asr`、`WAKEWORD_PHRASE="HELLO ROBOT"`、`WAKEWORD_PHRASE_2=你好小智`、`WAKEWORD_MIN_RMS=0.055`（含空格的值须加双引号以兼容 `source deploy/showroom/.env`；留空 `WAKEWORD_PHRASE_2=` 可停用第二个唤醒词；直接支持任意中英文短语，无需额外 `sherpa-onnx` 唤醒模型或词典限制）。
   - 设为 `WAKEWORD_BACKEND=disabled` 可停用唤醒源；若旧 `.env` 仍遗留 `sherpa_onnx`，启动时会记一条 deprecation warning 并自动回退到 `asr`。
   - **优先级**：若曾通过 `PATCH /api/wakeword/runtime` 修改过唤醒词，结果会持久化到 `state_path`（默认容器卷 `/var/lib/ovs-agent/wakeword.json`），**重启后优先于 `.env`**。要让 `.env` 新唤醒词生效并同步到路由器，需清理旧 `wakeword.json`（或未曾调用 PATCH）后执行 `docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env up -d --force-recreate director`。
 - `OVS_AUTO_DOWNLOAD_ARTIFACTS=1`（**首次启动必须联网**以填充全新 `showroom-speech-models` 卷；离线预置见第 6 步）
-- `SLEEP_TIMEOUT_S=90`（建议设 `90`–`120` 秒，须长于最长动作总时长；详见 §6 安全须知）
+- `SLEEP_TIMEOUT_S=20`（运行中的机械臂动作会自动顺延休眠；若现场有更长动作且希望空闲期保持更久可按需调大，详见 §6 安全须知）
 - `ARM_AZIMUTH_DEG=<Reachy 看向机械臂的方位角，度；正左负右：正值为 Reachy 左侧/逆时针，负值为 Reachy 右侧/顺时针，0 为正前方>`
 - `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE`：先按第 1 步记下设备名填入，待第 3 步构建完成后可在容器内用 `sounddevice` 进一步核实并固定。**格式注意**：设备名含空格或括号时**务必加双引号**（接法一两项都填 `"Reachy Mini Audio"`，当前版本已按连续子串无歧义匹配；若现场仍跑旧镜像则用 `"Reachy Mini Audio:"` 避开摄像头声卡；接法二如 `XVF3800`），否则第 7 步执行 `source deploy/showroom/.env` 会因 bash 语法报错。
 
@@ -283,7 +283,7 @@ RK3576 档不改动原 `deploy/docker-compose.rk.yml`，通过多文件覆盖组
   - `ovs_agent` 代码默认空闲自动休眠时长为 **`sleep_timeout_s: 30.0` 秒**（见 `agent/ovs_agent/config.py` 与 `agent/ovs_agent/app_base.py` `_reset_sleep_timer`，在 `wake_word` 模式下生效）。
   - 一旦进入休眠（`SLEEPING`），麦克风仅监听唤醒词，访客**只喊「停」「停下」不会被 ASR 识别**，必须先说唤醒词再说停（例如「你好小智，停下」）。
   - **兜底手段**：现场人员应随时可用 **HTTP 按钮停止**（`POST /api/showroom/stop`，休眠态也直接生效、不先等唤醒），遇到危险立即按**物理急停**。
-  - **展厅配置调大理由**：本展厅所有场景 YAML 将 `sleep_timeout_s` 调大为 `${SLEEP_TIMEOUT_S:-90}`（建议按现场录制的最长动作总时长设 **`90`–`120` 秒**），确保空闲休眠倒计时**长于最长机械臂动作总时长**（起始回零 + 过渡 + 动作 + 结束回零），防止机械臂仍在运动时语音助手提前进入休眠、导致访客无法直接语音叫停。
+  - **展厅配置默认值与按需调整**：本展厅所有场景 YAML 将 `sleep_timeout_s` 默认设为 `${SLEEP_TIMEOUT_S:-20}`（配合机械臂运行中自动顺延休眠，以及近场能量门控减少背景误唤醒）；若现场有更长动作或希望访客在空闲期有更宽裕的免唤醒窗口，可按需调大（例如 `90`–`120` 秒）。
 - 切断 24 V 时重力关节会下坠；回零和过渡路径是关节空间直接插值、无碰撞检测，触发前必须人工清场。
 - 停止后机械臂**带力矩就地保持当前姿态，不会自动回零**（下次触发自动先回零）。
 - **真机未验证**：门禁 **D1–D5**（D5 仅 RK3576）尚未在真机执行，正式布展前必须逐项验证。
