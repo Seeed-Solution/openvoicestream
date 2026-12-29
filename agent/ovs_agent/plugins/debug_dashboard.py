@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 from ..config import DEFAULT_EXIT_WORDS
 from ..plugin import Plugin
 from ..state import ConvState
+from .console_host import ConsoleHost
 from .mcp_manager import (
     ConfigPersistenceError,
     DashboardApiError,
@@ -135,6 +136,7 @@ class DebugDashboardPlugin(Plugin):
         self._unsaved_agent_settings_fields: set[str] = set()
         # ── control API auth keys ──
         self._control_api_keys: list[str] = []
+        self.console: ConsoleHost = ConsoleHost(self)
         # ── startup pipeline mode (retained until process restart) ──
         self._startup_pipeline_mode: str | None = None
         cfg = getattr(app, "config", None)
@@ -203,6 +205,19 @@ class DebugDashboardPlugin(Plugin):
 
         @web.middleware
         async def control_auth_middleware(request, handler):
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                origin = request.headers.get("Origin")
+                if origin:
+                    req_host = request.headers.get("Host", "").strip()
+                    try:
+                        origin_host = urlsplit(origin).netloc
+                    except Exception:
+                        origin_host = ""
+                    if not origin_host or not req_host or origin_host != req_host:
+                        return web.json_response(
+                            {"ok": False, "code": "FORBIDDEN", "error": "cross-origin request blocked", "request_id": uuid.uuid4().hex},
+                            status=403,
+                        )
             if request.path.startswith("/api/control/"):
                 keys = self._get_control_api_keys()
                 if keys:
@@ -214,7 +229,11 @@ class DebugDashboardPlugin(Plugin):
             return await handler(request)
 
         web_app = web.Application(middlewares=[control_auth_middleware])
-        web_app.router.add_get("/", self._handle_index)
+        web_app.router.add_get("/", self.console.handle_index)
+        hook = getattr(self.app, "register_dashboard_routes", None)
+        if callable(hook):
+            hook(web_app, self)
+        self.console.mount(web_app)
         web_app.router.add_get("/ws", self._handle_ws)
 
         # MCP configuration and sandbox endpoints
@@ -384,6 +403,7 @@ class DebugDashboardPlugin(Plugin):
                 await self._restart_watchdog.shutdown()
             except Exception:
                 pass
+        self.console.reset_mount_state()
 
         await super().stop()
 

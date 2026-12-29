@@ -1,0 +1,218 @@
+"""Real Headless Chromium smoke tests for the generic `/console` view."""
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from ovs_agent.audio_io import AudioIO
+from ovs_agent.event_bus import EventBus
+from ovs_agent.plugins.console_host import ConsoleExtensionSpec
+from ovs_agent.plugins.debug_dashboard import DebugDashboardPlugin
+from ovs_agent.wake_sources.runtime_kws import RuntimeKwsSource
+
+
+def _mk_app(port: int, *, with_kws: bool = False):
+    app = MagicMock()
+    app.name = "GenericVoiceAgent"
+    app.config = SimpleNamespace(
+        metadata={"dashboard_port": port},
+        pipeline_mode="wake_word" if with_kws else "always_on",
+        sleep_timeout_s=30.0,
+        wake_reply_text="我在，请讲",
+        system_prompt="You are a concise voice assistant.",
+        audio_input_sample_rate=16000,
+        audio_output_sample_rate=24000,
+    )
+    app.dashboard_default_view = "console"
+    app.events = EventBus()
+    app.audio = AudioIO(input_device="mock-array", output_device="mock-speaker", input_sr=16000, output_sr=24000)
+    app.slv = SimpleNamespace(
+        _ws=None,
+        reconnect=AsyncMock(),
+        abort=AsyncMock(),
+        send_text=AsyncMock(),
+        flush_tts=AsyncMock(),
+    )
+    app.has_tts = False
+    app.modes = None
+    app.session = SimpleNamespace(history=[])
+    app.restart_mic_capture = AsyncMock()
+    if with_kws:
+        kws = RuntimeKwsSource(
+            app,
+            phrases=["你好小智"],
+            model_config={"encoder": "/models/kws-zh-en/encoder.onnx", "tokens": "/models/kws-zh-en/tokens.txt"},
+            compiler_config={"tokens_type": "phone+ppinyin", "lexicon": "/models/kws-zh-en/lexicon.txt"},
+            backend=SimpleNamespace(config={"encoder": "/models/kws-zh-en/encoder.onnx"}),
+        )
+        app.plugins = [kws]
+    else:
+        app.plugins = []
+    return app
+
+
+def _launch_kwargs() -> dict:
+    kwargs: dict = {"headless": True}
+    system_chromium = shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
+    if system_chromium:
+        kwargs["executable_path"] = system_chromium
+    return kwargs
+
+
+async def _open_console_page(browser, url: str):
+    page = await browser.new_page(viewport={"width": 1280, "height": 860})
+    page_errors: list[str] = []
+    console_errors: list[str] = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+    await page.goto(url, wait_until="networkidle")
+    await page.wait_for_selector("#waveCanvas", timeout=8000)
+    return page, page_errors, console_errors
+
+
+@pytest.mark.asyncio
+async def test_console_pure_base_state(unused_tcp_port):
+    from playwright.async_api import async_playwright
+
+    app = _mk_app(unused_tcp_port, with_kws=False)
+    plugin = DebugDashboardPlugin(app)
+    assert plugin.setup() is True
+    await plugin.start()
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(**_launch_kwargs())
+            try:
+                page, page_errors, console_errors = await _open_console_page(
+                    browser, f"http://127.0.0.1:{unused_tcp_port}/console"
+                )
+                body_text = await page.inner_text("body")
+                assert "机械臂" not in body_text
+                assert "Arm" not in body_text
+                assert "停止机械臂" not in body_text
+
+                # No extension slots rendered when zero extensions registered.
+                assert await page.locator("#slotSidePanel").is_hidden()
+                assert await page.locator("#slotHeaderBadge").is_hidden()
+
+                # Open settings drawer — no extension tabs injected.
+                await page.click("#btnSettings")
+                await page.wait_for_selector("#settingsDrawer:not(.hidden)")
+                ext_tabs = await page.locator('.drawer-tab[data-tab^="ext-"]').count()
+                assert ext_tabs == 0
+
+                # Close drawer & test manual abort control works.
+                await page.click("#btnDrawerClose")
+                await page.click("#btnAbort")
+                await page.wait_for_timeout(100)
+                app.slv.abort.assert_awaited()
+
+                assert page_errors == []
+                assert console_errors == []
+            finally:
+                await browser.close()
+    finally:
+        await plugin.stop()
+
+
+@pytest.mark.asyncio
+async def test_console_broken_extension_isolation(unused_tcp_port, tmp_path: Path):
+    from playwright.async_api import async_playwright
+
+    ext_dir = tmp_path / "broken_ext"
+    ext_dir.mkdir()
+    (ext_dir / "broken.js").write_text(
+        'export function mount() { throw new Error("boom"); }\n',
+        encoding="utf-8",
+    )
+
+    app = _mk_app(unused_tcp_port, with_kws=False)
+    plugin = DebugDashboardPlugin(app)
+    plugin.console.register_extension(
+        ConsoleExtensionSpec(
+            id="broken_ext",
+            title="Broken Ext",
+            entry_js="broken.js",
+            slots=("header_badge", "side_panel", "settings_tab"),
+            static_dir=ext_dir,
+        )
+    )
+    assert plugin.setup() is True
+    await plugin.start()
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(**_launch_kwargs())
+            try:
+                page, page_errors, console_errors = await _open_console_page(
+                    browser, f"http://127.0.0.1:{unused_tcp_port}/console"
+                )
+                # Extension degraded notice is visible, zero uncaught pageerror.
+                degraded_text = await page.inner_text("#slotSidePanel")
+                assert "boom" in degraded_text
+
+                # Core voice stage and settings drawer remain 100% interactive.
+                await page.click("#btnToggleSim")
+                await page.fill("#simInput", "hello")
+                await page.click("#btnSimSend")
+                await page.wait_for_timeout(120)
+                app.slv.send_text.assert_awaited_with("hello")
+
+                await page.click("#btnSettings")
+                await page.wait_for_selector("#settingsDrawer:not(.hidden)")
+                await page.click("#tabBtn-device")
+                assert await page.locator("#pane-device.active").is_visible()
+
+                assert page_errors == []
+                assert console_errors == []
+            finally:
+                await browser.close()
+    finally:
+        await plugin.stop()
+
+
+@pytest.mark.asyncio
+async def test_console_dual_theme_and_kws_english_warning(unused_tcp_port):
+    from playwright.async_api import async_playwright
+
+    app = _mk_app(unused_tcp_port, with_kws=True)
+    plugin = DebugDashboardPlugin(app)
+    assert plugin.setup() is True
+    await plugin.start()
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(**_launch_kwargs())
+            try:
+                page, page_errors, console_errors = await _open_console_page(
+                    browser, f"http://127.0.0.1:{unused_tcp_port}/console"
+                )
+
+                # zh_en_zh_primary model + English-only wake phrase shows yellow warning.
+                await page.click("#btnSettings")
+                await page.wait_for_selector("#settingsDrawer:not(.hidden)")
+                await page.fill("#wakePhraseInput", "HELLO ROBOT")
+                assert await page.locator("#wakeLangWarn").is_visible()
+
+                # Close drawer, toggle dark theme, verify persistence across reload.
+                await page.click("#btnDrawerClose")
+                await page.click("#btnTheme")
+                stored = await page.evaluate("localStorage.getItem('ovs.console.theme')")
+                attr = await page.evaluate("document.documentElement.dataset.theme")
+                assert stored == "dark"
+                assert attr == "dark"
+
+                await page.reload(wait_until="networkidle")
+                await page.wait_for_selector("#waveCanvas", timeout=8000)
+                stored_after = await page.evaluate("localStorage.getItem('ovs.console.theme')")
+                attr_after = await page.evaluate("document.documentElement.dataset.theme")
+                assert stored_after == "dark"
+                assert attr_after == "dark"
+
+                assert page_errors == []
+                assert console_errors == []
+            finally:
+                await browser.close()
+    finally:
+        await plugin.stop()

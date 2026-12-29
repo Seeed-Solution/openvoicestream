@@ -57,6 +57,8 @@ class AudioIO:
         self.output_device = "auto" if self._output_device_auto else output_device
         self._resolved_input_device = None
         self._resolved_output_device = None
+        self._active_input_name: str | None = None
+        self._active_output_name: str | None = None
         self._mic_channels_cfg = (
             "auto" if mic_channels_cfg is None and self._input_device_auto
             else mic_channels if mic_channels_cfg is None else mic_channels_cfg
@@ -519,6 +521,8 @@ class AudioIO:
             setattr(self, attr, None)
         self._resolved_input_device = None
         self._resolved_output_device = None
+        self._active_input_name = None
+        self._active_output_name = None
         # PortAudio C library cycle. The sounddevice module exposes the
         # private helpers; this is the documented way to reinit.
         try:
@@ -565,6 +569,7 @@ class AudioIO:
         try:
             dev_idx = self._input_stream.device
             name = sd.query_devices(dev_idx)["name"] if dev_idx is not None else "(default)"
+            self._active_input_name = str(name)
             logger.info(
                 "input stream open: device=%s sr=%d chunk=%d",
                 name, self._input_device_sr, self._chunk_frames,
@@ -700,6 +705,7 @@ class AudioIO:
                 pass
             self._output_stream = None
             self._resolved_output_device = None
+            self._active_output_name = None
 
     def _safe_put(self, data: bytes) -> None:
         """Runs on the asyncio loop thread; drops the chunk if the queue is full."""
@@ -718,6 +724,7 @@ class AudioIO:
             except Exception:  # pragma: no cover
                 pass
             self._input_stream = None
+        self._active_input_name = None
         if self._input_device_auto:
             self._resolved_input_device = None
 
@@ -775,6 +782,7 @@ class AudioIO:
         try:
             dev_idx = self._output_stream.device
             name = sd.query_devices(dev_idx)["name"] if dev_idx is not None else "(default)"
+            self._active_output_name = str(name)
             logger.info(
                 "output stream open: device=%s sr=%d", name, self.output_sr,
             )
@@ -958,6 +966,19 @@ class AudioIO:
                 pass
             self._output_stream = None
             self._resolved_output_device = None
+            self._active_output_name = None
+
+    def device_status(self) -> dict:
+        """Read-only snapshot of configured and active audio devices."""
+        in_cfg = str(self.input_device) if self.input_device is not None else "auto"
+        out_cfg = str(self.output_device) if self.output_device is not None else "auto"
+        in_act, out_act = self._input_stream is not None, self._output_stream is not None
+        in_name = self._active_input_name or (str(self._resolved_input_device) if self._resolved_input_device is not None else in_cfg)
+        out_name = self._active_output_name or (str(self._resolved_output_device) if self._resolved_output_device is not None else out_cfg)
+        return {
+            "input": {"configured": in_cfg, "resolved_name": in_name, "sample_rate": int(self._input_device_sr if in_act else self.input_sr), "active": in_act},
+            "output": {"configured": out_cfg, "resolved_name": out_name, "sample_rate": int(self.output_sr), "active": out_act},
+        }
 
 
 __all__ = ["AudioIO"]
