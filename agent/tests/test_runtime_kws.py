@@ -653,39 +653,3 @@ def test_runtime_kws_rotation_disabled_when_zero():
         assert source._process_samples(samples, 16000) is None
     assert len(backend.streams) == 1
     assert source._warm_stream is None
-
-
-def test_showroom_director_kws_setup_publishes_compiled_and_rotates():
-    from ovs_agent.apps.showroom_director.app import ShowroomDirectorKwsSource
-
-    app = FakeApp()
-    backend = RotationFakeBackend()
-    source = ShowroomDirectorKwsSource(
-        app,
-        phrases=["你好展厅"],
-        compiler=FakeCompiler(),
-        backend=backend,
-        cooldown_s=0,
-    )
-    source._stream_rotate_s = 0.4
-    source._stream_warmup_s = 0.2
-
-    assert source.setup() is True
-    assert source._compiled is not None
-    assert source._stream is backend.streams[0]
-    assert source._warm_stream is None
-    assert source._stream_samples == 0
-
-    samples = np.zeros(1600, dtype=np.float32)
-    # 0.1s: primary only
-    assert source._process_samples(samples, 16000) is None
-    assert len(backend.streams) == 1
-    # 0.2s: enters rotation window -> creates warm stream
-    assert source._process_samples(samples, 16000) is None
-    assert len(backend.streams) == 2
-    assert source._warm_stream is backend.streams[1]
-    # 0.3s -> 0.4s: promotes warm stream to primary
-    assert source._process_samples(samples, 16000) is None
-    assert source._process_samples(samples, 16000) is None
-    assert source._stream is backend.streams[1]
-    assert source._warm_stream is None

@@ -364,10 +364,10 @@ cmd_setup() {
   add_if_missing "SHOWROOM_PRIMARY_LANGUAGE" "en"
   add_if_missing "PIPELINE_MODE" "wake_word"
   add_if_missing "SLEEP_TIMEOUT_S" "90"
-  add_if_missing "WAKEWORD_BACKEND" "sherpa_onnx"
+  add_if_missing "WAKEWORD_BACKEND" "asr"
   add_if_missing "WAKEWORD_PHRASE" "\"HELLO ROBOT\""
   add_if_missing "WAKEWORD_PHRASE_2" "你好小智"
-  add_if_missing "WAKEWORD_THRESHOLD" "0.25"
+  add_if_missing "WAKEWORD_MIN_RMS" "0.035"
   add_if_missing "WAKEWORD_MIC_SKIP_MS" "120"
   local effective_cfg="${showroom_cfg}"
   if [[ -z "${effective_cfg}" ]]; then

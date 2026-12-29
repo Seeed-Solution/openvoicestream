@@ -921,3 +921,42 @@ def test_showroom_dashboard_static_cleanup_and_guidance() -> None:
     assert "var(--text" in ext_css
     assert "var(--accent" in ext_css
     assert "var(--err" in ext_css
+
+
+@pytest.mark.asyncio
+async def test_showroom_console_capabilities_exposes_asr_wakeword(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+    monkeypatch.delenv("OVS_CONTROL_API_KEY", raising=False)
+    monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
+
+    cfg = _make_config(tmp_path)
+    cfg.pipeline_mode = "wake_word"
+    cfg.metadata["wakeword"] = {
+        "backend": "asr",
+        "model_name": "Qwen3-ASR-0.6B",
+        "state_path": str(tmp_path / "absent-wakeword.json"),
+        "phrases": ["HELLO ROBOT", "你好小智"],
+    }
+    app = ShowroomDirectorApp(cfg)
+    for plugin in app.plugins:
+        if getattr(plugin, "name", "") == "asr_wake":
+            assert plugin.setup() is True
+    dashboard, base = await _start_dashboard(app)
+    try:
+        async with aiohttp.ClientSession() as http:
+            async with http.get(f"{base}/api/console/capabilities") as r:
+                assert r.status == 200
+                caps = await r.json()
+        assert caps["has_modes"] is False
+        assert caps["has_kws"] is True
+        ww = caps["wakeword"]
+        assert ww["backend"] == "asr"
+        assert ww["model_name"] == "Qwen3-ASR-0.6B"
+        assert ww["language_profile"] == "multilingual"
+        assert ww["phrases"] == ["HELLO ROBOT", "你好小智"]
+    finally:
+        await dashboard.stop()
+        await app.showroom_service.close()

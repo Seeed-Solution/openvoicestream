@@ -70,26 +70,15 @@ metadata:
     ms: 130
     mic_suppress_tail_ms: 120
   wakeword:
-    backend: "${WAKEWORD_BACKEND:-sherpa_onnx}"
+    backend: "${WAKEWORD_BACKEND:-asr}"
+    model_name: "${WAKEWORD_MODEL_NAME:-Qwen3-ASR-0.6B}"
     state_path: "${WAKEWORD_STATE_PATH:-/var/lib/ovs-agent/wakeword.json}"
     phrases:
       - "${WAKEWORD_PHRASE:-HELLO ROBOT}"
       - "${WAKEWORD_PHRASE_2:-你好小智}"
-    model:
-      tokens: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/tokens.txt"
-      encoder: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/${WAKEWORD_ENCODER_FILE:-encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx}"
-      decoder: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/${WAKEWORD_DECODER_FILE:-decoder-epoch-13-avg-2-chunk-8-left-64.onnx}"
-      joiner: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/${WAKEWORD_JOINER_FILE:-joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx}"
-      keywords_threshold: "${WAKEWORD_THRESHOLD:-0.25}"
-      keywords_score: "${WAKEWORD_SCORE:-1.0}"
-      num_trailing_blanks: 1
-      num_threads: 1
-    compiler:
-      tokens: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/tokens.txt"
-      lexicon: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/${WAKEWORD_LEXICON_FILE:-en.phone}"
-      bpe_model: "${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}/${WAKEWORD_BPE_MODEL_FILE:-bpe.model}"
-      tokens_type: "${WAKEWORD_TOKENS_TYPE:-phone+ppinyin}"
-      timeout_s: 10
+    min_rms: "${WAKEWORD_MIN_RMS:-0.035}"
+    silence_ms: "${WAKEWORD_SILENCE_MS:-450}"
+    max_speech_ms: "${WAKEWORD_MAX_SPEECH_MS:-3000}"
     cooldown_s: "${WAKEWORD_COOLDOWN_S:-2.0}"
   showroom:
     primary_language: "${SHOWROOM_PRIMARY_LANGUAGE:-en}"

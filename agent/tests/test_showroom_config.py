@@ -836,7 +836,14 @@ def test_showroom_kws_fallback_bad_env_good_and_missing_assets(
     monkeypatch.setenv("OVS_CONTROL_API_KEY", "test-control-api-key")
     monkeypatch.delenv("OVS_DEBUG_DASHBOARD_BIND", raising=False)
 
-    def _make_kws_cfg(state_path: Path, phrases: list[str]) -> Config:
+    from ovs_agent.wake_sources.asr_wake import AsrWakeSource
+
+    def _make_wake_cfg(
+        state_path: Path,
+        phrases: list[str],
+        *,
+        backend: str = "asr",
+    ) -> Config:
         raw = _valid_raw_showroom()
         raw["actions"] = {"dance": {"phrases": ["dance", "跳舞"], "start": "Watch me go."}}
         raw["replies"] = {
@@ -857,76 +864,54 @@ def test_showroom_kws_fallback_bad_env_good_and_missing_assets(
                 "dashboard_port": 18000,
                 "showroom": raw,
                 "wakeword": {
-                    "backend": "sherpa_onnx",
+                    "backend": backend,
+                    "model_name": "Qwen3-ASR-0.6B",
                     "phrases": phrases,
                     "state_path": str(state_path),
-                    "model": {
-                        "tokens": "/fake/tokens.txt",
-                        "encoder": "/fake/enc.onnx",
-                        "decoder": "/fake/dec.onnx",
-                        "joiner": "/fake/join.onnx",
-                    },
-                    "compiler": {"tokens": "/fake/tokens.txt", "lexicon": "/fake/en.phone"},
+                    "min_rms": "0.035",
+                    "silence_ms": "450",
+                    "max_speech_ms": "3000",
+                    "cooldown_s": "2.0",
                 },
             },
         )
 
-    class _FakeCompiler:
-        def __init__(self, **kwargs: Any) -> None:
-            pass
-
-        def compile(self, phrases: list[str] | tuple[str, ...]) -> CompiledKeywords:
-            bad = [p for p in phrases if "REACHY" in p.upper()]
-            if bad:
-                raise ValueError(f"wake phrase compiler produced no supported tokens for {bad[0]!r}")
-            return CompiledKeywords(tuple(phrases), "\n".join(f"tok @{p}" for p in phrases) + "\n")
-
-    class _FakeBackend:
-        def __init__(self, config: dict[str, Any]) -> None:
-            self.config = config
-
-        def create_stream(self, compiled: CompiledKeywords) -> object:
-            return ("stream", compiled.phrases)
-
-    monkeypatch.setattr(app_mod, "PhraseCompiler", _FakeCompiler)
-    monkeypatch.setattr(app_mod, "_validate_showroom_kws_assets", lambda *a, **k: None)
-    monkeypatch.setattr(
-        "ovs_agent.wake_sources.runtime_kws.SherpaKwsBackend",
-        _FakeBackend,
-    )
-
-    # 1) Bad persisted wakeword.json -> WARNING + fallback to YAML phrases + file untouched + router matches fallback.
+    # 1) Invalid persisted wakeword.json -> WARNING + fallback to YAML phrases + file untouched.
     state_file = tmp_path / "wakeword.json"
-    original_content = json.dumps({"phrases": ["HEY REACHY"]}, ensure_ascii=False)
+    original_content = json.dumps({"phrases": ["X" * 300]}, ensure_ascii=False)
     state_file.write_text(original_content, encoding="utf-8")
     with caplog.at_level(logging.WARNING, logger="ovs_agent.apps.showroom_director.app"):
-        app_fb = ShowroomDirectorApp(_make_kws_cfg(state_file, ["HELLO ROBOT", "你好小智"]))
+        app_fb = ShowroomDirectorApp(_make_wake_cfg(state_file, ["HELLO ROBOT", "你好小智"]))
     assert state_file.read_text(encoding="utf-8") == original_content
-    assert "HEY REACHY" in caplog.text
+    assert "falling back" in caplog.text
     assert app_fb.config.wake_phrases == ["HELLO ROBOT", "你好小智"]
-    kws_plugin = next(p for p in app_fb.plugins if isinstance(p, app_mod.ShowroomDirectorKwsSource))
-    assert kws_plugin.phrases == ("HELLO ROBOT", "你好小智")
-    assert kws_plugin.status()["available"] is True
-    assert "HEY REACHY" not in app_fb.config.wake_phrases
-    # Router received effective fallback wake phrases (strips "HELLO ROBOT" prefix, NOT "HEY REACHY").
+    wake_plugin = next(p for p in app_fb.plugins if isinstance(p, AsrWakeSource))
+    assert wake_plugin.phrases == ("HELLO ROBOT", "你好小智")
+    assert wake_plugin.status()["backend"] == "asr"
+    assert wake_plugin.status()["model_name"] == "Qwen3-ASR-0.6B"
+    assert wake_plugin.status()["language_profile"] == "multilingual"
+    # Router received effective wake phrases (strips "HELLO ROBOT" prefix).
     assert app_fb.showroom_router.route("HELLO ROBOT dance").kind.value == "action"
-    assert app_fb.showroom_router.route("HEY REACHY dance").kind.value != "action"
 
-    # 2) Bad .env/YAML phrase -> raises ValueError naming the offending word (no fake-alive).
+    # 2) Valid persisted wakeword.json overrides YAML default phrases.
+    state_file.write_text(json.dumps({"phrases": ["HEY REACHY"]}, ensure_ascii=False), encoding="utf-8")
+    app_persisted = ShowroomDirectorApp(_make_wake_cfg(state_file, ["HELLO ROBOT", "你好小智"]))
+    persisted_plugin = next(p for p in app_persisted.plugins if isinstance(p, AsrWakeSource))
+    assert persisted_plugin.phrases == ("HEY REACHY",)
+    assert app_persisted.showroom_router.route("HEY REACHY dance").kind.value == "action"
+
+    # 3) Legacy backend="sherpa_onnx" warns deprecation and falls back to AsrWakeSource.
     missing_state = tmp_path / "no-state.json"
-    with pytest.raises(ValueError, match="HEY REACHY"):
-        ShowroomDirectorApp(_make_kws_cfg(missing_state, ["HEY REACHY", "你好小智"]))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="ovs_agent.apps.showroom_director.app"):
+        app_legacy = ShowroomDirectorApp(
+            _make_wake_cfg(missing_state, ["HEY REACHY", "你好小智"], backend="sherpa_onnx")
+        )
+    assert "deprecated" in caplog.text
+    assert any(isinstance(p, AsrWakeSource) for p in app_legacy.plugins)
 
-    # 3) Good phrases -> constructs cleanly and registers available KWS plugin.
-    app_ok = ShowroomDirectorApp(_make_kws_cfg(missing_state, ["HELLO ROBOT", "你好小智"]))
-    kws_ok = next(p for p in app_ok.plugins if isinstance(p, app_mod.ShowroomDirectorKwsSource))
-    assert kws_ok.phrases == ("HELLO ROBOT", "你好小智")
-    assert kws_ok.status()["available"] is True
-
-    # 4) Missing model/dependency -> raises RuntimeError distinct from ValueError.
-    def _missing_assets(*a: Any, **k: Any) -> None:
-        raise RuntimeError("runtime KWS model asset missing: encoder='/fake/enc.onnx'")
-
-    monkeypatch.setattr(app_mod, "_validate_showroom_kws_assets", _missing_assets)
-    with pytest.raises(RuntimeError, match="model asset missing"):
-        ShowroomDirectorApp(_make_kws_cfg(missing_state, ["HELLO ROBOT", "你好小智"]))
+    # 4) Explicit backend="disabled" mounts NO AsrWakeSource.
+    app_disabled = ShowroomDirectorApp(
+        _make_wake_cfg(missing_state, ["HELLO ROBOT", "你好小智"], backend="disabled")
+    )
+    assert not any(isinstance(p, AsrWakeSource) for p in app_disabled.plugins)
