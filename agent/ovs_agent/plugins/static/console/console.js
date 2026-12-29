@@ -52,7 +52,7 @@ const I18N = {
     pmAlwaysOn: "常开监听",
     pmPtt: "按住说话",
     wakePhrase: "唤醒短语",
-    wakePlaceholder: "多个短语用逗号分隔",
+    wakePlaceholder: "输入短语后按回车或逗号添加",
     wakeEnWarn: "当前底模偏向中文识别，纯英文短语灵敏度可能偏低，建议搭配中文短语或切换英文底模。",
     validate: "验证",
     apply: "应用",
@@ -162,7 +162,7 @@ const I18N = {
     pmAlwaysOn: "Always On",
     pmPtt: "Push to Talk",
     wakePhrase: "Wake Phrases",
-    wakePlaceholder: "Separate multiple phrases with commas",
+    wakePlaceholder: "Type a phrase and press Enter or comma",
     wakeEnWarn: "Current model is tuned for Chinese; English-only phrases may have lower sensitivity. Consider adding a Chinese phrase or switching to an English model.",
     validate: "Validate",
     apply: "Apply",
@@ -255,6 +255,7 @@ const state = {
   outputMuted: false,
   draggingVolume: false,
   asrLanguage: "auto",
+  wakeDirty: false,
   audioDevices: { inputs: [], outputs: [] },
   ws: null,
   wsRetryTimer: null,
@@ -663,12 +664,9 @@ function renderCapabilities(caps) {
   if ($("stageWakeWrap")) {
     $("stageWakeWrap").classList.toggle("hidden", !(kwEnabled && phrases.length > 0));
   }
-  if ($("stageWakeHint") && phrases.length > 0) {
-    $("stageWakeHint").textContent = phrases.join(" / ");
-  }
-  if ($("wakePhraseInput") && !$("wakePhraseInput").dataset.dirty && phrases.length > 0) {
-    $("wakePhraseInput").value = phrases.join(", ");
-    updateCharCount("wakePhraseInput", "wakePhraseCount");
+  renderWakeHint(phrases);
+  if (wakeTagInput && !state.wakeDirty) {
+    wakeTagInput.setTags(phrases);
   }
 
   // LLM tab visibility
@@ -681,7 +679,8 @@ function renderCapabilities(caps) {
   $("ttsGroup")?.classList.toggle("hidden", caps.has_tts === false);
 
   // KWS controls enable/disable
-  ["wakePhraseInput", "btnWakeValidate", "btnWakeApply"].forEach((id) => {
+  wakeTagInput?.setDisabled(!kwEnabled);
+  ["btnWakeValidate", "btnWakeApply"].forEach((id) => {
     const el = $(id);
     if (el) el.disabled = !kwEnabled;
   });
@@ -860,12 +859,171 @@ function isEnglishOnlyPhrase(text) {
   return parts.some((p) => /[A-Za-z]/.test(p) && !/[\u4e00-\u9fff]/.test(p));
 }
 
+// ── Tag Chip Input (GitHub Topics style) ───────────────────────────
+
+const TAG_DELIM_RE = /[,，;；\r\n]+/;
+
+function normaliseSingleTag(raw, maxLen) {
+  return String(raw || "").trim().replace(/\s+/g, " ").slice(0, maxLen).trim();
+}
+
+function createTagInput({ boxEl, listEl, inputEl, countEl, maxItems = 8, maxLen = 64, onChange }) {
+  let tags = [];
+  let disabled = false;
+
+  const notify = () => {
+    if (typeof onChange === "function") onChange(tags.slice());
+  };
+
+  const render = () => {
+    if (listEl) {
+      listEl.textContent = "";
+      for (let i = 0; i < tags.length; i++) {
+        const phrase = tags[i];
+        const chip = document.createElement("span");
+        chip.className = "wake-chip";
+        const label = document.createElement("span");
+        label.className = "wake-chip-text";
+        label.textContent = phrase;
+        label.title = phrase;
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.className = "wake-chip-remove";
+        rm.textContent = "×";
+        rm.disabled = disabled;
+        rm.setAttribute("aria-label", `Remove ${phrase}`);
+        rm.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (disabled) return;
+          tags.splice(i, 1);
+          render();
+          notify();
+          inputEl?.focus();
+        });
+        chip.append(label, rm);
+        listEl.appendChild(chip);
+      }
+    }
+    if (countEl) countEl.textContent = `${tags.length}/${maxItems}`;
+    if (boxEl) boxEl.classList.toggle("disabled", disabled);
+    if (inputEl) inputEl.disabled = disabled;
+  };
+
+  const addFromText = (raw) => {
+    const parts = String(raw || "").split(TAG_DELIM_RE);
+    let added = false;
+    for (const part of parts) {
+      const clean = normaliseSingleTag(part, maxLen);
+      if (!clean || tags.includes(clean)) continue;
+      if (tags.length >= maxItems) break;
+      tags.push(clean);
+      added = true;
+    }
+    return added;
+  };
+
+  const commitInput = () => {
+    if (!inputEl) return tags.slice();
+    const raw = inputEl.value;
+    if (raw && raw.trim()) {
+      addFromText(raw);
+      inputEl.value = "";
+      render();
+      notify();
+    }
+    return tags.slice();
+  };
+
+  const setTags = (list) => {
+    const next = [];
+    for (const item of Array.isArray(list) ? list : []) {
+      const clean = normaliseSingleTag(item, maxLen);
+      if (!clean || next.includes(clean)) continue;
+      if (next.length >= maxItems) break;
+      next.push(clean);
+    }
+    tags = next;
+    render();
+  };
+
+  const setDisabled = (flag) => {
+    disabled = Boolean(flag);
+    render();
+  };
+
+  if (boxEl && inputEl) {
+    boxEl.addEventListener("click", (e) => {
+      if (!disabled && (e.target === boxEl || e.target === listEl)) {
+        inputEl.focus();
+      }
+    });
+  }
+
+  if (inputEl) {
+    inputEl.addEventListener("keydown", (e) => {
+      if (disabled) return;
+      if (e.key === "Enter" || e.key === "," || e.key === "，" || e.key === ";" || e.key === "；") {
+        e.preventDefault();
+        commitInput();
+      } else if (e.key === "Backspace" && inputEl.value === "" && tags.length > 0) {
+        tags.pop();
+        render();
+        notify();
+      }
+    });
+    inputEl.addEventListener("input", () => {
+      if (disabled) return;
+      if (TAG_DELIM_RE.test(inputEl.value)) {
+        const parts = inputEl.value.split(TAG_DELIM_RE);
+        const tail = parts.pop() || "";
+        addFromText(parts.join(","));
+        inputEl.value = tail;
+        render();
+      }
+      notify();
+    });
+    inputEl.addEventListener("paste", (e) => {
+      if (disabled) return;
+      const pasted = e.clipboardData?.getData("text") || "";
+      if (TAG_DELIM_RE.test(pasted)) {
+        e.preventDefault();
+        addFromText(pasted);
+        render();
+        notify();
+      }
+    });
+  }
+
+  render();
+  return { getTags: () => tags.slice(), setTags, commitInput, setDisabled };
+}
+
+let wakeTagInput = null;
+
+function renderWakeHint(phrases) {
+  const host = $("stageWakeHint");
+  if (!host) return;
+  host.textContent = "";
+  for (const phrase of Array.isArray(phrases) ? phrases : []) {
+    const clean = String(phrase || "").trim();
+    if (!clean) continue;
+    const chip = document.createElement("span");
+    chip.className = "stage-wake-chip";
+    chip.textContent = clean;
+    host.appendChild(chip);
+  }
+}
+
 function updateWakeLangWarning() {
   const warn = $("wakeLangWarn");
   const input = $("wakePhraseInput");
-  if (!warn || !input) return;
+  if (!warn) return;
   const profile = state.caps?.wakeword?.language_profile || "";
-  const shouldWarn = profile === "zh_en_zh_primary" && isEnglishOnlyPhrase(input.value);
+  const all = [
+    ...(wakeTagInput ? wakeTagInput.getTags() : []),
+    ...(input && input.value.trim() ? [input.value.trim()] : []),
+  ];
+  const shouldWarn = profile === "zh_en_zh_primary" && all.some((p) => isEnglishOnlyPhrase(p));
   warn.classList.toggle("hidden", !shouldWarn);
 }
 
@@ -1043,14 +1201,6 @@ async function loadLlmConfig() {
   } catch {
     // ignore
   }
-}
-
-function parsePhrasesInput() {
-  const raw = $("wakePhraseInput")?.value || "";
-  return raw
-    .split(/[,，\n]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
 }
 
 // ── WebSocket Stream ───────────────────────────────────────────────
@@ -1379,10 +1529,17 @@ function bindEvents() {
   });
 
   // Wakeword & voice settings
-  $("wakePhraseInput")?.addEventListener("input", () => {
-    $("wakePhraseInput").dataset.dirty = "1";
-    updateCharCount("wakePhraseInput", "wakePhraseCount");
-    updateWakeLangWarning();
+  wakeTagInput = createTagInput({
+    boxEl: $("wakeTagBox"),
+    listEl: $("wakeTagList"),
+    inputEl: $("wakePhraseInput"),
+    countEl: $("wakePhraseCount"),
+    maxItems: 8,
+    maxLen: 64,
+    onChange: () => {
+      state.wakeDirty = true;
+      updateWakeLangWarning();
+    },
   });
   $("wakeReplyInput")?.addEventListener("input", () => {
     updateCharCount("wakeReplyInput", "wakeReplyCount");
@@ -1442,7 +1599,7 @@ function bindEvents() {
   });
 
   $("btnWakeValidate")?.addEventListener("click", async () => {
-    const phrases = parsePhrasesInput();
+    const phrases = wakeTagInput ? wakeTagInput.commitInput() : [];
     const resp = await apiFetch("/api/wakeword/validate", {
       method: "POST",
       body: JSON.stringify({ phrases }),
@@ -1453,15 +1610,18 @@ function bindEvents() {
   });
 
   $("btnWakeApply")?.addEventListener("click", async () => {
-    const phrases = parsePhrasesInput();
+    const phrases = wakeTagInput ? wakeTagInput.commitInput() : [];
     const resp = await apiFetch("/api/wakeword/runtime", {
       method: "PATCH",
       body: JSON.stringify({ phrases }),
     });
     const data = await readJsonSafe(resp);
     if (resp.ok) {
-      delete $("wakePhraseInput").dataset.dirty;
-      if ($("stageWakeHint")) $("stageWakeHint").textContent = (data?.phrases || phrases).join(" / ");
+      const applied = data?.phrases || phrases;
+      state.wakeDirty = false;
+      wakeTagInput?.setTags(applied);
+      renderWakeHint(applied);
+      if ($("stageWakeWrap")) $("stageWakeWrap").classList.toggle("hidden", applied.length === 0);
       toast(t("applied"), "ok");
     } else {
       toast(data?.error || t("failed"), "error");

@@ -65,9 +65,9 @@
             <span class="dot" id="stageMicDot"></span>
             <span id="stageInputDevice">–</span>
           </div>
-          <div class="meta-chip hidden" id="stageWakeWrap">
+          <div class="meta-chip meta-chip-wake hidden" id="stageWakeWrap">
             <span class="meta-label" data-i18n="wakeHint">唤醒词</span>
-            <strong id="stageWakeHint">–</strong>
+            <span id="stageWakeHint" class="stage-wake-list"></span>
           </div>
           <div class="meta-chip meta-chip-right">
             <span class="dot" id="stageWsDot"></span>
@@ -214,9 +214,12 @@
         <div class="field-group" id="kwsGroup">
           <div class="field-label-row">
             <label class="field-label" for="wakePhraseInput" data-i18n="wakePhrase">唤醒短语</label>
-            <span class="char-count mono" id="wakePhraseCount">0/200</span>
+            <span class="char-count mono" id="wakePhraseCount">0/8</span>
           </div>
-          <input type="text" id="wakePhraseInput" class="input" maxlength="200" data-i18n-placeholder="wakePlaceholder" placeholder="多个短语用逗号分隔" />
+          <div id="wakeTagBox" class="tag-input-box">
+            <div id="wakeTagList" class="tag-list"></div>
+            <input type="text" id="wakePhraseInput" class="tag-inline-input" maxlength="64" data-i18n-placeholder="wakePlaceholder" placeholder="输入短语后按回车或逗号添加" />
+          </div>
           <div id="wakeLangWarn" class="warn-banner hidden" role="alert" data-i18n="wakeEnWarn">
             当前底模偏向中文识别，纯英文短语灵敏度可能偏低，建议搭配中文短语或切换英文底模。
           </div>

@@ -321,3 +321,62 @@ async def test_console_asr_language_segmented_control(unused_tcp_port, tmp_path:
                 await browser.close()
     finally:
         await plugin.stop()
+
+
+@pytest.mark.asyncio
+async def test_console_wake_phrase_tag_chips_crud(unused_tcp_port, tmp_path: Path):
+    from ovs_agent.wake_sources.asr_wake import AsrWakeSource
+
+    pw = pytest.importorskip("playwright.async_api", reason="playwright not installed")
+
+    app = _mk_app(unused_tcp_port, with_kws=False)
+    app.config.pipeline_mode = "wake_word"
+    app.config.metadata["wakeword"] = {"state_path": str(tmp_path / "wakeword.json")}
+    asr_wake = AsrWakeSource(app, phrases=["Hey Jarvis"])
+    assert asr_wake.setup() is True
+    app.plugins = [asr_wake]
+
+    plugin = DebugDashboardPlugin(app)
+    assert plugin.setup() is True
+    await plugin.start()
+    try:
+        async with pw.async_playwright() as p:
+            browser = await async_launch_chromium(p)
+            try:
+                page, page_errors, console_errors = await _open_console_page(
+                    browser, f"http://127.0.0.1:{unused_tcp_port}/console"
+                )
+                await page.click("#btnSettings")
+                await page.wait_for_selector("#wakeTagBox")
+
+                # Initial chip rendered with quota counter 1/8.
+                assert await page.locator(".wake-chip").count() == 1
+                assert (await page.inner_text("#wakePhraseCount")).strip() == "1/8"
+
+                # Enter turns phrase into a pill chip.
+                await page.fill("#wakePhraseInput", "Hello Robot")
+                await page.keyboard.press("Enter")
+                assert await page.locator(".wake-chip").count() == 2
+                assert (await page.inner_text("#wakePhraseCount")).strip() == "2/8"
+
+                # Uncommitted text is auto-committed on Apply and synced to stage chips.
+                await page.fill("#wakePhraseInput", "你好小智")
+                await page.click("#btnWakeApply")
+                await page.wait_for_function(
+                    "() => document.querySelectorAll('.stage-wake-chip').length === 3",
+                    timeout=5000,
+                )
+                assert asr_wake.phrases == ("Hey Jarvis", "Hello Robot", "你好小智")
+                assert (await page.inner_text("#wakePhraseCount")).strip() == "3/8"
+
+                # Clicking × removes the chip and updates count.
+                await page.locator(".wake-chip-remove").first.click()
+                assert await page.locator(".wake-chip").count() == 2
+                assert (await page.inner_text("#wakePhraseCount")).strip() == "2/8"
+
+                assert page_errors == []
+                assert console_errors == []
+            finally:
+                await browser.close()
+    finally:
+        await plugin.stop()
