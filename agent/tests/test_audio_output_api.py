@@ -279,3 +279,58 @@ async def test_audio_capabilities_include_volume_and_resolution(unused_tcp_port,
         assert out["resolution_source"] in ("explicit", "default", "fallback")
     finally:
         await plugin.stop()
+
+
+@pytest.mark.asyncio
+async def test_restore_persisted_state_ignores_yaml_env_templates(unused_tcp_port, tmp_path: Path, monkeypatch):
+    yaml_path = tmp_path / "mode-a.yaml"
+    yaml_path.write_text(
+        'audio_output_device: "${AUDIO_OUTPUT_DEVICE:-auto}"\n'
+        'output_volume: "${OUTPUT_VOLUME:-80}"\n'
+        'output_muted: "${OUTPUT_MUTED:-false}"\n',
+        encoding="utf-8",
+    )
+    state_json = tmp_path / "audio_output.json"
+
+    app = _mk_app(unused_tcp_port, state_path=state_json, source_path=yaml_path)
+    # Simulate Config.from_yaml() having already expanded env var into AudioIO.
+    app.audio = AudioIO(input_device="auto", output_device="Reachy Mini Audio:", input_sr=16000, output_sr=24000)
+    plugin = DebugDashboardPlugin(app)
+    assert plugin.setup() is True
+    plugin.console.audio_api.restore_persisted_state()
+    assert app.audio.output_device == "Reachy Mini Audio:"
+    assert app.audio.output_volume == 1.0
+    assert app.audio.output_muted is False
+
+    # Also ignore unexpanded ${...} placeholder even if somehow present in state JSON.
+    state_json.write_text(json.dumps({"device": "${AUDIO_OUTPUT_DEVICE:-auto}"}), encoding="utf-8")
+    plugin.console.audio_api.restore_persisted_state()
+    assert app.audio.output_device == "Reachy Mini Audio:"
+
+    # When PATCH /api/audio/output persists a user-selected device to writable JSON
+    # (YAML write fails simulating :ro mount), restart restores the new device.
+    state_json.unlink()
+    monkeypatch.setattr(
+        plugin,
+        "_persist_agent_settings_to_yaml",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("Read-only file system")),
+    )
+    await plugin.start()
+    try:
+        async with aiohttp.ClientSession() as s:
+            r = await s.patch(
+                f"http://127.0.0.1:{unused_tcp_port}/api/audio/output",
+                json={"device": "USB-Speaker-2", "volume": 55},
+            )
+            assert r.status == 200
+            assert (await r.json())["persisted"] is True
+    finally:
+        await plugin.stop()
+
+    app2 = _mk_app(unused_tcp_port, state_path=state_json, source_path=yaml_path)
+    app2.audio = AudioIO(input_device="auto", output_device="Reachy Mini Audio:", input_sr=16000, output_sr=24000)
+    plugin2 = DebugDashboardPlugin(app2)
+    assert plugin2.setup() is True
+    plugin2.console.audio_api.restore_persisted_state()
+    assert app2.audio.output_device == "USB-Speaker-2"
+    assert int(round(app2.audio.output_volume * 100)) == 55

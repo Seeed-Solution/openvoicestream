@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_STATE_PATH = Path("/var/lib/ovs-agent/audio_output.json")
 _MAX_DEVICE_LEN = 256
+_ENV_PLACEHOLDER_RE = re.compile(r"\$\{[^}]*\}")
 
 
 def _state_file_path(cfg) -> Path:  # noqa: ANN001
@@ -84,7 +86,9 @@ class AudioOutputApi:
         if audio is None:
             return
         state: dict[str, Any] = {}
-        # 1. YAML config file on disk if present.
+        # 1. Optional YAML defaults for volume/mute only. Do NOT read
+        # audio_output_device from raw YAML here — Config.from_yaml() has
+        # already expanded ${VAR:-default} templates into AudioIO.output_device.
         src = getattr(cfg, "_source_path", None)
         if src and Path(src).is_file():
             try:
@@ -92,12 +96,12 @@ class AudioOutputApi:
 
                 raw_yaml = yaml.safe_load(Path(src).read_text(encoding="utf-8")) or {}
                 if isinstance(raw_yaml, dict):
-                    if "output_volume" in raw_yaml:
-                        state["volume"] = raw_yaml["output_volume"]
-                    if "output_muted" in raw_yaml:
-                        state["muted"] = raw_yaml["output_muted"]
-                    if "audio_output_device" in raw_yaml and isinstance(raw_yaml["audio_output_device"], str):
-                        state["device"] = raw_yaml["audio_output_device"]
+                    yv = raw_yaml.get("output_volume")
+                    if not isinstance(yv, bool) and isinstance(yv, (int, float)) and math.isfinite(float(yv)):
+                        state["volume"] = yv
+                    ym = raw_yaml.get("output_muted")
+                    if isinstance(ym, bool):
+                        state["muted"] = ym
             except Exception as exc:
                 logger.debug("failed reading YAML audio output defaults from %s: %s", src, exc)
         # 2. Config fields / metadata.
@@ -115,13 +119,15 @@ class AudioOutputApi:
             val = getattr(cfg, attr, None)
             if val is not None:
                 state[dst_key] = val
-        # 2. Writable JSON fallback state overrides YAML when newer/present.
+        # 3. Writable JSON state file (sole persisted source for `device` override).
         state_path = _state_file_path(cfg)
         if state_path.is_file():
             try:
                 loaded = json.loads(state_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
-                    state.update(loaded)
+                    for key in ("volume", "muted", "device"):
+                        if key in loaded:
+                            state[key] = loaded[key]
             except Exception as exc:
                 logger.warning("failed reading audio output state %s: %s", state_path, exc)
 
@@ -139,7 +145,11 @@ class AudioOutputApi:
                 logger.warning("failed restoring audio output volume: %s", exc)
 
         if "device" in state and isinstance(state["device"], str):
-            dev = state["device"].strip() or "auto"
+            raw_dev = state["device"].strip()
+            if raw_dev and _ENV_PLACEHOLDER_RE.search(raw_dev):
+                logger.warning("ignoring unexpanded audio output device placeholder: %r", raw_dev)
+                return
+            dev = raw_dev or "auto"
             is_auto = dev.lower() in ("auto", "none", "")
             try:
                 audio._output_device_auto = is_auto
