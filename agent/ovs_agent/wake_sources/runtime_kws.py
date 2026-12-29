@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
@@ -40,6 +41,7 @@ class RuntimeKwsSource(WakeSource):
         compiler_config = dict(compiler_config or {})
         self._phrases = tuple(phrases)
         self._cooldown_s = float(cooldown_s)
+        self._model_config = model_config
         self._backend = backend or SherpaKwsBackend(model_config)
         self._compiler = compiler or PhraseCompiler(
             tokens=str(compiler_config.get("tokens") or model_config.get("tokens") or ""),
@@ -65,12 +67,29 @@ class RuntimeKwsSource(WakeSource):
         return self._last_chunk_ts
 
     def status(self) -> dict[str, Any]:
+        backend_cfg = getattr(self._backend, "config", None) or {}
+        encoder = str(self._model_config.get("encoder") or backend_cfg.get("encoder") or "")
+        tokens = str(getattr(self._compiler, "tokens", "") or self._model_config.get("tokens") or "")
+        model_raw = encoder or tokens
+        model_name = Path(model_raw).parent.name if model_raw else ""
+        tokens_type = str(getattr(self._compiler, "tokens_type", "") or "")
+        lexicon = str(getattr(self._compiler, "lexicon", "") or "")
+        tt_lower = tokens_type.lower()
+        if "bpe" in tt_lower:
+            language_profile = "en_only"
+        elif "ppinyin" in tt_lower and bool(lexicon.strip()):
+            language_profile = "zh_en_zh_primary"
+        else:
+            language_profile = "zh_only"
         return {
             "available": self._stream is not None,
             "running": bool(self._run_task and not self._run_task.done()),
             "phrases": list(self._phrases),
             "last_audio_chunk_ts": self._last_chunk_ts,
             "last_wake_ts": self._last_wake_ts or None,
+            "model_name": model_name,
+            "tokens_type": tokens_type,
+            "language_profile": language_profile,
         }
 
     async def validate_phrases(self, phrases: Sequence[str]) -> tuple[str, ...]:

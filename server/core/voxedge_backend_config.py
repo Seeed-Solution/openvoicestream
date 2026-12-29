@@ -320,26 +320,80 @@ def build_trt_edge_llm_asr_config(
     The ``profile`` argument (asr_max_slots precedence) is handled here for
     backward compatibility: if env does not set EDGE_LLM_ASR_MAX_CONCURRENT,
     the profile slot value is injected so the factory picks it up.
+
+    Operator-level stream-mode overrides (not in profile ``profile_owned_env``):
+      * ``OVS_ASR_FORCE_ACCUMULATE`` (1/true/yes/on) forces
+        ``stream_mode="accumulate"`` without altering ``max_slots`` /
+        ``require_ifb`` / concurrency contracts.
+      * ``OVS_ASR_STREAM_MODE`` overrides ``EDGE_LLM_ASR_STREAM_MODE`` when
+        ``OVS_ASR_FORCE_ACCUMULATE`` is not set.
+      * ``OVS_ASR_MIN_SINGLE_SEGMENT_S`` (or
+        ``EDGE_LLM_ASR_MIN_SINGLE_SEGMENT_SEC``) forwards the single-segment
+        short-audio floor into ``TRTEdgeLLMASRConfig.min_single_segment_s``
+        when the installed voxedge build declares that field.
     """
     from voxedge.backends.jetson.trt_edge_llm_asr import build_config_from_env
 
     if env is None:
         env = os.environ
 
+    effective_env = env
+
     # profile asr_max_slots injection: env → manifest → profile → 1.
     # The voxedge factory reads EDGE_LLM_ASR_MAX_CONCURRENT; inject profile
     # value as a synthetic env override when the env var is absent.
-    if "EDGE_LLM_ASR_MAX_CONCURRENT" not in env:
+    if "EDGE_LLM_ASR_MAX_CONCURRENT" not in effective_env:
         profile_slots = _profile_get(profile, "asr_max_slots")
         if profile_slots is None:
             asr_cfg = _profile_get(profile, "asr")
             if isinstance(asr_cfg, dict):
                 profile_slots = asr_cfg.get("asr_max_slots", asr_cfg.get("max_concurrent"))
         if profile_slots is not None:
-            env = dict(env)
-            env["EDGE_LLM_ASR_MAX_CONCURRENT"] = str(profile_slots)
+            effective_env = dict(effective_env)
+            effective_env["EDGE_LLM_ASR_MAX_CONCURRENT"] = str(profile_slots)
 
-    return build_config_from_env(env=env)
+    # Operator-level stream-mode override: profiles such as
+    # jetson-edgellm-v011-default-voice list EDGE_LLM_ASR_STREAM_MODE in
+    # profile_owned_env, so an operator setting EDGE_LLM_ASR_STREAM_MODE in
+    # compose gets stamped over at boot. OVS_ASR_FORCE_ACCUMULATE /
+    # OVS_ASR_STREAM_MODE are operator-owned and preserve max_slots/require_ifb.
+    force_acc_raw = str(effective_env.get("OVS_ASR_FORCE_ACCUMULATE", "")).strip().lower()
+    if force_acc_raw in ("1", "true", "yes", "on"):
+        if effective_env is env:
+            effective_env = dict(effective_env)
+        effective_env["EDGE_LLM_ASR_STREAM_MODE"] = "accumulate"
+    else:
+        ovs_stream_mode = str(effective_env.get("OVS_ASR_STREAM_MODE", "")).strip()
+        if ovs_stream_mode:
+            if effective_env is env:
+                effective_env = dict(effective_env)
+            effective_env["EDGE_LLM_ASR_STREAM_MODE"] = ovs_stream_mode
+
+    cfg = build_config_from_env(env=effective_env)
+
+    # Optional single-segment short-audio minimum (voxedge companion field).
+    # Pass only when the installed TRTEdgeLLMASRConfig declares it, preserving
+    # compatibility with voxedge==0.0.15a5 while logging clearly if requested.
+    from server.core.asr_context import resolve_min_single_segment_s
+
+    min_single_seg = resolve_min_single_segment_s(env=effective_env)
+    if min_single_seg is not None:
+        cfg_fields = (
+            {f.name for f in dataclasses.fields(type(cfg))}
+            if dataclasses.is_dataclass(cfg)
+            else set()
+        )
+        if "min_single_segment_s" in cfg_fields:
+            cfg = dataclasses.replace(cfg, min_single_segment_s=min_single_seg)
+        else:
+            logger.warning(
+                "jetson.trt_edge_llm: min_single_segment_s=%.3fs requested "
+                "but this voxedge build has no min_single_segment_s field on %s",
+                min_single_seg,
+                type(cfg).__name__,
+            )
+
+    return cfg
 
 
 def build_paraformer_trt_config(

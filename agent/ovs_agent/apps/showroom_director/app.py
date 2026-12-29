@@ -27,6 +27,7 @@ from ovs_agent.apps.multi_mode.app import MultiModeApp
 from ovs_agent.audio.tapped_audio_io import TappedAudioIO
 from ovs_agent.kws import PhraseCompiler
 from ovs_agent.plugin import Plugin
+from ovs_agent.plugins.console_host import ConsoleExtensionSpec
 from ovs_agent.plugins.debug_dashboard import (
     load_agent_settings_overrides,
     resolve_agent_settings_state_path,
@@ -373,6 +374,7 @@ class ShowroomDirectorApp(MultiModeApp):
     """Universal showroom voice & button director."""
 
     AUDIO_IO_CLASS = TappedAudioIO
+    dashboard_default_view: str = "console"
     dashboard_control_auth_prefixes: tuple[str, ...] = ("/api/showroom/",)
 
     def __init__(self, config: Any) -> None:
@@ -681,7 +683,7 @@ class ShowroomDirectorApp(MultiModeApp):
             service.record_asr(text, language=detected_language)
         await super().on_user_utterance(text, detected_language)
 
-    def register_dashboard_routes(self, web_app: Any, dashboard: Any) -> None:  # noqa: ARG002
+    def register_dashboard_routes(self, web_app: Any, dashboard: Any) -> None:
         """Mount showroom button, pairing, observability, and health endpoints onto :18000."""
         # Re-verify bind security right before binding the socket.
         validate_dashboard_bind_security()
@@ -696,6 +698,34 @@ class ShowroomDirectorApp(MultiModeApp):
         web_app.router.add_post("/api/showroom/arm/test", self._api_showroom_arm_test)
         web_app.router.add_put("/api/showroom/arm", self._api_showroom_arm_put)
         web_app.router.add_delete("/api/showroom/arm", self._api_showroom_arm_delete)
+
+        # Register the generic Action Bridge console UI extension on the 3-slot host.
+        console = getattr(dashboard, "console", None)
+        register_ext = getattr(console, "register_extension", None)
+        if callable(register_ext):
+            existing = getattr(console, "_extensions", {})
+            if not isinstance(existing, dict) or "action_bridge" not in existing:
+                ext_dir = (
+                    Path(__file__).resolve().parents[2]
+                    / "plugins"
+                    / "static"
+                    / "extensions"
+                    / "action_bridge"
+                )
+                register_ext(
+                    ConsoleExtensionSpec(
+                        id="action_bridge",
+                        title="Action Bridge",
+                        entry_js="index.js",
+                        style_css="style.css",
+                        slots=("header_badge", "side_panel", "settings_tab"),
+                        static_dir=ext_dir,
+                        client_config={
+                            "api_base": "/api/showroom",
+                            "wake_endpoint": "/api/showroom/wake",
+                        },
+                    )
+                )
 
     async def _api_showroom_health(self, request: Any) -> Any:  # noqa: ARG002
         from aiohttp import web

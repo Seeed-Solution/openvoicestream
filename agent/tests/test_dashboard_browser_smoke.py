@@ -251,36 +251,43 @@ def _run_browser_checks(base_url: str, *, expect_showroom: bool) -> None:
                 ),
             )
 
-            page.goto(base_url + "/", wait_until="networkidle")
-
-            # No login overlay in either mode
-            assert page.locator("#authOverlay").count() == 0
-            assert page.locator("#changePwModal").count() == 0
-            assert page.locator("#statePill").is_visible()
-
-            # Wait for WS snapshot to replace static HTML default "IDLE"
-            page.wait_for_function(
-                "() => (document.getElementById('stateText')?.textContent || '').trim().toUpperCase() !== 'IDLE'",
-                timeout=5000,
-            )
-            state_label = page.locator("#stateText").inner_text().strip()
-            assert state_label.upper() != "IDLE"
-            assert state_label in ("LISTENING", "聆听中"), f"unexpected #stateText: {state_label!r}"
-
             if expect_showroom:
+                # ShowroomDirectorApp defaults `/` to generic `/console` with `action_bridge` extension.
+                page.goto(base_url + "/", wait_until="networkidle")
+                assert page.locator("#authOverlay").count() == 0
+                assert page.locator("#changePwModal").count() == 0
+                assert page.locator("#statePill").is_visible()
+                page.wait_for_selector('[data-testid="ab-header-badge"]', timeout=5000)
+                page.wait_for_selector('[data-testid="ab-side-panel"]', timeout=5000)
+                assert page.locator('[data-testid="ab-onboarding"]').is_visible()
+
+                # Open settings drawer and verify the Action Bridge tab is mounted alongside core tabs.
+                page.locator("#btnSettings").click()
+                page.wait_for_selector("#settingsDrawer:not(.hidden)", timeout=5000)
+                assert page.locator("#tabBtn-ext-action_bridge").is_visible()
+
+                # `/debug` still serves the pure legacy dashboard without showroom hardcoding.
+                page.goto(base_url + "/debug", wait_until="networkidle")
+                assert page.locator("#toolbar").is_visible()
+                assert page.locator("#showroomSection").count() == 0
+                assert page.locator("#statePill").is_visible()
+            else:
+                page.goto(base_url + "/", wait_until="networkidle")
+
+                # No login overlay
+                assert page.locator("#authOverlay").count() == 0
+                assert page.locator("#changePwModal").count() == 0
+                assert page.locator("#statePill").is_visible()
+                assert page.locator("#showroomSection").count() == 0
+
+                # Wait for WS snapshot to replace static HTML default "IDLE"
                 page.wait_for_function(
-                    "() => document.body.classList.contains('mode-showroom-director')",
+                    "() => (document.getElementById('stateText')?.textContent || '').trim().toUpperCase() !== 'IDLE'",
                     timeout=5000,
                 )
-                assert page.locator("#showroomSection").is_visible()
-                assert page.locator("#srConvState").inner_text().strip().lower() == "listening"
-
-                # Open settings panel and verify it renders cleanly without errors or 401 spam
-                page.locator("#modeSettingsBtn").click()
-                page.wait_for_selector("#modeSettingsPanel:not(.hidden)", timeout=5000)
-                page.wait_for_timeout(400)
-                assert page.locator("#modeSettingsPanel").is_visible()
-                assert page.locator("#msTab-voice").get_attribute("aria-selected") == "true"
+                state_label = page.locator("#stateText").inner_text().strip()
+                assert state_label.upper() != "IDLE"
+                assert state_label in ("LISTENING", "聆听中"), f"unexpected #stateText: {state_label!r}"
 
             assert page_errors == [], f"pageerror(s): {page_errors}"
             assert console_errors == [], f"console.error(s): {console_errors} http_errors={http_errors}"

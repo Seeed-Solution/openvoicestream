@@ -87,6 +87,21 @@ For low-latency interactive applications, OpenVoiceStream provides a bi-directio
 WS /asr/stream?sample_rate=16000&language=auto
 ```
 
+Optional per-session hotword / context bias can be passed via:
+- Query parameter: `?language=zh&context=<text>`
+- Header: `X-OVS-ASR-Context: <text>`
+- JSON control frame (initial or mid-session):
+  ```json
+  {"type": "config", "language": "zh", "context": "<hotwords or prompt>"}
+  ```
+  The server re-arms the active ASR stream cleanly and responds with:
+  ```json
+  {"type": "config_ack", "language": "zh", "context_applied": true}
+  ```
+  Send `{"type": "config", "context": ""}` to disable any server-side language default for the session.
+
+Native batch ASR endpoints (`POST /asr` and `POST /v1/asr`) accept optional per-request `context` via multipart form field `context`, query parameter `?context=...`, or header `X-OVS-ASR-Context` (precedence: form > query > header > language-scoped server default). When `language=auto`, server-side monolingual hotword defaults are never injected.
+
 ### Protocol Specification
 1. **Client sends**: Raw binary chunks of **int16 PCM audio** (16kHz mono recommended, e.g. 100ms per frame).
 2. **Server responds**: Progressive JSON messages with intermediate partial hypotheses:
