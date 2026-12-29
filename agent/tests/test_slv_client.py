@@ -69,9 +69,9 @@ async def test_slv_client_decodes_event_sequence():
     server = await _mock_server(received, ready)
     host, port = server.sockets[0].getsockname()[:2]
 
-    client = SLVClient(f"ws://{host}:{port}", {"asr_language": "zh", "tts_language": "zh"})
+    client = SLVClient(f"ws://{host}:{port}", {"asr_language": "zh", "tts_language": "zh", "asr_context": "你好小哥, 跳个舞"})
+    client.asr_config_provider = lambda: {"asr_context": "你好小哥, 跳个舞, 抬起"}
     await client.connect()
-
     collected = []
 
     async def collect():
@@ -91,6 +91,7 @@ async def test_slv_client_decodes_event_sequence():
     assert received[0][0] == "config"
     cfg = json.loads(received[0][1])
     assert cfg["type"] == "config"
+    assert cfg["asr_context"] == "你好小哥, 跳个舞, 抬起"
     assert cfg["multi_utterance"] is True  # invariant 1 enforced
 
     types = [type(e) for e in collected]

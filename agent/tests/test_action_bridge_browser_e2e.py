@@ -6,6 +6,7 @@ browser verification against ShowroomDirectorApp + a mock external action servic
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import uuid
 from pathlib import Path
@@ -20,29 +21,9 @@ from ovs_agent.apps.showroom_director.app import ShowroomDirectorApp
 from ovs_agent.config import Config
 from ovs_agent.plugins.debug_dashboard import DebugDashboardPlugin
 from ovs_agent.state import ConvState
+from ovs_agent.slv_client import ASRFinal, CLIENT_ASR_EOS, CLIENT_TEXT, CLIENT_TTS_FLUSH
 
 _MOCK_ARM_TOKEN = "mock-action-bridge-secret-9876"
-
-
-class _FakeSLV:
-    def __init__(self) -> None:
-        self._ws = None
-        self.spoken: list[str] = []
-
-    async def speak(self, text: str, *, conversation: str = "none") -> None:
-        self.spoken.append(text)
-
-    async def send_text(self, text: str) -> None:
-        self.spoken.append(text)
-
-    async def flush_tts(self) -> None:
-        pass
-
-    async def abort(self, **kwargs: Any) -> bool:
-        return True
-
-    def is_healthy(self) -> bool:
-        return True
 
 
 class _FakeAudio:
@@ -220,7 +201,32 @@ def _start_stack(tmp_path: Path):
         async def _tts_runtime(_r: web.Request) -> web.Response:
             return web.json_response({"speaker_id": None, "model": "stub"})
 
+        tts_flushed = asyncio.Event()
+        spoken = []
+        inbound_pcm = bytearray()
+
+        async def speech_ws(req):
+            socket = web.WebSocketResponse()
+            await socket.prepare(req)
+            async for message in socket:
+                if message.type == web.WSMsgType.BINARY:
+                    inbound_pcm.extend(message.data)
+                    continue
+                frame = json.loads(message.data)
+                if frame["type"] == "config":
+                    state["speech_config"] = frame
+                elif frame["type"] == CLIENT_ASR_EOS:
+                    await socket.send_json({
+                        "type": "asr_final", "text": "你好，小哥，抬起", "session_complete": False,
+                    })
+                elif frame["type"] == CLIENT_TEXT:
+                    spoken.append(frame["text"])
+                elif frame["type"] == CLIENT_TTS_FLUSH:
+                    tts_flushed.set()
+            return socket
+
         slv_app = web.Application()
+        slv_app.router.add_get("/v2v/stream", speech_ws)
         slv_app.router.add_get("/tts/speakers", _speakers)
         slv_app.router.add_get("/admin/tts/runtime", _tts_runtime)
         slv_runner = web.AppRunner(slv_app)
@@ -231,11 +237,21 @@ def _start_stack(tmp_path: Path):
 
         # 3. ShowroomDirectorApp + DebugDashboardPlugin (Console default view)
         cfg = _make_showroom_config(tmp_path)
+        cfg.pipeline_mode = "wake_word"
+        cfg.client_vad_backend = "energy"
+        cfg.realtime_protocol_version = 1
+        cfg.metadata["wake_tone"] = {"hz": 0}
+        cfg.slv_config["asr_language"] = "en"
+        cfg.metadata["wakeword"] = {
+            "backend": "asr", "phrases": ["你好小哥", "Hey Jarvis"],
+            "state_path": str(tmp_path / "wake.json"),
+        }
         cfg.slv_url = f"ws://127.0.0.1:{slv_port}/v2v/stream"
         app = ShowroomDirectorApp(cfg)
-        app.slv = _FakeSLV()
+        assert app.slv.config["asr_language"] == "auto"
+
         app.audio = _FakeAudio()
-        app._state = ConvState.LISTENING
+        app._state = ConvState.IDLE
         await app.modes.start("showroom")
 
         dashboard = next((p for p in app.plugins if isinstance(p, DebugDashboardPlugin)), None)
@@ -247,12 +263,46 @@ def _start_stack(tmp_path: Path):
         port = dashboard._site._server.sockets[0].getsockname()[1]
         state["base_url"] = f"http://127.0.0.1:{port}"
 
+        loop = asyncio.get_running_loop()
+        state["connect"] = lambda: asyncio.run_coroutine_threadsafe(app.slv.connect(), loop)
+
+        async def voice_turn() -> list[str]:
+            app._state = ConvState.SLEEPING
+            chunk_size = 3200
+            voice = (5000).to_bytes(2, "little") * 1600
+            tail = bytes(chunk_size)
+            frames = [voice, voice, voice] + [tail] * 5
+
+            async def capture():
+                for frame in frames:
+                    yield frame
+
+            app.audio.chunk_ms = 100
+            app.audio.start_capture = capture
+            await app._mic_pump()
+            async for event in app.slv.events():
+                if isinstance(event, ASRFinal):
+                    await app._dispatch_one(event)
+                    break
+            if app._llm_turn_task is not None:
+                await app._llm_turn_task
+            await asyncio.wait_for(tts_flushed.wait(), 3)
+            assert inbound_pcm == b"".join(frames)
+            cfg = state["speech_config"]
+            assert cfg["asr_language"] == "auto"
+            hints = cfg["asr_context"].split(", ")
+            assert {"抬起", "轻拍", "你好小哥"} <= set(hints)
+            assert "x" not in hints
+            return spoken
+
+        state["voice_turn"] = lambda: asyncio.run_coroutine_threadsafe(voice_turn(), loop)
         evt = asyncio.Event()
         stop_holder["evt"] = evt
         ready.set()
         await evt.wait()
 
         await dashboard.stop()
+        await app.slv.close()
         await app.catalog_sync.stop()
         await app.showroom_service.close()
         await slv_runner.cleanup()
@@ -283,7 +333,9 @@ def _start_stack(tmp_path: Path):
     return state, _shutdown
 
 
+@pytest.mark.parametrize("input_path", ["button", "voice"])
 def test_action_bridge_full_browser_e2e(
+    input_path: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -348,21 +400,34 @@ def test_action_bridge_full_browser_e2e(
                 for action_key in ("dance", "lift", "tap"):
                     assert page.locator(f'.ab-action-card[data-action-key="{action_key}"]').is_visible()
 
-                # 3. Click `dance` card -> mock receives POST /api/trigger & stage outcome updates.
-                page.click('.ab-action-card[data-action-key="dance"]')
+                # 3. Exercise both entry points independently against a loopback catalog.
+                assert state["triggers"] == []
+                # Pair first so the handshake includes the validated dynamic catalog.
+                state["connect"]().result(timeout=5)
+                if input_path == "voice":
+                    assert state["voice_turn"]().result(timeout=5) == ["正在执行第一项。"]
+                    expected = "lift"
+                else:
+                    page.click('.ab-action-card[data-action-key="dance"]')
+                    expected = "dance"
                 page.wait_for_function(
-                    "() => (document.getElementById('outcomeTag')?.textContent || '').includes('dance')",
-                    timeout=5000,
+                    "(key) => document.getElementById('outcomeTag')?.textContent.includes(key)",
+                    arg=expected, timeout=5000,
                 )
-                assert any(t.get("action") == "dance" for t in state["triggers"])
+                assert [t["action"] for t in state["triggers"]] == [expected]
 
                 # 4. Click red stop button -> mock receives POST /api/actions/stop.
-                page.click('[data-testid="ab-stop-btn"]')
+                with page.expect_response(
+                    lambda r: r.url.endswith("/api/showroom/stop") and r.request.method == "POST"
+                ) as response:
+                    page.click('[data-testid="ab-stop-btn"]')
+                assert response.value.status == 200
+                assert response.value.json()["ok"] is True
                 page.wait_for_function(
                     "() => (document.getElementById('outcomeTag')?.textContent || '').includes('停止')",
                     timeout=5000,
                 )
-                assert len(state["stops"]) >= 1
+                assert state["stops"] == [{"path": "/api/actions/stop"}]
 
                 # 5. Toggle dark theme & EN language -> verify both apply with zero errors.
                 page.click("#btnTheme")

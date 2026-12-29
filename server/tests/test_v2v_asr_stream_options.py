@@ -57,7 +57,7 @@ def test_realtime_v2_turn_detection_carries_the_option():
             "audio": {
                 "input": {
                     "format": {"type": "audio/pcm", "rate": 16000},
-                    "transcription": {"language": "zh"},
+                    "transcription": {"language": "zh", "context": "你好小哥, 跳个舞"},
                     "turn_detection": {
                         "type": "none",
                         "vad_endpoint_silence_ms": 1500,
@@ -69,7 +69,10 @@ def test_realtime_v2_turn_detection_carries_the_option():
         },
     }
     cfg = session_update_to_legacy_config(payload)
-    assert _v2v_asr_stream_options(cfg) == {"vad_endpoint_silence_ms": 1500}
+    assert _v2v_asr_stream_options(cfg, language="auto") == {
+        "context": "你好小哥, 跳个舞",
+        "vad_endpoint_silence_ms": 1500,
+    }
 
 
 def test_realtime_v2_without_the_option_keeps_profile_value():

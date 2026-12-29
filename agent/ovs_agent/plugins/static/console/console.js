@@ -110,6 +110,7 @@ const I18N = {
     lang_en_only: "英文专用",
     lang_zh_only: "中文专用",
     lang_multilingual: "多语种（ASR 唤醒）",
+    asrConflict: "唤醒词与所选语言冲突，唤醒和指令识别已自动切换为自动检测。回复语言仍按所选设置。",
     asrLanguage: "语音识别语言",
     asrLang_auto: "自动 (Auto)",
     asrLang_zh: "中文 (ZH)",
@@ -117,7 +118,7 @@ const I18N = {
     asrLang_short_auto: "自动",
     asrLang_short_zh: "中文",
     asrLang_short_en: "English",
-    asrLangHint: "短英文口令推荐选 English，中文场景选 中文，避免短词跨语种误识。",
+    asrLangHint: "中英双语唤醒时，指令和唤醒词共用自动识别。",
     asrLangUpdated: "识别语言已切换",
     toggleTheme: "切换浅色/深色主题",
     toggleLang: "切换语言 (中 / EN)",
@@ -227,6 +228,7 @@ const I18N = {
     lang_en_only: "EN only",
     lang_zh_only: "ZH only",
     lang_multilingual: "Multilingual (ASR Wake)",
+    asrConflict: "Wake phrases conflict with the selected language. Wake and command recognition use Auto. Replies keep the selected language.",
     asrLanguage: "ASR Language",
     asrLang_auto: "Auto",
     asrLang_zh: "中文 (ZH)",
@@ -234,7 +236,7 @@ const I18N = {
     asrLang_short_auto: "Auto",
     asrLang_short_zh: "中文",
     asrLang_short_en: "English",
-    asrLangHint: "Use English for short English commands or Chinese for Chinese speech to avoid cross-language misrecognition.",
+    asrLangHint: "Bilingual wake phrases use Auto for both wake and commands.",
     asrLangUpdated: "ASR language updated",
     toggleTheme: "Toggle light/dark theme",
     toggleLang: "Switch language (中 / EN)",
@@ -701,8 +703,17 @@ function renderCapabilities(caps) {
   syncVoiceFormDirty();
 
   updateWakeLangWarning();
+  renderRecognitionStatus(caps);
   renderAsrLanguage(caps.asr_language || state.asrLanguage);
   renderEngineStatus();
+}
+
+function renderRecognitionStatus(data) {
+  if (state.caps) {
+    state.caps.asr_language_conflict = Boolean(data?.asr_language_conflict);
+    state.caps.effective_asr_language = data?.effective_asr_language;
+  }
+  if ($("asrConflict")) $("asrConflict").hidden = !data?.asr_language_conflict;
 }
 
 function renderAsrLanguage(lang) {
@@ -1162,7 +1173,10 @@ async function loadAgentSettings() {
     if ($("sleepTimeoutInput") && data?.sleep_timeout_s != null) {
       $("sleepTimeoutInput").value = String(data.sleep_timeout_s);
     }
-    if (data?.asr_language) renderAsrLanguage(data.asr_language);
+    if (data?.asr_language) {
+      renderAsrLanguage(data.asr_language);
+      renderRecognitionStatus(data);
+    }
     state.loadedVoiceSettings = {
       pipeline_mode: $("pipelineModeSelect")?.value || "always_on",
       wake_reply_text: ($("wakeReplyInput")?.value || "").trim(),
@@ -1696,7 +1710,12 @@ function bindEvents() {
       if (resp.ok && data?.ok !== false) {
         if (state.caps) state.caps.asr_language = data?.asr_language || next;
         renderAsrLanguage(data?.asr_language || next);
-        toast(t("asrLangUpdated"), "ok");
+        renderRecognitionStatus(data);
+        if (data?.slv_reconnected === false || (data?.changed?.length && data.persisted === false)) {
+          toast(data.persist_error || t("failed"), "error");
+        } else {
+          toast(t("asrLangUpdated"), "ok");
+        }
       } else {
         renderAsrLanguage(prev);
         toast(data?.error || t("failed"), "error");
@@ -1737,6 +1756,11 @@ function bindEvents() {
           toast(msg, "error");
           return;
         }
+        renderRecognitionStatus(kwData);
+        if (kwData?.persisted === false) {
+          toast(kwData.persist_error || t("failed"), "error");
+          return;
+        }
         const applied = kwData?.phrases || phrases;
         state.wakeDirty = false;
         state.loadedWakePhrases = applied.slice();
@@ -1757,6 +1781,10 @@ function bindEvents() {
       });
       const data = await readJsonSafe(resp);
       if (resp.ok && data?.ok !== false) {
+        if (data?.changed?.length && data.persisted === false) {
+          toast(data.persist_error || t("failed"), "error");
+          return;
+        }
         const savedMode = data?.pipeline_mode || body.pipeline_mode;
         renderPipelineControls(savedMode);
         state.loadedVoiceSettings = {

@@ -107,7 +107,11 @@ class DoaLockPlugin(Plugin):
         ver = self._client.read_version()
         self._firmware = ".".join(str(x) for x in ver) if ver is not None else None
         if self.agc_max_gain is not None and self.agc_max_gain > 0.0 and self._client.set_agc_max_gain(self.agc_max_gain):
-            self._applied_agc_max_gain = max(1.0, min(64.0, self.agc_max_gain))
+            readback = self._client.read_agc_max_gain()
+            if isinstance(readback, (int, float)) and math.isfinite(readback):
+                self._applied_agc_max_gain = readback
+            if self._applied_agc_max_gain != max(1.0, min(64.0, self.agc_max_gain)):
+                logger.warning("DOA AGC readback requested=%s actual=%s", self.agc_max_gain, self._applied_agc_max_gain)
         self.available = True
         self._stop_evt.clear()
         self._poll_thread = threading.Thread(target=self._poll_loop, name="xvf3800-doa-poll", daemon=True)
@@ -118,9 +122,12 @@ class DoaLockPlugin(Plugin):
     def _poll_loop(self) -> None:
         while not self._stop_evt.is_set():
             if self._client is not None:
-                sample = self._client.read_doa(now=self._clock())
-                if sample is not None:
-                    self.record_sample(sample)
+                try:
+                    sample = self._client.read_doa(now=self._clock())
+                    if sample is not None:
+                        self.record_sample(sample)
+                except (OSError, ValueError):
+                    logger.exception("DOA sample read failed")
             self._stop_evt.wait(self.poll_interval_s)
 
     def teardown(self, app=None) -> None:  # noqa: ANN001, ARG002
@@ -136,29 +143,49 @@ class DoaLockPlugin(Plugin):
                 if self._owns_client:
                     self._client = None
         self.available = False
+        with self._lock:
+            self._samples.clear()
+            self._locked_deg = None
+            self._expires_at = 0.0
+            self._applied_agc_max_gain = None
 
     async def stop(self) -> None:
         self.teardown()
         await super().stop()
 
     def record_sample(self, sample: DoaSample) -> None:
-        cutoff = sample.ts - 5.0
+        cutoff = sample.ts - max(10.0, self.wake_window_s)
         with self._lock:
             self._samples.append(sample)
             while self._samples and self._samples[0].ts < cutoff:
                 self._samples.popleft()
 
-    def lock_from_recent(self, now: float | None = None) -> float | None:
+    def lock_from_recent(self, now: float | None = None, *, speech_window: tuple[float, float] | None = None) -> float | None:
         ts = self._clock() if now is None else float(now)
-        start = ts - self.wake_window_s
+        # Timestamp the lock at acceptance, but select samples at speech time.
+        start, end = speech_window or (ts - self.wake_window_s, ts)
+        start = max(start, end - self.wake_window_s)
         with self._lock:
-            window = [s for s in self._samples if start <= s.ts <= ts]
+            # A sample at the left boundary closes the preceding PCM block.
+            window = [s for s in self._samples if start + 1e-6 < s.ts <= end]
             if not window:
+                self._locked_deg, self._expires_at = None, 0.0
+                logger.info("DOA lock skipped: no samples window=%.3f..%.3f", start, end)
                 return None
             speech = [s for s in window if s.speech_detected]
             chosen = speech if speech else window
             deg = circular_mean_deg([s.azimuth_deg for s in chosen], [s.energy for s in chosen] if speech else None)
+            # Energy telemetry can be zero even during confirmed PCM speech.
+            # Opposing clusters have no meaningful mean direction.
+            coherence = sum(math.cos(math.radians(s.azimuth_deg - deg)) for s in chosen) / len(chosen)
+            if coherence < 0.7:
+                self._locked_deg, self._expires_at = None, 0.0
+                logger.info("DOA lock skipped: ambiguous samples=%d coherence=%.2f", len(chosen), coherence)
+                return None
             self._locked_deg, self._expires_at = deg, ts + self.lock_duration_s
+            logger.info("DOA locked deg=%.1f source=%s samples=%d lag_s=%.3f duration_s=%.1f",
+                        deg, "energy" if speech else "vad" if speech_window else "recent",
+                        len(chosen), ts - end, self.lock_duration_s)
             return deg
 
     def renew_lock(self, now: float | None = None) -> None:
@@ -184,7 +211,7 @@ class DoaLockPlugin(Plugin):
                 self._locked_deg, self._expires_at = None, 0.0
                 return (True, {"reason": "expired"})
             latest = self._samples[-1] if self._samples else None
-            if latest is None or (ts - latest.ts) > self.stale_sample_s:
+            if latest is None or not 0 <= ts - latest.ts <= self.stale_sample_s:
                 return (True, {"reason": "stale"})
             diff = angular_distance_deg(latest.azimuth_deg, self._locked_deg)
             return (diff <= self.tolerance_deg, {"cur_deg": round(latest.azimuth_deg, 1), "locked_deg": round(self._locked_deg, 1), "diff_deg": round(diff, 1), "tolerance_deg": self.tolerance_deg})
@@ -197,6 +224,7 @@ class DoaLockPlugin(Plugin):
             return {
                 "enabled": self.enabled, "available": self.available, "device": self._device_label,
                 "firmware": self._firmware, "agc_max_gain": self._applied_agc_max_gain,
+                "sample_age_s": round(ts - latest.ts, 3) if latest is not None else None,
                 "locked": locked, "locked_deg": round(self._locked_deg, 1) if locked and self._locked_deg is not None else None,
                 "current_deg": round(latest.azimuth_deg, 1) if latest is not None else None,
                 "speech_detected": bool(latest.speech_detected) if latest is not None else False,

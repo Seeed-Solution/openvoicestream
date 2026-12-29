@@ -242,6 +242,7 @@ class SLVClient:
     ) -> None:
         self.url = url
         self.config = dict(config)
+        self.asr_config_provider: Callable[[], dict[str, str]] | None = None
         if protocol_version not in (1, 2):
             raise ValueError("protocol_version must be 1 or 2")
         self.protocol_version = protocol_version
@@ -341,6 +342,8 @@ class SLVClient:
         }
         if asr_language:
             audio_input["transcription"] = {"language": asr_language}
+        if cfg.get("asr_context") is not None:
+            audio_input.setdefault("transcription", {})["context"] = cfg["asr_context"]
         audio_output: dict[str, Any] = {
             "format": {
                 "type": "audio/pcm",
@@ -676,6 +679,8 @@ class SLVClient:
         """
         attempts = list(self._RECONNECT_BACKOFFS) + [None]
         for attempt_idx, backoff in enumerate(attempts):
+            if self.asr_config_provider is not None:
+                self.config.update(self.asr_config_provider())
             self._reader_done.clear()
             self._tts_sample_rate = None
             connect_kwargs = {"max_size": None}

@@ -776,6 +776,14 @@ class BaseApp:
         src = self._asr_wake_source()
         if src is not None:
             src.reset_sleep_vad_state()
+            self._vad_state = "idle"
+            self._vad_speech_ms = 0
+            self._vad_silence_ms = 0
+            self._vad_onset_peak_rms = 0.0
+            self._vad_eos_sent = False
+            self._vad_echo_segment = False
+            if getattr(self, "_client_vad", None) is not None:
+                self._client_vad.reset()
 
     async def wake(self, source: str = "external") -> None:
         """Transition SLEEPING → IDLE and (re-)arm the sleep timer.
@@ -894,9 +902,13 @@ class BaseApp:
         except Exception:  # pragma: no cover - defensive
             pass
         self._set_state(ConvState.IDLE)
-        self._reset_asr_wake()
+        src = self._asr_wake_source()
         if (doa := self._doa_lock()) is not None:
-            doa.lock_from_recent()
+            if src is not None and source == src.name:
+                doa.lock_from_recent(speech_window=src.speech_window)
+            else:
+                doa.lock_from_recent()
+        self._reset_asr_wake()
         self._reset_sleep_timer()
         self._arm_wake_command_timeout()
         self._play_wake_tone()
@@ -995,6 +1007,7 @@ class BaseApp:
             drain_task.cancel()
         self._first_tts_seen = False
         self._set_state(ConvState.SLEEPING)
+        self._accept_wake_followup = False
         self._reset_asr_wake()
         if (doa := self._doa_lock()) is not None:
             doa.unlock()
@@ -1949,6 +1962,9 @@ class BaseApp:
             # only buffers idle chunks and replays them once at onset, which
             # is exactly the prior inline `deque` behaviour.
             preroll = PrerollRing(preroll_max)
+            sleep_roll = PrerollRing(preroll_max)
+
+            was_sleeping = False
             import numpy as _np
             # Rate-limit on_mic_rms broadcast: 10Hz is overkill for a
             # dashboard sparkline, and awaiting every plugin every 100ms
@@ -1963,6 +1979,11 @@ class BaseApp:
             # tunes these in its agent.yaml for its specific mic / acoustics.
             gate_enabled = _parse_bool_flag(getattr(self.config, "energy_gate_enabled", False))
             gate_open = float(getattr(self.config, "energy_gate_open_rms", 0.08))
+            if (src := self._asr_wake_source()) is not None:
+                logger.info(
+                    "PCM onset thresholds wake_rms=%.4f command_rms=%.4f gate=%s",
+                    src.min_rms, gate_open, gate_enabled,
+                )
             gate_close = float(getattr(self.config, "energy_gate_close_rms", 0.05))
             gate_hangover_ms = float(getattr(self.config, "energy_gate_hangover_ms", 250.0))
             makeup_gain = float(getattr(self.config, "mic_makeup_gain", 1.0))
@@ -1994,7 +2015,23 @@ class BaseApp:
                     gate_enabled, gate_open, gate_close, gate_hangover_ms,
                     makeup_gain, drive_eos, gate_eos_delay_ms, drop_while_speaking,
                 )
-            async for chunk in self.audio.start_capture():
+            # A follow-up may begin during ASR inference. Only replay PCM after
+            # an accepted phrase-only wake. Keep all normal echo and onset gates.
+            followup = PrerollRing(max(1, 1200 // max(chunk_ms, 1)))
+
+            async def capture_with_followup():
+                async for frame in self.audio.start_capture():
+                    if getattr(self, "_state", ConvState.IDLE) != ConvState.SLEEPING:
+                        if getattr(self, "_accept_wake_followup", False) and self._state == ConvState.IDLE:
+                            self._accept_wake_followup = False
+                            for buffered in followup.drain():
+                                if self._state not in (ConvState.IDLE, ConvState.LISTENING):
+                                    break
+                                yield buffered
+                        followup.clear()
+                    yield frame
+
+            async for chunk in capture_with_followup():
                 self._last_mic_chunk_ts = time.monotonic()
                 # pipeline_mode gating: drop audio entirely while SLEEPING.
                 # WS stays connected so wake-time reconnect cost is zero.
@@ -2003,7 +2040,12 @@ class BaseApp:
                 # echo, and forwarding it opens a server-VAD segment that never
                 # cleanly ends → wedges the continuous-dialogue loop.
                 _st = getattr(self, "_state", ConvState.IDLE)
-                if _st == ConvState.SLEEPING:
+                sleeping = _st == ConvState.SLEEPING
+                if sleeping != was_sleeping:
+                    preroll.clear()
+                    sleep_roll.clear()
+                    was_sleeping = sleeping
+                if sleeping:
                     asr_wake = self._asr_wake_source()
                     is_reconn = getattr(self.slv, "is_reconnecting", None)
                     if asr_wake is not None and self._client_vad is not None and not (callable(is_reconn) and is_reconn()):
@@ -2011,24 +2053,50 @@ class BaseApp:
                         _rms = float(_np.sqrt(_np.mean((_arr.astype(_np.float32) / 32768.0) ** 2))) if _arr.size else 0.0
                         _act = asr_wake.process_sleep_chunk(chunk, chunk_ms=chunk_ms, is_speech=self._client_vad.is_speech(chunk), rms=_rms)
                         if _act == "idle":
-                            preroll.append(chunk)
+                            followup.clear()
+                            sleep_roll.append(chunk)
+                        elif _act == "waiting":
+                            followup.append(chunk)
+                        elif _act == "timeout":
+                            followup.clear()
+                            sleep_roll.clear()
+                            self._reset_asr_wake()
+                            try:
+                                await self.slv.reconnect()
+                            except Exception:
+                                logger.exception("sleep ASR timeout reconnect failed")
                         elif _act == "abort_quiet":
-                            preroll.clear()
+                            # Keep the last weak consonant at a rejected boundary.
+                            sleep_roll.clear()
+                            sleep_roll.append(chunk)
                         elif _act == "start":
+                            followup.clear()
                             if (not self.slv.is_healthy()) or self.slv.seconds_since_activity() > 30.0:
                                 try:
                                     await self.slv.reconnect()
+                                    if self._state != ConvState.SLEEPING:
+                                        sleep_roll.clear()
+                                        continue
                                 except Exception:
-                                    asr_wake.reset_sleep_vad_state(); preroll.clear(); continue
-                            for _buf in preroll.drain():
+                                    logger.exception("sleep ASR onset reconnect failed")
+                                    self._reset_asr_wake()
+                                    sleep_roll.clear()
+                                    continue
+                            for _buf in sleep_roll.drain():
                                 await self._send_audio_nonblocking(_buf)
                             await self._send_audio_nonblocking(chunk)
                         elif _act in ("stream", "eos"):
                             await self._send_audio_nonblocking(chunk)
                             if _act == "eos":
+                                followup.clear()
+                                self._accept_wake_followup = False
                                 await self.slv.asr_eos()
                         continue
-                    preroll.clear(); _reset_energy_gate(_st.value); continue
+                    sleep_roll.clear()
+                    followup.clear()
+                    self._reset_asr_wake()
+                    _reset_energy_gate(_st.value)
+                    continue
                 if drop_while_speaking and _st in (ConvState.SPEAKING, ConvState.THINKING):
                     # Also clear pre-roll so we don't leak pre-sleep / TTS-echo
                     # audio into the next user utterance.
@@ -2209,6 +2277,7 @@ class BaseApp:
 
                 # Update VAD first; it may transition idle→speech this chunk.
                 try:
+                    self._vad_onset_rejected = False
                     doa = self._doa_lock()
                     allow_fn = doa.allows_onset if doa is not None else None
                     if gate_enabled and gate_open > 0.0:
@@ -2218,6 +2287,9 @@ class BaseApp:
                 except Exception:
                     logger.exception("client VAD update failed")
 
+                if getattr(self, "_vad_onset_rejected", False):
+                    preroll.clear()
+                    continue
                 if self._vad_state == "speech":
                     # Drain the pre-roll buffer at speech onset (no-op on
                     # subsequent chunks once drained), then stream this chunk
@@ -3274,12 +3346,18 @@ class BaseApp:
                     self._vad_onset_peak_rms = max(float(getattr(self, "_vad_onset_peak_rms", 0.0)), float(rms))
                 if self._vad_speech_ms >= self.config.client_vad_speech_min_ms:
                     if onset_gated and float(getattr(self, "_vad_onset_peak_rms", 0.0)) < float(min_onset_rms):
+                        logger.info("VAD rejected quiet onset peak_rms=%.4f open_rms=%.4f",
+                                    self._vad_onset_peak_rms, min_onset_rms)
+                        self._vad_onset_rejected = True
                         self._vad_speech_ms = 0
                         self._vad_onset_peak_rms = 0.0
                         return
                     if callable(allow_onset_fn):
                         allowed, info = allow_onset_fn()
+                        if allowed and "reason" in info:
+                            logger.info("DOA onset allowed: %s", info)
                         if not allowed:
+                            self._vad_onset_rejected = True
                             self._vad_speech_ms = 0
                             self._vad_onset_peak_rms = 0.0
                             now_t = time.monotonic()
@@ -3592,14 +3670,21 @@ class BaseApp:
                         logger.exception("SLV reconnect failed (sleeping)")
                 asr_wake = self._asr_wake_source()
                 if asr_wake is not None:
-                    matched, rem = await asr_wake.handle_sleep_asr_final("" if evt.duplicate_of_streamed else (evt.text or ""))
-                    if matched:
-                        if getattr(self, "_client_vad", None) is not None: self._client_vad.reset()
+                    matched, rem = await asr_wake.handle_sleep_asr_final(
+                        "" if evt.duplicate_of_streamed else (evt.text or "")
+                    )
+                    if not matched:
+                        self._reset_asr_wake()
+                    else:
+                        self._accept_wake_followup = not rem
                         await self.wake(source=asr_wake.name)
                         if rem and getattr(self, "_state", ConvState.IDLE) != ConvState.SLEEPING and not _is_low_signal_text(rem):
                             self._set_state(ConvState.THINKING)
-                            try: await self.on_user_utterance(rem)
-                            except Exception: logger.exception("one-shot wake command failed"); self._set_state(ConvState.IDLE)
+                            try:
+                                await self.on_user_utterance(rem)
+                            except Exception:
+                                logger.exception("one-shot wake command failed")
+                                self._set_state(ConvState.IDLE)
                 return
             # TTS frames during SLEEPING shouldn't normally arrive (we
             # aborted on sleep), but if they do, ignore — playback is

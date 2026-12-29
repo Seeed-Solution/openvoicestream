@@ -622,7 +622,10 @@ function createInstance(ctx) {
     }
   }
 
+  let statusGeneration = 0;
+
   async function refreshStatus({ silent = true } = {}) {
+    const generation = ++statusGeneration;
     if (destroyed) return false;
     try {
       const resp = await ctx.apiFetch(`${apiBase}/status`, { cache: "no-store" });
@@ -634,6 +637,7 @@ function createInstance(ctx) {
       if (!resp.ok) return false;
       const data = await readJson(resp);
       if (!data || !data.ok) return false;
+      if (destroyed || generation !== statusGeneration) return false;
       status = data;
       projectOutcomeFromStatus(data);
       renderAll();
@@ -665,6 +669,9 @@ function createInstance(ctx) {
       if (resp.ok && data.ok) {
         activeRunningAction = null;
         ctx.toast(t.stopSent, "ok");
+        // Consume the last action snapshot before publishing the stop result.
+        // A slow button refresh must not replace the stop with stale success.
+        await refreshStatus({ silent: true });
         ctx.setStageOutcome({
           kind: "idle",
           tag: t.stageTagStop,
@@ -674,7 +681,6 @@ function createInstance(ctx) {
       } else {
         ctx.toast(t.stopFailed, "error");
       }
-      await refreshStatus({ silent: true });
     } catch {
       ctx.toast(t.stopError, "error");
     } finally {

@@ -16,6 +16,7 @@ import asyncio
 import json
 import logging
 import math
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -395,6 +396,12 @@ class ShowroomDirectorApp(MultiModeApp):
                 pass
             else:
                 self.catalog_sync.start()
+
+    def asr_command_phrases(self) -> Iterator[str]:
+        """Bias the current validated catalog and stop phrases on each connection."""
+        yield from self.showroom_config.stop_phrases
+        for action in self.catalog_sync.current().actions.values():
+            yield from action.phrases
 
     @property
     def showroom_router(self) -> Any:

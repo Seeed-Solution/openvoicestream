@@ -567,6 +567,13 @@ async def test_dashboard_passwordless_default_cross_origin_guard_and_optional_ap
                 async with http.request(method, f"{base}{path}", **req_kwargs) as r:
                     assert r.status == 403, f"cross-origin {method} {path} expected 403 got {r.status}"
 
+            async with http.post(
+                f"{base}/api/agent/settings",
+                headers={"Origin": base.replace("http://", "https://")},
+                json={"sleep_timeout_s": 60},
+            ) as r:
+                assert r.status == 403
+
             # Origin: null (sandboxed iframe / file://) on write request -> 403
             async with http.post(
                 f"{base}/api/agent/settings",

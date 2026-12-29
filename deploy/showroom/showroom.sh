@@ -445,7 +445,7 @@ cmd_setup() {
   prev_umask="$(umask)"
   umask 077
   if ! has_env_key "${env_file}" "OVS_CONTROL_API_KEY"; then
-    append_env_kv "${env_file}" "OVS_CONTROL_API_KEY" "$(generate_secret "ctl_")"
+    append_env_kv "${env_file}" "OVS_CONTROL_API_KEY" ""
     added+=("OVS_CONTROL_API_KEY")
   fi
 

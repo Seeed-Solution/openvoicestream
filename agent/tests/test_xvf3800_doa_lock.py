@@ -87,7 +87,7 @@ def test_xvf3800_client_version_doa_retry_fallback_and_agc():
             rad = math.radians(90.0)
             return bytes([0]) + struct.pack("<4f", 0.0, 0.0, 0.0, rad)
         if (w_index, cmdid) == (33, 80):
-            return bytes([0]) + struct.pack("<4f", 0.0, 0.0, 0.0, 0.42)
+            return bytes([0]) + struct.pack("<4f", 0.0, 0.0, 0.0, 0.0 if state.get("zero_energy") else 0.42)
         if (w_index, cmdid) == (20, 18):
             return bytes([0]) + struct.pack("<HH", 215, 1)
         if (w_index, cmdid) == (17, 11):
@@ -108,6 +108,10 @@ def test_xvf3800_client_version_doa_retry_fallback_and_agc():
     assert sample.source == "aec_azimuth"
 
     # Falls back to Seeed DOA_VALUE when AEC_AZIMUTH fails.
+    state["zero_energy"] = True
+    silent = client.read_doa(now=1.1)
+    assert silent is not None and silent.energy == 0
+    assert not silent.speech_detected and silent.azimuth_deg == pytest.approx(90.0)
     state["use_fallback"] = True
     fb = client.read_doa(now=2.0)
     assert fb is not None
@@ -138,6 +142,7 @@ def test_doa_lock_plugin_lifecycle_and_fail_open(monkeypatch):
         read_version=MagicMock(return_value=(2, 1, 2)),
         read_doa=MagicMock(return_value=None),
         set_agc_max_gain=MagicMock(return_value=True),
+        read_agc_max_gain=MagicMock(return_value=8.0),
         restore_agc_max_gain=MagicMock(),
         close=MagicMock(),
     )
@@ -154,6 +159,8 @@ def test_doa_lock_plugin_lifecycle_and_fail_open(monkeypatch):
     assert plugin.setup() is True
     try:
         fake_client.set_agc_max_gain.assert_called_once_with(8.0)
+        fake_client.read_agc_max_gain.assert_called_once()
+        assert plugin.status()["agc_max_gain"] == 8.0
         plugin.record_sample(DoaSample(ts=9.0, azimuth_deg=180.0, speech_detected=False, energy=0.0))
         plugin.record_sample(DoaSample(ts=9.5, azimuth_deg=355.0, speech_detected=True, energy=1.0))
         plugin.record_sample(DoaSample(ts=9.8, azimuth_deg=5.0, speech_detected=True, energy=1.0))
@@ -264,3 +271,20 @@ async def test_base_app_doa_lock_gates_onset_and_max_speech_caps_utterance():
     app.send_asr_eos_once.assert_awaited_once()
     assert app._vad_state == "idle"
     assert app._state == ConvState.THINKING
+
+def test_zero_energy_ambiguous_window_and_expiry(caplog):
+    caplog.set_level("INFO")
+    clock = FakeClock(14.0)
+    plugin = DoaLockPlugin(None, clock=clock)
+    plugin.available = True
+    plugin.record_sample(DoaSample(10.0, 10, False))
+    plugin.record_sample(DoaSample(10.1, 190, False))
+    plugin.record_sample(DoaSample(13.9, 60, False))
+    assert plugin.lock_from_recent(speech_window=(9.9, 10.2)) is None
+    assert "ambiguous" in caplog.text
+    assert plugin.lock_from_recent(speech_window=(11, 12)) is None
+    assert "no samples" in caplog.text
+    assert plugin.lock_from_recent(speech_window=(9.9, 10.0)) == pytest.approx(10)
+    assert plugin.allows_onset()[0] is False
+    clock.advance(15)
+    assert plugin.allows_onset() == (True, {"reason": "expired"})

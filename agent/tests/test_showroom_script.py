@@ -137,10 +137,11 @@ def test_setup_reachy_defaults_no_reachy_warns_and_preserves_existing(tmp_path: 
     assert data["AUDIO_OUTPUT_DEVICE"] == '"Reachy Mini Audio"'
     assert data["REBOT_TRIGGER_TOKEN"] == "trg_secret_from_arm_123456"
     combined = res.stdout + res.stderr
-    assert data["OVS_CONTROL_API_KEY"] not in combined
+    assert data["OVS_CONTROL_API_KEY"] == ""
     assert data["REBOT_TRIGGER_TOKEN"] not in combined
 
     # Re-run setup must not overwrite existing values and keeps chmod 600.
+    j_env.write_text(j_env.read_text().replace("OVS_CONTROL_API_KEY=", "OVS_CONTROL_API_KEY=operator-key"))
     j_env.chmod(0o644)
     res2 = subprocess.run(
         [str(SCRIPT), "setup", "--env-file", str(j_env), "--no-reachy", "--non-interactive"],
@@ -149,9 +150,11 @@ def test_setup_reachy_defaults_no_reachy_warns_and_preserves_existing(tmp_path: 
         env=env_j,
         check=False,
     )
+    assert _parse_env(j_env)["OVS_CONTROL_API_KEY"] == "operator-key"
+    assert "operator-key" not in res2.stdout + res2.stderr
     assert res2.returncode == 0, res2.stderr
     assert stat.S_IMODE(j_env.stat().st_mode) == 0o600
-    assert _parse_env(j_env) == data
+    assert _parse_env(j_env) == {**data, "OVS_CONTROL_API_KEY": "operator-key"}
 
     # --no-reachy keeps auto and emits an explicit warning to pin device names.
     a_env = fx["spaced"] / "mode_a.env"

@@ -1840,3 +1840,70 @@ async def test_trigger_with_empty_start_skips_tts(
             assert app.showroom_service.last_arm_result["spoken_text"] == ""
         finally:
             await app.showroom_service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text, count", [
+    ("你好，小哥！跳个舞", 1),
+    ("不要说你好小哥跳个舞", 0),
+    ("Don't say Hey Jarvis dance", 0),
+    ("Who is it?", 0),
+    ("你好小哥", 0),
+])
+async def test_sleeping_voice_to_showroom_route_and_spoken_reply(monkeypatch, tmp_path, text, count):
+    from ovs_agent.vad import EnergyVAD
+    import numpy as np
+
+    monkeypatch.setenv("REBOT_TRIGGER_TOKEN", TEST_TOKEN)
+    async with FakeArmServer() as arm:
+        cfg = _make_app_config(arm.base_url)
+        cfg.pipeline_mode = "wake_word"
+        cfg.client_vad_backend = "energy"
+        cfg.slv_config["asr_language"] = "en"
+        cfg.metadata["wakeword"] = {
+            "backend": "asr",
+            "phrases": ["你好小哥", "Hey Jarvis"],
+            "state_path": str(tmp_path / "wake.json"), "min_rms": 0.055,
+        }
+        app = ShowroomDirectorApp(cfg)
+        src = app._asr_wake_source()
+        assert src.status()["available"]
+        assert app.slv.config["asr_language"] == "auto"
+        assert "跳个舞" in app.slv.config["asr_context"]
+        assert "你好小哥" in app.slv.config["asr_context"]
+        app.slv = FakeSLV()
+        app.slv.is_healthy = lambda: True
+        app.slv.seconds_since_activity = lambda: 0
+        app.audio = FakeAudio()
+        await app.modes.start("showroom")
+        try:
+            app._state = ConvState.SLEEPING
+            vad = EnergyVAD()
+            for value, duration, expected in [(4000, 200, "start"), (0, 500, "eos")]:
+                pcm = np.full(16 * duration, value, dtype=np.int16).tobytes()
+                assert src.process_sleep_chunk(
+                    pcm, chunk_ms=duration, is_speech=vad.is_speech(pcm), rms=value / 32768
+                ) == expected
+            await app._dispatch_one(ASRFinal(text=text, session_complete=False))
+            if app._llm_turn_task is not None:
+                await app._llm_turn_task
+            assert [item["action"] for item in arm.triggers] == ["dance"] * count
+            if count:
+                assert app.slv.spoken == ["好，看我跳。"]
+            elif text == src.phrases[0]:
+                assert app._state == ConvState.IDLE
+                assert arm.triggers == []
+                app._state = ConvState.LISTENING
+                app._eos_sent_this_turn = True
+                await app._dispatch_one(ASRFinal(text="Who is it?", session_complete=False))
+                if app._llm_turn_task is not None:
+                    await app._llm_turn_task
+                assert arm.triggers == []
+                assert app.showroom_service.last_asr["text"] == "Who is it?"
+                assert app.slv.spoken == ["To see a demo, try one of the phrases on the sign."]
+                assert app.showroom_service.last_route["kind"] == "UNKNOWN"
+            else:
+                assert app._state == ConvState.SLEEPING
+                assert app.slv.spoken == []
+        finally:
+            await app.showroom_service.close()

@@ -74,6 +74,8 @@ cp deploy/showroom/.env.example deploy/showroom/.env
 - **语言配置（默认英文为主、中英自动识别）**：
   - `LANGUAGE=en`：仅用于 `speech` 前置的 `profile-init` 解析语音 profile（在 J4012 上 `en` 与 `zh` 均映射到 `jetson-edgellm-v091-matcha`，即 Qwen3-ASR + `matcha-icefall-zh-en`；注意 `orin_nx_v091` 英文状态仍为 `untested`，无真机英文 WER 数据）。
   - `ASR_LANGUAGE=auto`、`TTS_LANGUAGE=auto`：`ASR_LANGUAGE` 支持 `auto` / `en` / `zh`（短英文口令场景推荐 `en`，纯中文展厅推荐 `zh`，混合场景保留 `auto`）。
+    - **双语唤醒**。识别与唤醒复用一个连接。英文锁遇中文唤醒词、中文锁遇英文唤醒词时，两阶段都用 `auto`，固定回复语言沿用选择。控制台展示冲突提示，能力接口的 `effective_asr_language` 表示生效的识别配置。按会话发送唤醒词、停止词及当前有效动作短语，目录变化在下次建连生效。旧服务端可能忽略提示。
+    - **排查漏唤醒**。检查 `sleep VAD eos` 的时长、尾静音和归一化 PCM 峰值，再看 `sleep ASR final`、`DOA locked` 或 `DOA lock skipped`。日志包含最长 256 字符的休眠转写。零能量时只用语音窗口内的方向，方向分散时放行并记录。硬件自动增益上限和 PCM RMS 分属设备与客户端，调参应以现场录音和读回值为准。方向检查作用于每次新起振，同方向声音仍可能进入。
     - **部署期配置**：执行 `deploy/showroom/showroom.sh setup --asr-language <auto|en|zh>` 写入 `.env`（未传时保留已有值或默认 `auto`）。
     - **运行期切换**：在 `/console`「设置 → 语音与唤醒」通过 `auto / en / zh` 3 档分段按钮实时切换（触发 `SLV` 重连生效），变更自动持久化到 `/var/lib/ovs-agent/agent_settings.json`（只读配置目录下跳过 YAML 写回且不报 `CRITICAL`），重启后优先生效。
     - 若现场固定 `ASR_LANGUAGE`，建议 `TTS_LANGUAGE` 保持 `auto`，否则中文开场白会用英文前端合成。
