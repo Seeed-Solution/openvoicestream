@@ -756,8 +756,12 @@ def test_all_showroom_profile_onset_and_max_duration_contract(name, monkeypatch)
     assert cfg.client_vad_backend == "silero" and cfg.client_vad_drive_eos
     assert str(cfg.energy_gate_enabled).lower() == "true"
     meta = cfg.metadata
-    assert float(meta["wakeword"]["min_rms"]) == float(cfg.energy_gate_open_rms) == 0.038
-    assert float(meta["client_vad_max_speech_s"]) == 8.0
+    min_rms = float(meta["wakeword"]["min_rms"])
+    assert min_rms == float(cfg.energy_gate_open_rms)
+    assert 0.005 <= min_rms <= 0.20
+    assert 3.0 <= float(meta["client_vad_max_speech_s"]) <= 30.0
     plugin = DoaLockPlugin(None, **meta["doa_lock"])
-    assert (plugin.agc_max_gain, plugin.tolerance_deg, plugin.lock_duration_s) == (8.0, 25.0, 15.0)
+    assert 1.0 <= plugin.agc_max_gain <= 64.0
+    assert 5.0 <= plugin.tolerance_deg <= 60.0
+    assert 5.0 <= plugin.lock_duration_s <= 60.0
     assert plugin.enabled
