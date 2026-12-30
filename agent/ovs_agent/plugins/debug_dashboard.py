@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 from ..config import DEFAULT_EXIT_WORDS
 from ..plugin import Plugin
 from ..state import ConvState
+from .acoustic_profile import register_acoustic_profile_routes, restore_acoustic_profile
 from .console_host import ConsoleHost
 from .mcp_manager import (
     ConfigPersistenceError,
@@ -391,6 +392,10 @@ class DebugDashboardPlugin(Plugin):
             )
         except Exception:
             logger.debug("load_agent_settings_overrides skipped", exc_info=True)
+        try:
+            restore_acoustic_profile(self.app)
+        except Exception:
+            logger.debug("restore_acoustic_profile skipped", exc_info=True)
 
         return True
 
@@ -475,7 +480,7 @@ class DebugDashboardPlugin(Plugin):
             else:
                 protected = (
                     request.path.startswith("/api/control/")
-                    or (request.method != "GET" and request.path == "/api/audio/output")
+                    or (request.method != "GET" and request.path in ("/api/audio/output", "/api/audio/acoustic-profile"))
                     or any(request.path.startswith(prefix) for prefix in extra_prefixes)
                 )
             if protected:
@@ -493,6 +498,7 @@ class DebugDashboardPlugin(Plugin):
         if callable(hook):
             hook(web_app, self)
         self.console.mount(web_app)
+        register_acoustic_profile_routes(web_app, self)
         web_app.router.add_get("/ws", self._handle_ws)
 
         # MCP configuration and sandbox endpoints
