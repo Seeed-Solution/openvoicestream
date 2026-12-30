@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
@@ -32,6 +33,8 @@ class RuntimeKwsSource(WakeSource):
         model_config: dict[str, Any] | None = None,
         compiler_config: dict[str, Any] | None = None,
         cooldown_s: float = 2.0,
+        stream_rotate_s: float | None = None,
+        stream_warmup_s: float | None = None,
         backend=None,
         compiler=None,
     ) -> None:
@@ -40,6 +43,14 @@ class RuntimeKwsSource(WakeSource):
         compiler_config = dict(compiler_config or {})
         self._phrases = tuple(phrases)
         self._cooldown_s = float(cooldown_s)
+        self._model_config = model_config
+        raw_rotate = model_config.get("stream_rotate_s", 12.0) if stream_rotate_s is None else stream_rotate_s
+        raw_warmup = model_config.get("stream_warmup_s", 3.0) if stream_warmup_s is None else stream_warmup_s
+        self._stream_rotate_s = float(raw_rotate)
+        if self._stream_rotate_s > 0.0:
+            self._stream_warmup_s = max(0.0, min(float(raw_warmup), self._stream_rotate_s / 2.0))
+        else:
+            self._stream_warmup_s = 0.0
         self._backend = backend or SherpaKwsBackend(model_config)
         self._compiler = compiler or PhraseCompiler(
             tokens=str(compiler_config.get("tokens") or model_config.get("tokens") or ""),
@@ -49,7 +60,12 @@ class RuntimeKwsSource(WakeSource):
             tokens_type=str(compiler_config.get("tokens_type") or "phone+ppinyin"),
             timeout_s=float(compiler_config.get("timeout_s", 10.0)),
         )
+        self._compiled = None
         self._stream = None
+        self._active_stream = None
+        self._warm_stream = None
+        self._stream_samples: int = 0
+        self._warm_samples: int = 0
         self._supervisor_task: asyncio.Task | None = None
         self._run_task: asyncio.Task | None = None
         self._stopped = False
@@ -65,12 +81,29 @@ class RuntimeKwsSource(WakeSource):
         return self._last_chunk_ts
 
     def status(self) -> dict[str, Any]:
+        backend_cfg = getattr(self._backend, "config", None) or {}
+        encoder = str(self._model_config.get("encoder") or backend_cfg.get("encoder") or "")
+        tokens = str(getattr(self._compiler, "tokens", "") or self._model_config.get("tokens") or "")
+        model_raw = encoder or tokens
+        model_name = Path(model_raw).parent.name if model_raw else ""
+        tokens_type = str(getattr(self._compiler, "tokens_type", "") or "")
+        lexicon = str(getattr(self._compiler, "lexicon", "") or "")
+        tt_lower = tokens_type.lower()
+        if "bpe" in tt_lower:
+            language_profile = "en_only"
+        elif "ppinyin" in tt_lower and bool(lexicon.strip()):
+            language_profile = "zh_en_zh_primary"
+        else:
+            language_profile = "zh_only"
         return {
             "available": self._stream is not None,
             "running": bool(self._run_task and not self._run_task.done()),
             "phrases": list(self._phrases),
             "last_audio_chunk_ts": self._last_chunk_ts,
             "last_wake_ts": self._last_wake_ts or None,
+            "model_name": model_name,
+            "tokens_type": tokens_type,
+            "language_profile": language_profile,
         }
 
     async def validate_phrases(self, phrases: Sequence[str]) -> tuple[str, ...]:
@@ -82,6 +115,15 @@ class RuntimeKwsSource(WakeSource):
         if task is not None and not task.done():
             task.cancel()
 
+    def _publish_stream(self, compiled, stream) -> None:
+        self._compiled = compiled
+        self._stream = stream
+        self._active_stream = stream
+        self._phrases = compiled.phrases
+        self._warm_stream = None
+        self._stream_samples = 0
+        self._warm_samples = 0
+
     def setup(self) -> bool:
         try:
             compiled = self._compiler.compile(self._phrases)
@@ -91,8 +133,7 @@ class RuntimeKwsSource(WakeSource):
         except Exception:
             logger.exception("runtime KWS setup failed; wake source disabled")
             return False
-        self._phrases = compiled.phrases
-        self._stream = stream
+        self._publish_stream(compiled, stream)
         logger.info("RuntimeKwsSource ready: %d phrase(s)", len(self._phrases))
         return True
 
@@ -112,8 +153,7 @@ class RuntimeKwsSource(WakeSource):
             # safety for the shared native KeywordSpotter instance.
             stream = self._backend.create_stream(compiled)
             old_phrases = set(self._phrases)
-            self._stream = stream
-            self._phrases = compiled.phrases
+            self._publish_stream(compiled, stream)
             if hasattr(self.app, "config"):
                 existing = [
                     phrase
@@ -168,6 +208,70 @@ class RuntimeKwsSource(WakeSource):
             if time.monotonic() - started > 30.0:
                 backoff = 0.5
 
+    def _process_samples(self, samples: np.ndarray, sr: int) -> str | None:
+        """Run one chunk through primary/warmup KWS streams and manage rotation."""
+        stream = self._stream
+        if stream is None or samples.size == 0:
+            return None
+        if stream is not self._active_stream or self._compiled is None:
+            self._warm_stream = None
+            self._warm_samples = 0
+            if stream is not self._active_stream:
+                self._stream_samples = 0
+                self._active_stream = stream
+
+        n = int(samples.size)
+        rotate_samples = int(round(self._stream_rotate_s * sr)) if self._stream_rotate_s > 0.0 else 0
+        warmup_samples = int(round(self._stream_warmup_s * sr)) if rotate_samples > 0 else 0
+
+        kw1 = self._backend.detect(stream, samples, sr)
+        self._stream_samples += n
+        kw2 = None
+
+        if rotate_samples > 0 and self._compiled is not None and self._stream is stream:
+            if (
+                self._warm_stream is None
+                and self._stream_samples >= max(1, rotate_samples - warmup_samples)
+            ):
+                try:
+                    self._warm_stream = self._backend.create_stream(self._compiled)
+                    self._warm_samples = 0
+                except Exception:
+                    logger.warning(
+                        "runtime KWS warmup stream creation failed; continuing on primary",
+                        exc_info=True,
+                    )
+            if self._warm_stream is not None:
+                kw2 = self._backend.detect(self._warm_stream, samples, sr)
+                self._warm_samples += n
+
+        keyword = kw1 or kw2
+        if keyword:
+            warm = self._warm_stream
+            self._warm_stream = None
+            self._warm_samples = 0
+            self._stream_samples = 0
+            reset_fn = getattr(self._backend, "reset_stream", None)
+            if callable(reset_fn):
+                if self._stream is stream:
+                    reset_fn(stream)
+                if warm is not None and warm is not stream:
+                    reset_fn(warm)
+            return keyword
+
+        if (
+            rotate_samples > 0
+            and self._warm_stream is not None
+            and self._stream is stream
+            and self._stream_samples >= rotate_samples
+        ):
+            self._stream = self._warm_stream
+            self._stream_samples = self._warm_samples
+            self._warm_stream = None
+            self._warm_samples = 0
+            self._active_stream = self._stream
+        return None
+
     async def _run_once(self) -> None:
         await asyncio.sleep(0.5)
         start_tap = getattr(self.app.audio, "start_capture_tap", None)
@@ -184,14 +288,8 @@ class RuntimeKwsSource(WakeSource):
                 if pcm.size == 0:
                     continue
                 samples = pcm.astype(np.float32) / 32768.0
-                stream = self._stream
-                if stream is None:
-                    continue
-                keyword = self._backend.detect(
-                    stream,
-                    samples,
-                    int(getattr(self.app.config, "audio_input_sample_rate", 16000)),
-                )
+                sr = int(getattr(self.app.config, "audio_input_sample_rate", 16000))
+                keyword = self._process_samples(samples, sr)
                 if keyword and self._cooldown_ok():
                     self._last_wake_ts = time.monotonic()
                     logger.info("WAKE detected: keyword=%s", keyword)

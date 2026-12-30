@@ -447,7 +447,10 @@ def test_B22_all_scenario_configs_construct_app(
     assert app.config.slv_config["tts_language"] == "auto"
     assert app.config.metadata["wakeword"]["phrases"] == ["HELLO ROBOT", "你好小智"]
     assert isinstance(app.config.sleep_timeout_s, float)
-    assert app.config.sleep_timeout_s == pytest.approx(90.0)
+    assert 10.0 <= float(app.config.sleep_timeout_s) <= 120.0
+    assert str(app.config.energy_gate_enabled).lower() == "true"
+    assert 0.005 <= float(app.config.energy_gate_open_rms) <= 0.20
+    assert 0.005 <= float(app.config.metadata["wakeword"]["min_rms"]) <= 0.20
 
     # Contract v1.1: stop holds pose in place (no homing on stop), so no reply may claim "回到原位".
     replies_dump = repr(app.showroom_config.replies)
@@ -552,6 +555,8 @@ def test_B40_compose_files_valid_j4012_and_rk3576(monkeypatch: pytest.MonkeyPatc
 
     j4012_raw = yaml.safe_load(j4012_path.read_text(encoding="utf-8"))
     rk3576_raw = yaml.safe_load(rk3576_override_path.read_text(encoding="utf-8"))
+    force_acc = j4012_raw["services"]["speech"]["environment"].get("OVS_ASR_FORCE_ACCUMULATE")
+    assert isinstance(force_acc, str) and force_acc.startswith("${OVS_ASR_FORCE_ACCUMULATE")
 
     # J4012 (v1.5 first-field default): NO edge-llm service, B2 + action-only default,
     # OVS_AUTO_DOWNLOAD_ARTIFACTS defaults to 1, director has local build:.
@@ -564,6 +569,8 @@ def test_B40_compose_files_valid_j4012_and_rk3576(monkeypatch: pytest.MonkeyPatc
     assert j4012_services["director"]["environment"]["OVS_AGENT_SERVER_LOOP"] == "0"
     assert j4012_services["director"]["environment"]["DIALOGUE_ENABLED"] == "${DIALOGUE_ENABLED:-false}"
     assert j4012_services["director"]["environment"]["LLM_BACKEND"] == "${LLM_BACKEND:-noop}"
+    assert "/dev/bus/usb:/dev/bus/usb" in j4012_services["director"]["devices"]
+    assert "/sys/bus/usb:/sys/bus/usb:ro" in j4012_services["director"]["volumes"]
     assert any("mode-b2.yaml" in str(x) for x in j4012_services["director"]["command"])
 
     # RK3576 override: NO local edge-llm / minicpm5 service; B2 + action-only default; build: present.
@@ -836,7 +843,14 @@ def test_showroom_kws_fallback_bad_env_good_and_missing_assets(
     monkeypatch.setenv("OVS_CONTROL_API_KEY", "test-control-api-key")
     monkeypatch.delenv("OVS_DEBUG_DASHBOARD_BIND", raising=False)
 
-    def _make_kws_cfg(state_path: Path, phrases: list[str]) -> Config:
+    from ovs_agent.wake_sources.asr_wake import AsrWakeSource
+
+    def _make_wake_cfg(
+        state_path: Path,
+        phrases: list[str],
+        *,
+        backend: str = "asr",
+    ) -> Config:
         raw = _valid_raw_showroom()
         raw["actions"] = {"dance": {"phrases": ["dance", "跳舞"], "start": "Watch me go."}}
         raw["replies"] = {
@@ -857,76 +871,200 @@ def test_showroom_kws_fallback_bad_env_good_and_missing_assets(
                 "dashboard_port": 18000,
                 "showroom": raw,
                 "wakeword": {
-                    "backend": "sherpa_onnx",
+                    "backend": backend,
+                    "model_name": "Qwen3-ASR-0.6B",
                     "phrases": phrases,
                     "state_path": str(state_path),
-                    "model": {
-                        "tokens": "/fake/tokens.txt",
-                        "encoder": "/fake/enc.onnx",
-                        "decoder": "/fake/dec.onnx",
-                        "joiner": "/fake/join.onnx",
-                    },
-                    "compiler": {"tokens": "/fake/tokens.txt", "lexicon": "/fake/en.phone"},
+                    "min_rms": "0.055",
+                    "silence_ms": "450",
+                    "max_speech_ms": "3000",
+                    "cooldown_s": "2.0",
                 },
             },
         )
 
-    class _FakeCompiler:
-        def __init__(self, **kwargs: Any) -> None:
-            pass
-
-        def compile(self, phrases: list[str] | tuple[str, ...]) -> CompiledKeywords:
-            bad = [p for p in phrases if "REACHY" in p.upper()]
-            if bad:
-                raise ValueError(f"wake phrase compiler produced no supported tokens for {bad[0]!r}")
-            return CompiledKeywords(tuple(phrases), "\n".join(f"tok @{p}" for p in phrases) + "\n")
-
-    class _FakeBackend:
-        def __init__(self, config: dict[str, Any]) -> None:
-            self.config = config
-
-        def create_stream(self, compiled: CompiledKeywords) -> object:
-            return ("stream", compiled.phrases)
-
-    monkeypatch.setattr(app_mod, "PhraseCompiler", _FakeCompiler)
-    monkeypatch.setattr(app_mod, "_validate_showroom_kws_assets", lambda *a, **k: None)
-    monkeypatch.setattr(
-        "ovs_agent.wake_sources.runtime_kws.SherpaKwsBackend",
-        _FakeBackend,
-    )
-
-    # 1) Bad persisted wakeword.json -> WARNING + fallback to YAML phrases + file untouched + router matches fallback.
+    # 1) Invalid persisted wakeword.json -> WARNING + fallback to YAML phrases + file untouched.
     state_file = tmp_path / "wakeword.json"
-    original_content = json.dumps({"phrases": ["HEY REACHY"]}, ensure_ascii=False)
+    original_content = json.dumps({"phrases": ["X" * 300]}, ensure_ascii=False)
     state_file.write_text(original_content, encoding="utf-8")
     with caplog.at_level(logging.WARNING, logger="ovs_agent.apps.showroom_director.app"):
-        app_fb = ShowroomDirectorApp(_make_kws_cfg(state_file, ["HELLO ROBOT", "你好小智"]))
+        app_fb = ShowroomDirectorApp(_make_wake_cfg(state_file, ["HELLO ROBOT", "你好小智"]))
     assert state_file.read_text(encoding="utf-8") == original_content
-    assert "HEY REACHY" in caplog.text
+    assert "falling back" in caplog.text
     assert app_fb.config.wake_phrases == ["HELLO ROBOT", "你好小智"]
-    kws_plugin = next(p for p in app_fb.plugins if isinstance(p, app_mod.ShowroomDirectorKwsSource))
-    assert kws_plugin.phrases == ("HELLO ROBOT", "你好小智")
-    assert kws_plugin.status()["available"] is True
-    assert "HEY REACHY" not in app_fb.config.wake_phrases
-    # Router received effective fallback wake phrases (strips "HELLO ROBOT" prefix, NOT "HEY REACHY").
+    wake_plugin = next(p for p in app_fb.plugins if isinstance(p, AsrWakeSource))
+    assert wake_plugin.phrases == ("HELLO ROBOT", "你好小智")
+    assert wake_plugin.status()["backend"] == "asr"
+    assert wake_plugin.status()["model_name"] == "Qwen3-ASR-0.6B"
+    assert wake_plugin.status()["language_profile"] == "multilingual"
+    # Router received effective wake phrases (strips "HELLO ROBOT" prefix).
     assert app_fb.showroom_router.route("HELLO ROBOT dance").kind.value == "action"
-    assert app_fb.showroom_router.route("HEY REACHY dance").kind.value != "action"
 
-    # 2) Bad .env/YAML phrase -> raises ValueError naming the offending word (no fake-alive).
+    # 2) Valid persisted wakeword.json overrides YAML default phrases.
+    state_file.write_text(json.dumps({"phrases": ["HEY REACHY"]}, ensure_ascii=False), encoding="utf-8")
+    app_persisted = ShowroomDirectorApp(_make_wake_cfg(state_file, ["HELLO ROBOT", "你好小智"]))
+    persisted_plugin = next(p for p in app_persisted.plugins if isinstance(p, AsrWakeSource))
+    assert persisted_plugin.phrases == ("HEY REACHY",)
+    assert app_persisted.showroom_router.route("HEY REACHY dance").kind.value == "action"
+
+    # 3) Legacy backend="sherpa_onnx" warns deprecation and falls back to AsrWakeSource.
     missing_state = tmp_path / "no-state.json"
-    with pytest.raises(ValueError, match="HEY REACHY"):
-        ShowroomDirectorApp(_make_kws_cfg(missing_state, ["HEY REACHY", "你好小智"]))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="ovs_agent.apps.showroom_director.app"):
+        app_legacy = ShowroomDirectorApp(
+            _make_wake_cfg(missing_state, ["HEY REACHY", "你好小智"], backend="sherpa_onnx")
+        )
+    assert "deprecated" in caplog.text
+    assert any(isinstance(p, AsrWakeSource) for p in app_legacy.plugins)
 
-    # 3) Good phrases -> constructs cleanly and registers available KWS plugin.
-    app_ok = ShowroomDirectorApp(_make_kws_cfg(missing_state, ["HELLO ROBOT", "你好小智"]))
-    kws_ok = next(p for p in app_ok.plugins if isinstance(p, app_mod.ShowroomDirectorKwsSource))
-    assert kws_ok.phrases == ("HELLO ROBOT", "你好小智")
-    assert kws_ok.status()["available"] is True
+    # 4) Explicit backend="disabled" mounts NO AsrWakeSource.
+    app_disabled = ShowroomDirectorApp(
+        _make_wake_cfg(missing_state, ["HELLO ROBOT", "你好小智"], backend="disabled")
+    )
+    assert not any(isinstance(p, AsrWakeSource) for p in app_disabled.plugins)
 
-    # 4) Missing model/dependency -> raises RuntimeError distinct from ValueError.
-    def _missing_assets(*a: Any, **k: Any) -> None:
-        raise RuntimeError("runtime KWS model asset missing: encoder='/fake/enc.onnx'")
 
-    monkeypatch.setattr(app_mod, "_validate_showroom_kws_assets", _missing_assets)
-    with pytest.raises(RuntimeError, match="model asset missing"):
-        ShowroomDirectorApp(_make_kws_cfg(missing_state, ["HELLO ROBOT", "你好小智"]))
+@pytest.mark.asyncio
+async def test_showroom_asr_language_locking_replies_and_slv_payload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from ovs_agent.apps.showroom_director.config import parse_showroom_config
+    from ovs_agent.apps.showroom_director.mode import ShowroomMode
+    from ovs_agent.apps.showroom_director.router import ShowroomRouter
+    from ovs_agent.slv_client import SLVClient
+
+    cjk_re = re.compile(r"[\u4e00-\u9fff]")
+    raw = _valid_raw_showroom()
+    raw["primary_language"] = "zh"
+    raw["dialogue_enabled"] = False
+    raw["actions"] = {"dance": {"phrases": ["dance", "跳舞"], "start": "Watch me go."}}
+    raw["replies"] = {
+        "ARM_BUSY": "The arm is busy right now.",
+        "ARM_IN_TELEOP": "The arm is in teleoperation mode.",
+        "ARM_OFFLINE": "The arm is offline right now.",
+        "ARM_ESTOP": "The arm is locked.",
+        "action_only_hint": "To see a demo, try one of the phrases on the sign.",
+        "unknown": "The arm did not begin that motion.",
+    }
+    raw["replies_zh"] = {
+        "ARM_BUSY": "机械臂正在忙，请稍等一下。",
+        "ARM_IN_TELEOP": "机械臂正在遥操作模式中。",
+        "ARM_OFFLINE": "机械臂目前离线。",
+        "ARM_ESTOP": "机械臂已锁定。",
+        "action_only_hint": "想看表演，请照着提示牌上的话跟我说。",
+        "unknown": "机械臂暂时没有开始动作。",
+    }
+    sr_cfg = parse_showroom_config(raw)
+
+    # 1) asr_language == "en": SLVClient sends language="en", and Chinese noise replies strictly in English.
+    slv = SLVClient("ws://127.0.0.1:8621/v2v/stream", config={"asr_language": "en", "sample_rate": 16000})
+    payload = slv._session_update_payload()
+    assert payload["session"]["audio"]["input"]["transcription"]["language"] == "en"
+
+    en_direct = sr_cfg.reply_text("action_only_hint", utterance="四閪人。", locked_language="en")
+    assert not cjk_re.search(en_direct)
+    assert "demo" in en_direct.lower()
+
+    # Empty utterance with locked_language="en" must also ignore primary_language="zh".
+    assert not cjk_re.search(sr_cfg.reply_text("ARM_OFFLINE", utterance=None, locked_language="en"))
+
+    async def _run_mode(asr_lang: str, utterance: str) -> str:
+        spoken: list[str] = []
+        service = SimpleNamespace(
+            record_asr=lambda *a, **k: None,
+            record_route=lambda *a, **k: None,
+            record_spoken_text=lambda *a, **k: None,
+            clear_active_early_stop=lambda: None,
+            is_own_tts_echo=lambda _t: False,
+        )
+        mode = ShowroomMode(
+            ShowroomRouter(sr_cfg.actions, stop_phrases=sr_cfg.stop_phrases),
+            service,  # type: ignore[arg-type]
+            sr_cfg,
+        )
+        ctx = SimpleNamespace(
+            config=SimpleNamespace(slv_config={"asr_language": asr_lang}),
+            speak=AsyncMock(side_effect=lambda txt: spoken.append(txt)),
+        )
+        await mode.on_user_utterance(ctx, utterance)
+        assert len(spoken) == 1
+        return spoken[0]
+
+    reply_en_locked = await _run_mode("en", "四閪人。")
+    assert not cjk_re.search(reply_en_locked)
+    assert "demo" in reply_en_locked.lower()
+
+    # 2) asr_language == "zh": English utterance is forced to reply in Chinese.
+    reply_zh_locked = await _run_mode("zh", "hello random background chatter")
+    assert cjk_re.search(reply_zh_locked)
+
+    # 3) asr_language == "auto": detects utterance language automatically.
+    assert cjk_re.search(await _run_mode("auto", "你好请问你在吗"))
+    auto_en = await _run_mode("auto", "hello random background chatter")
+    assert not cjk_re.search(auto_en)
+    assert "demo" in auto_en.lower()
+
+
+def test_showroom_doa_lock_and_max_speech_yaml_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All 4 showroom YAMLs load sane client_vad_max_speech_s and doa_lock bounds."""
+    for key in (
+        "CLIENT_VAD_MAX_SPEECH_S",
+        "DOA_LOCK_ENABLED",
+        "DOA_LOCK_TOLERANCE_DEG",
+        "DOA_LOCK_DURATION_S",
+        "XVF3800_AGC_MAX_GAIN",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    for cfg_path in (
+        REPO_ROOT / "agent" / "ovs_agent" / "apps" / "showroom_director" / "config.yaml",
+        DEPLOY_DIR / "mode-a.yaml",
+        DEPLOY_DIR / "mode-b1.yaml",
+        DEPLOY_DIR / "mode-b2.yaml",
+    ):
+        cfg = load_config(cfg_path)
+        meta = cfg.metadata
+        assert 3.0 <= float(meta["client_vad_max_speech_s"]) <= 30.0
+        doa = meta["doa_lock"]
+        assert str(doa["enabled"]).lower() == "true"
+        assert 5.0 <= float(doa["tolerance_deg"]) <= 60.0
+        assert 5.0 <= float(doa["lock_duration_s"]) <= 60.0
+        assert 1.0 <= float(doa["agc_max_gain"]) <= 64.0
+
+
+@pytest.mark.parametrize("name", ["mode-a.yaml", "mode-b1.yaml", "mode-b2.yaml"])
+def test_all_showroom_profile_onset_and_max_duration_contract(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ovs_agent.plugins.doa_lock import DoaLockPlugin
+
+    for var in (
+        "WAKEWORD_MIN_RMS",
+        "ENERGY_GATE_OPEN_RMS",
+        "ENERGY_GATE_ENABLED",
+        "CLIENT_VAD_MAX_SPEECH_S",
+        "DOA_LOCK_DURATION_S",
+        "DOA_LOCK_TOLERANCE_DEG",
+        "XVF3800_AGC_MAX_GAIN",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    cfg = load_config(DEPLOY_DIR / name)
+    assert cfg.client_vad_backend == "silero" and cfg.client_vad_drive_eos
+    assert str(cfg.energy_gate_enabled).lower() == "true"
+    meta = cfg.metadata
+    min_rms = float(meta["wakeword"]["min_rms"])
+    assert min_rms == float(cfg.energy_gate_open_rms)
+    assert 0.005 <= min_rms <= 0.20
+    assert 3.0 <= float(meta["client_vad_max_speech_s"]) <= 30.0
+    plugin = DoaLockPlugin(None, **meta["doa_lock"])
+    assert 1.0 <= plugin.agc_max_gain <= 64.0
+    assert 5.0 <= plugin.tolerance_deg <= 60.0
+    assert 5.0 <= plugin.lock_duration_s <= 60.0
+    assert plugin.enabled

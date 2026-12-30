@@ -338,21 +338,55 @@ class ShowroomConfig:
     replies_en: RepliesConfig | None = None
     auth_state_path: str = DEFAULT_AUTH_STATE_PATH
 
-    def replies_for_utterance(self, utterance: str | None = None) -> RepliesConfig:
-        """Select pre-built English or Chinese reply bundle from the utterance (or primary_language)."""
-        lang = detect_reply_language(utterance, fallback=self.primary_language)
+    def replies_for_utterance(
+        self,
+        utterance: str | None = None,
+        *,
+        locked_language: str | None = None,
+    ) -> RepliesConfig:
+        """Select pre-built English or Chinese reply bundle from locked_language, utterance, or primary_language."""
+        locked = locked_language.strip().lower() if isinstance(locked_language, str) else ""
+        if locked in ("en", "zh"):
+            lang = locked
+        else:
+            lang = detect_reply_language(utterance, fallback=self.primary_language)
         if lang == "zh":
             return self.replies_zh if self.replies_zh is not None else self.replies
         # lang == "en"
-        if utterance and utterance.strip():
+        if (locked == "en") or (utterance and utterance.strip()):
             return self.replies_en if self.replies_en is not None else self.replies
         return self.replies
 
-    def reply_text(self, key: str, *, utterance: str | None = None) -> str:
-        return getattr(self.replies_for_utterance(utterance), key)
+    def reply_text(
+        self,
+        key: str,
+        *,
+        utterance: str | None = None,
+        locked_language: str | None = None,
+    ) -> str:
+        return getattr(
+            self.replies_for_utterance(utterance, locked_language=locked_language),
+            key,
+        )
 
-    def error_reply(self, code: str | None, *, utterance: str | None = None) -> str:
-        return self.replies_for_utterance(utterance).for_error_code(code)
+    def error_reply(
+        self,
+        code: str | None,
+        *,
+        utterance: str | None = None,
+        locked_language: str | None = None,
+    ) -> str:
+        return self.replies_for_utterance(
+            utterance, locked_language=locked_language
+        ).for_error_code(code)
+
+
+def locked_reply_language(config_obj: Any) -> str | None:
+    """Return ``'en'`` or ``'zh'`` when ``config_obj.slv_config['asr_language']`` is locked, else ``None``."""
+    slv_cfg = getattr(config_obj, "slv_config", None)
+    raw = slv_cfg.get("asr_language") if isinstance(slv_cfg, Mapping) else None
+    val = raw.strip().lower() if isinstance(raw, str) else ""
+    return val if val in ("en", "zh") else None
 
 
 def validate_runtime_guards(config: Any, *, env: Mapping[str, str] | None = None) -> None:

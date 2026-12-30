@@ -64,6 +64,7 @@ services:
       OVS_AUTO_DOWNLOAD_ARTIFACTS: ${OVS_AUTO_DOWNLOAD_ARTIFACTS:-1}
       TTS_PROVIDER: cuda
       STREAMING_ASR_PROVIDER: cuda
+      OVS_ASR_FORCE_ACCUMULATE: ${OVS_ASR_FORCE_ACCUMULATE:-1}
       CUDA_MODULE_LOADING: LAZY
     volumes:
       - showroom-resolved-profile:/opt/voice/resolved:ro
@@ -90,8 +91,9 @@ services:
 
   director:
     # Build locally on J4012 from repo root (pure Debian arm64 + Python +
-    # PortAudio + torch-free silero-vad + sherpa-onnx KWS + alsa-utils; zero
-    # RKNN/CUDA deps; note `agent/Dockerfile` omits silero-vad and would fail
+    # PortAudio + torch-free silero-vad + alsa-utils; wakeword reuses the
+    # resident Qwen3-ASR-0.6B stream via AsrWakeSource; zero RKNN/CUDA deps;
+    # note `agent/Dockerfile` omits silero-vad and would fail
     # `client_vad_backend: silero`):
     #   docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env build director
     build:
@@ -112,9 +114,12 @@ services:
         condition: service_healthy
     device_cgroup_rules:
       - "c 116:* rwm"
+    devices:
+      - /dev/bus/usb:/dev/bus/usb
     group_add: ["29"]
     volumes:
       - /dev/snd:/dev/snd
+      - /sys/bus/usb:/sys/bus/usb:ro
       - ./:/opt/voice/config:ro
       - showroom-agent-state:/var/lib/ovs-agent
     environment:
@@ -133,19 +138,21 @@ services:
       AUDIO_OUTPUT_DEVICE: ${AUDIO_OUTPUT_DEVICE:-auto}
       MIC_MAKEUP_GAIN: ${MIC_MAKEUP_GAIN:-1.0}
       PIPELINE_MODE: ${PIPELINE_MODE:-wake_word}
-      SLEEP_TIMEOUT_S: ${SLEEP_TIMEOUT_S:-90}
-      WAKEWORD_BACKEND: ${WAKEWORD_BACKEND:-sherpa_onnx}
-      WAKEWORD_MODEL_DIR: ${WAKEWORD_MODEL_DIR:-/opt/ovs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20}
-      WAKEWORD_ENCODER_FILE: ${WAKEWORD_ENCODER_FILE:-encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx}
-      WAKEWORD_DECODER_FILE: ${WAKEWORD_DECODER_FILE:-decoder-epoch-13-avg-2-chunk-8-left-64.onnx}
-      WAKEWORD_JOINER_FILE: ${WAKEWORD_JOINER_FILE:-joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx}
-      WAKEWORD_TOKENS_TYPE: ${WAKEWORD_TOKENS_TYPE:-phone+ppinyin}
-      WAKEWORD_LEXICON_FILE: ${WAKEWORD_LEXICON_FILE:-en.phone}
-      WAKEWORD_BPE_MODEL_FILE: ${WAKEWORD_BPE_MODEL_FILE:-bpe.model}
+      SLEEP_TIMEOUT_S: ${SLEEP_TIMEOUT_S:-20}
+      ENERGY_GATE_ENABLED: ${ENERGY_GATE_ENABLED:-true}
+      ENERGY_GATE_OPEN_RMS: ${ENERGY_GATE_OPEN_RMS:-0.038}
+      CLIENT_VAD_MAX_SPEECH_S: ${CLIENT_VAD_MAX_SPEECH_S:-8.0}
+      DOA_LOCK_ENABLED: ${DOA_LOCK_ENABLED:-true}
+      DOA_LOCK_TOLERANCE_DEG: ${DOA_LOCK_TOLERANCE_DEG:-25}
+      DOA_LOCK_DURATION_S: ${DOA_LOCK_DURATION_S:-15}
+      XVF3800_AGC_MAX_GAIN: ${XVF3800_AGC_MAX_GAIN:-8.0}
+      WAKEWORD_BACKEND: ${WAKEWORD_BACKEND:-asr}
+      WAKEWORD_MODEL_NAME: ${WAKEWORD_MODEL_NAME:-Qwen3-ASR-0.6B}
       WAKEWORD_PHRASE: ${WAKEWORD_PHRASE:-HELLO ROBOT}
       WAKEWORD_PHRASE_2: ${WAKEWORD_PHRASE_2-你好小智}
-      WAKEWORD_THRESHOLD: ${WAKEWORD_THRESHOLD:-0.25}
-      WAKEWORD_SCORE: ${WAKEWORD_SCORE:-1.0}
+      WAKEWORD_MIN_RMS: ${WAKEWORD_MIN_RMS:-0.038}
+      WAKEWORD_SILENCE_MS: ${WAKEWORD_SILENCE_MS:-450}
+      WAKEWORD_MAX_SPEECH_MS: ${WAKEWORD_MAX_SPEECH_MS:-3000}
       WAKEWORD_MIC_SKIP_MS: ${WAKEWORD_MIC_SKIP_MS:-120}
       # Action-only default (contract v1.3): NoopLLM, zero LLM traffic.
       # To opt into external dialogue later, set DIALOGUE_ENABLED=true,

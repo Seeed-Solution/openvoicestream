@@ -1283,6 +1283,11 @@ async def test_control_auth_env_var_enforces_auth(unused_tcp_port, monkeypatch):
             assert r.status == 401
             assert await r.json() == {"ok": False, "error": "unauthorized"}
 
+            async with s.post(
+                f"{base}/api/control/wake", headers={"X-API-Key": test_key}
+            ) as denied:
+                assert denied.status == 401
+
             # 3. Invalid X-OVS-Control-Token -> 401
             r = await s.post(
                 f"{base}/api/control/wake",

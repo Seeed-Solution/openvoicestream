@@ -28,7 +28,6 @@
 
   // ── state ─────────────────────────────────────────────────────────
   let paused = false;
-  let showroomAvailable = false;
   const MAX_EVENT_ROWS = 500;
   const sessionStartMs = Date.now();
 
@@ -143,7 +142,7 @@
       modeMenu.classList.add("hidden");
     }
   });
-  // refreshModes() is invoked on dashboard startup (see bootstrapDashboard below).
+  refreshModes();
   // Event-driven now: on `mode_registered` event the backend tells us to
   // refresh. No periodic polling.
 
@@ -196,18 +195,12 @@
   msBtn.addEventListener("click", async () => {
     if (msPanel.classList.contains("hidden")) {
       msPanel.classList.remove("hidden");
-      activateSettingsTab(showroomAvailable ? "voice" : desiredTab, { force: true });
-      if (!showroomAvailable && (translatorProbe === "idle" || translatorProbe === "failed")) {
-        loadTranslatorRuntime({ silent: true });
-      }
-      if (!showroomAvailable) {
-        await loadModeOverrides(currentModeName);
-      }
+      activateSettingsTab(desiredTab, { force: true });
+      if (translatorProbe === "idle" || translatorProbe === "failed") loadTranslatorRuntime({ silent: true });
+      await loadModeOverrides(currentModeName);
       // Section moved into this panel: load its state too.
       try {
-        const loaders = [loadAgentSettings(), loadWakewordRuntime()];
-        if (!showroomAvailable) loaders.push(loadLlmConfig());
-        await Promise.all(loaders);
+        await Promise.all([loadAgentSettings(), loadWakewordRuntime(), loadLlmConfig()]);
       } catch (e) {}
     } else {
       msPanel.classList.add("hidden");
@@ -379,22 +372,18 @@
   // idle | loading | available | noop | failed
   let translatorProbe = "idle";
 
-  function msTabVisible(tab) {
-    if (!tab || tab.hidden) return false;
-    if (showroomAvailable && tab.dataset.tab !== "voice") return false;
-    return true;
-  }
+  function msTabVisible(tab) { return !!tab && !tab.hidden; }
   function msFindTab(name) { return msTabs.find((t) => t.dataset.tab === name) || null; }
   function saveDesiredTab() {
     try { localStorage.setItem(MS_TAB_KEY, desiredTab); } catch (_) {}
   }
 
-  // Shows `name` if it is a visible tab, otherwise "prompt" (or "voice" in showroom mode).
-  // Does not touch desiredTab.
+  // Shows `name` if it is a visible tab, otherwise "prompt". Does not touch
+  // desiredTab.
   function activateSettingsTab(name, opts) {
     opts = opts || {};
     let tab = msFindTab(name);
-    if (!msTabVisible(tab)) tab = msFindTab(showroomAvailable ? "voice" : "prompt");
+    if (!msTabVisible(tab)) tab = msFindTab("prompt");
     const changed = tab.dataset.tab !== msActiveTab || opts.force;
     msTabs.forEach((t) => {
       const on = t === tab;
@@ -671,28 +660,23 @@
     try {
       const rawTimeout = setSleepTimeout.value.trim();
       if (!/^\d+(\.\d+)?$/.test(rawTimeout)) {
-        showToast("休眠超时必须是 0 到 86400 之间的数字（秒；0 表示不休眠）", "error"); setSleepTimeout.focus(); return;
+        showToast("休眠等待超时必须是 ≥ 0 的数字", "error"); setSleepTimeout.focus(); return;
       }
       const sleep_timeout_s = parseFloat(rawTimeout);
       if (!Number.isFinite(sleep_timeout_s) || sleep_timeout_s < 0 || sleep_timeout_s > 86400) {
-        showToast("休眠超时必须在 0 到 86400 秒之间（0 表示不休眠）", "error"); setSleepTimeout.focus(); return;
+        showToast("休眠等待超时必须在 0 到 86400 秒之间", "error"); setSleepTimeout.focus(); return;
       }
       const wake_reply_text = setWakeReply.value.trim();
-      if (wake_reply_text.length > REPLY_MAX_CHARS) {
-        showToast("唤醒后问候语不超过 " + REPLY_MAX_CHARS + " 字符", "error"); setWakeReply.focus(); return;
-      }
       const exit_reply_text = setExitReply.value.trim();
+      if (wake_reply_text.length > REPLY_MAX_CHARS || exit_reply_text.length > REPLY_MAX_CHARS) {
+        showToast("问候语 / 道别语不超过 " + REPLY_MAX_CHARS + " 字", "error"); return;
+      }
       const stop_words = splitLines(setStopWords.value);
       const exit_words = splitLines(setExitWords.value);
-      if (!showroomAvailable) {
-        if (exit_reply_text.length > REPLY_MAX_CHARS) {
-          showToast("问候语 / 道别语不超过 " + REPLY_MAX_CHARS + " 字", "error"); return;
-        }
-        const stopWordsLower = stop_words.map((w) => w.toLowerCase());
-        const overlap = exit_words.filter((w) => stopWordsLower.includes(w.toLowerCase()));
-        if (overlap.length) {
-          showToast("同一个词不能既是停下词又是退出词: " + overlap.join("、"), "error"); return;
-        }
+      const stopWordsLower = stop_words.map((w) => w.toLowerCase());
+      const overlap = exit_words.filter((w) => stopWordsLower.includes(w.toLowerCase()));
+      if (overlap.length) {
+        showToast("同一个词不能既是停下词又是退出词: " + overlap.join("、"), "error"); return;
       }
 
       const previousWakewordPhrases = loadedWakewordPhrases;
@@ -744,15 +728,12 @@
       // Phase 3: Settings POST
       let data = null;
       try {
-        const settingsPayload = showroomAvailable
-          ? { pipeline_mode, sleep_timeout_s, wake_reply_text }
-          : {
-              pipeline_mode, sleep_timeout_s, stop_words, exit_words,
-              wake_reply_text, exit_reply_text,
-            };
         data = await readJson(await fetch("/api/agent/settings", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(settingsPayload),
+          body: JSON.stringify({
+            pipeline_mode, sleep_timeout_s, stop_words, exit_words,
+            wake_reply_text, exit_reply_text,
+          }),
         }));
       } catch (settingsErr) {
         // Compensating Rollback
@@ -1611,7 +1592,6 @@
 
     if (ev === "on_state_change") {
       applyState((data && data.state) || "idle");
-      if (showroomAvailable) scheduleShowroomRefresh();
       return;
     }
 
@@ -1639,7 +1619,6 @@
       pendingPartialBubble = null;
       addBubble("user", String(data || ""), { role: "you" });
       pendingAssistantBubble = null; pendingAssistantText = "";
-      if (showroomAvailable) scheduleShowroomRefresh();
       return;
     }
 
@@ -1691,7 +1670,7 @@
 
     if (ev === "mode_registered") {
       // Backend says a new mode was registered after start; refresh dropdown.
-      // refreshModes() is invoked on dashboard startup (see bootstrapDashboard below).
+      refreshModes();
       return;
     }
 
@@ -2713,420 +2692,19 @@
   $("btnMcpRestartNow").addEventListener("click", triggerRestartAgent);
   // The card lives in the settings panel; refresh whenever the panel opens.
   msBtn.addEventListener("click", () => {
-    if (!showroomAvailable && !msPanel.classList.contains("hidden")) loadMcpServers({ silent: true });
+    if (!msPanel.classList.contains("hidden")) loadMcpServers({ silent: true });
   });
-  // loadMcpServers() is invoked on dashboard startup (see bootstrapDashboard below).
+  loadMcpServers({ silent: true });
 
   // ── WS connection ────────────────────────────────────────────────
   let ws = null;
-  let wsAllowed = true;
-  let wsReconnectTimer = null;
-  function disconnectWs() {
-    wsAllowed = false;
-    if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
-    if (ws) { try { ws.close(); } catch (e) {} ws = null; }
-  }
   function connect() {
-    if (!wsAllowed) return;
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     const proto = location.protocol === "https:" ? "wss" : "ws";
     ws = new WebSocket(proto + "://" + location.host + "/ws");
     ws.onopen = () => { wsDot.classList.remove("closed"); /* server stats will fill */ };
-    ws.onclose = () => {
-      if (wsAllowed) {
-        wsReconnectTimer = setTimeout(connect, 2000);
-      }
-    };
+    ws.onclose = () => { setTimeout(connect, 2000); };
     ws.onerror = () => { try { ws.close(); } catch (e) {} };
     ws.onmessage = (e) => { try { handle(JSON.parse(e.data)); } catch (err) { /* ignore */ } };
   }
-
-  // ── Showroom 语音与机械臂配对 panel ──────────────────────────────
-  // showroomAvailable is declared in top-level state so msTabVisible() can read it safely.
-  let showroomPollTimer = null;
-  let showroomRefreshDebounce = null;
-  let showroomArmUrlDirty = false;
-  let showroomHasToken = false;
-
-  const srSection = $("showroomSection");
-  const srPairBadge = $("srPairBadge");
-  const srConvState = $("srConvState");
-  const srLastAsr = $("srLastAsr");
-  const srLastRoute = $("srLastRoute");
-  const srLastArm = $("srLastArm");
-  const srAuthAlert = $("srAuthAlert");
-  const srActionBtns = $("srActionBtns");
-  const srArmForm = $("srArmForm");
-  const srArmUrl = $("srArmUrl");
-  const srArmToken = $("srArmToken");
-  const srClearTokenWrap = $("srClearTokenWrap");
-  const srClearToken = $("srClearToken");
-  const srTestResult = $("srTestResult");
-  const btnSrWake = $("btnSrWake");
-  const btnSrRefresh = $("btnSrRefresh");
-  const btnSrStop = $("btnSrStop");
-  const btnSrTest = $("btnSrTest");
-  const btnSrSave = $("btnSrSave");
-  const btnSrUnpair = $("btnSrUnpair");
-
-  function fmtShortTime(tsSec) {
-    if (!tsSec) return "";
-    return fmtTs(Math.round(tsSec * 1000));
-  }
-
-  function renderShowroomStatus(st) {
-    if (!srSection) return;
-    srConvState.textContent = st.conv_state || "unknown";
-
-    if (st.last_asr && st.last_asr.text) {
-      const lang = st.last_asr.language ? " [" + st.last_asr.language + "]" : "";
-      srLastAsr.textContent = st.last_asr.text + lang + " (" + fmtShortTime(st.last_asr.ts) + ")";
-    } else {
-      srLastAsr.textContent = "–";
-    }
-
-    if (st.last_route && st.last_route.kind) {
-      const act = st.last_route.action ? " → " + st.last_route.action : "";
-      srLastRoute.textContent =
-        st.last_route.kind + act + (st.last_route.text ? " · " + st.last_route.text : "");
-    } else {
-      srLastRoute.textContent = "–";
-    }
-
-    if (st.last_arm_result) {
-      const r = st.last_arm_result;
-      const outcome = r.started ? "STARTED (202)" : ((r.code || r.error_kind || "FAILED") + (r.http_status ? " (" + r.http_status + ")" : ""));
-      const parts = [(r.action || "-") + " [" + (r.source || "-") + "]: " + outcome];
-      if (r.spoken_text) parts.push("播报: " + r.spoken_text);
-      srLastArm.textContent = parts.join(" · ");
-    } else {
-      srLastArm.textContent = "–";
-    }
-
-    const cat = st.catalog || {};
-    let badgeText = "未配对";
-    let badgeCls = "sr-badge sr-badge-unpaired";
-    if (!st.paired) {
-      badgeText = "未配对";
-      badgeCls = "sr-badge sr-badge-unpaired";
-    } else if (st.auth_required) {
-      badgeText = "需填入接入码";
-      badgeCls = "sr-badge sr-badge-auth";
-    } else if (cat.last_sync_ok === true) {
-      badgeText = "已连接";
-      badgeCls = "sr-badge sr-badge-connected";
-    } else if (cat.last_sync_ok === false) {
-      badgeText = "离线";
-      badgeCls = "sr-badge sr-badge-offline";
-    } else {
-      badgeText = "已配对（待同步）";
-      badgeCls = "sr-badge sr-badge-connected";
-    }
-    srPairBadge.textContent = badgeText;
-    srPairBadge.className = badgeCls;
-
-    if (st.auth_required) {
-      srAuthAlert.textContent = st.auth_hint || "机械臂已开启鉴权，请在配对面板填入外部接入码";
-      srAuthAlert.classList.remove("hidden");
-    } else if (st.paired && cat.last_sync_ok === false && cat.last_error) {
-      srAuthAlert.textContent = "机械臂离线或目录同步失败：" + cat.last_error;
-      srAuthAlert.classList.remove("hidden");
-    } else {
-      srAuthAlert.classList.add("hidden");
-      srAuthAlert.textContent = "";
-    }
-
-    showroomHasToken = !!st.has_token;
-    srClearTokenWrap.classList.toggle("hidden", !showroomHasToken);
-    if (!showroomHasToken) srClearToken.checked = false;
-    if (!showroomArmUrlDirty) {
-      srArmUrl.value = st.base_url || "";
-    }
-    srArmToken.placeholder = showroomHasToken
-      ? "已保存接入码（留空保持不变，输入新值则替换）"
-      : "可选；若机械臂未开鉴权可留空";
-
-    // Render synced action buttons
-    const active = Array.isArray(cat.active) ? cat.active : [];
-    srActionBtns.innerHTML = "";
-    if (!active.length) {
-      const empty = document.createElement("span");
-      empty.className = "muted small";
-      empty.textContent = st.paired ? "暂无可用动作" : "未配对（配对后自动同步动作）";
-      srActionBtns.appendChild(empty);
-    } else {
-      active.forEach((act) => {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "sr-action-btn";
-        const hint = Array.isArray(act.phrases) && act.phrases.length ? " (" + act.phrases[0] + ")" : "";
-        btn.textContent = act.key + hint;
-        btn.title = "触发动作 " + act.key;
-        btn.addEventListener("click", async () => {
-          btn.disabled = true;
-          try {
-            const r = await fetch("/api/showroom/action", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ action: act.key }),
-            });
-            const body = await r.json().catch(() => ({}));
-            if (r.status === 401) { showToast("需要 OVS_CONTROL_API_KEY 鉴权 (HTTP 401)", "error"); return; }
-            if (body.started) {
-              showToast("已触发动作: " + act.key, "success");
-            } else {
-              showToast("未开始: " + (body.spoken_text || body.code || ("HTTP " + r.status)), "error", 3500);
-            }
-            await refreshShowroomStatus({ silent: true });
-          } catch (e) {
-            showToast("触发失败: " + e.message, "error");
-          } finally {
-            btn.disabled = false;
-          }
-        });
-        srActionBtns.appendChild(btn);
-      });
-    }
-  }
-
-  async function refreshShowroomStatus(opts) {
-    if (!srSection) return false;
-    try {
-      const r = await fetch("/api/showroom/status");
-      if (r.status === 404) return false;
-      if (r.status === 401) {
-        if (!(opts && opts.silent)) showToast("需要 OVS_CONTROL_API_KEY 鉴权 (HTTP 401)", "error");
-        return false;
-      }
-      if (!r.ok) return false;
-      const data = await r.json();
-      if (!data || !data.ok) {
-        document.body.classList.remove("mode-showroom-director");
-        return false;
-      }
-      showroomAvailable = true;
-      document.body.classList.add("mode-showroom-director");
-      srSection.classList.remove("hidden");
-      if (msBtn) msBtn.title = "唤醒词 / 对话模式 / TTS 语音设置";
-      const sendInputEl = $("sendInput");
-      if (sendInputEl) sendInputEl.placeholder = "模拟语音指令（如：dance / 停）…";
-      if (msActiveTab !== "voice") activateSettingsTab("voice", { force: true });
-      const histTabBtn = document.querySelector('.tabs .tab[data-tab="history"]');
-      if (histTabBtn && histTabBtn.classList.contains("active")) {
-        const chatTabBtn = document.querySelector('.tabs .tab[data-tab="chat"]');
-        if (chatTabBtn) chatTabBtn.click();
-      }
-      renderShowroomStatus(data);
-      return true;
-    } catch (e) {
-      if (!(opts && opts.silent)) showToast("刷新展厅状态失败: " + e.message, "error");
-      return false;
-    }
-  }
-
-  function scheduleShowroomRefresh() {
-    if (showroomRefreshDebounce) clearTimeout(showroomRefreshDebounce);
-    showroomRefreshDebounce = setTimeout(() => { refreshShowroomStatus({ silent: true }); }, 250);
-  }
-
-  function startShowroomPolling() {
-    if (showroomPollTimer) clearInterval(showroomPollTimer);
-    showroomPollTimer = setInterval(() => {
-      if (showroomAvailable && wsAllowed) refreshShowroomStatus({ silent: true });
-    }, 4000);
-  }
-
-  function stopShowroomPolling() {
-    if (showroomPollTimer) { clearInterval(showroomPollTimer); showroomPollTimer = null; }
-  }
-
-  if (srArmUrl) {
-    srArmUrl.addEventListener("input", () => { showroomArmUrlDirty = true; });
-  }
-  if (btnSrWake) {
-    btnSrWake.addEventListener("click", async () => {
-      btnSrWake.disabled = true;
-      try {
-        const r = await fetch("/api/showroom/wake", { method: "POST" });
-        const body = await r.json().catch(() => ({}));
-        if (r.status === 401) { showToast("需要 OVS_CONTROL_API_KEY 鉴权 (HTTP 401)", "error"); return; }
-        if (r.ok && body.ok) {
-          showToast("已触发手动唤醒（状态: " + (body.conv_state || "idle") + "）", "success");
-        } else {
-          showToast("手动唤醒失败: " + (body.message || ("HTTP " + r.status)), "error", 4000);
-        }
-        await refreshShowroomStatus({ silent: true });
-      } catch (e) {
-        showToast("手动唤醒请求异常: " + e.message, "error", 4000);
-      } finally {
-        btnSrWake.disabled = false;
-      }
-    });
-  }
-  if (btnSrRefresh) {
-    btnSrRefresh.addEventListener("click", () => {
-      showroomArmUrlDirty = false;
-      refreshShowroomStatus({ silent: false });
-    });
-  }
-  if (btnSrStop) {
-    btnSrStop.addEventListener("click", async () => {
-      btnSrStop.disabled = true;
-      try {
-        const r = await fetch("/api/showroom/stop", { method: "POST" });
-        const body = await r.json().catch(() => ({}));
-        if (r.status === 401) { showToast("需要 OVS_CONTROL_API_KEY 鉴权 (HTTP 401)", "error"); return; }
-        if (r.ok && body.ok) {
-          showToast("已发送停止指令", "success");
-        } else {
-          showToast("停止失败，请立即按物理急停！", "error", 5000);
-        }
-        await refreshShowroomStatus({ silent: true });
-      } catch (e) {
-        showToast("停止请求异常，请按物理急停！", "error", 5000);
-      } finally {
-        btnSrStop.disabled = false;
-      }
-    });
-  }
-  if (btnSrTest) {
-    btnSrTest.addEventListener("click", async () => {
-      const url = srArmUrl.value.trim();
-      if (!url) {
-        srTestResult.className = "sr-test-result err";
-        srTestResult.textContent = "请先填写 Arm Base URL（例如 http://127.0.0.1:5000）";
-        return;
-      }
-      const payload = { base_url: url };
-      const rawTok = srArmToken.value.trim();
-      if (srClearToken.checked) {
-        payload.token = "";
-      } else if (rawTok) {
-        payload.token = rawTok;
-      }
-      btnSrTest.disabled = true;
-      srTestResult.className = "sr-test-result";
-      srTestResult.textContent = "正在探测机械臂 /api/catalog …";
-      try {
-        const r = await fetch("/api/showroom/arm/test", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        const data = await r.json().catch(() => ({}));
-        if (r.status === 401) {
-          srTestResult.className = "sr-test-result err";
-          srTestResult.textContent = "✗ 需要 OVS_CONTROL_API_KEY 鉴权 (HTTP 401)";
-          return;
-        }
-        if (data.ok) {
-          const names = (data.actions || []).map((a) => a.key).join(", ");
-          srTestResult.className = "sr-test-result ok";
-          srTestResult.textContent =
-            "✓ 连接成功（HTTP " + data.http_status + "），共发现 " + data.action_count + " 个动作" +
-            (names ? "：" + names : "");
-        } else if (data.auth_required) {
-          srTestResult.className = "sr-test-result warn";
-          srTestResult.textContent = "⚠ " + (data.error || "机械臂已开启鉴权，请在配对面板填入外部接入码");
-        } else {
-          srTestResult.className = "sr-test-result err";
-          srTestResult.textContent = "✗ 测试失败：" + (data.error || data.message || ("HTTP " + r.status));
-        }
-      } catch (e) {
-        srTestResult.className = "sr-test-result err";
-        srTestResult.textContent = "✗ 请求异常：" + e.message;
-      } finally {
-        btnSrTest.disabled = false;
-      }
-    });
-  }
-  if (srArmForm) {
-    srArmForm.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const url = srArmUrl.value.trim();
-      if (!url) {
-        srTestResult.className = "sr-test-result err";
-        srTestResult.textContent = "请填写合法的 Arm Base URL（http:// 或 https://）";
-        return;
-      }
-      const payload = { base_url: url };
-      const rawTok = srArmToken.value.trim();
-      if (srClearToken.checked) {
-        payload.token = "";
-      } else if (rawTok) {
-        payload.token = rawTok;
-      }
-      btnSrSave.disabled = true;
-      try {
-        const r = await fetch("/api/showroom/arm", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        const data = await r.json().catch(() => ({}));
-        if (r.status === 401) {
-          srTestResult.className = "sr-test-result err";
-          srTestResult.textContent = "✗ 需要 OVS_CONTROL_API_KEY 鉴权 (HTTP 401)";
-          return;
-        }
-        if (!r.ok) {
-          srTestResult.className = "sr-test-result err";
-          srTestResult.textContent = "✗ 保存失败：" + (data.message || ("HTTP " + r.status));
-          return;
-        }
-        showroomArmUrlDirty = false;
-        srArmToken.value = "";
-        srClearToken.checked = false;
-        renderShowroomStatus(data);
-        srTestResult.className = "sr-test-result ok";
-        srTestResult.textContent = "✓ 配对配置已保存并立即触发目录同步";
-        showToast("机械臂配对已保存", "success");
-      } catch (e) {
-        srTestResult.className = "sr-test-result err";
-        srTestResult.textContent = "✗ 保存异常：" + e.message;
-      } finally {
-        btnSrSave.disabled = false;
-      }
-    });
-  }
-  if (btnSrUnpair) {
-    btnSrUnpair.addEventListener("click", async () => {
-      btnSrUnpair.disabled = true;
-      try {
-        const r = await fetch("/api/showroom/arm", { method: "DELETE" });
-        const data = await r.json().catch(() => ({}));
-        if (r.status === 401) { showToast("需要 OVS_CONTROL_API_KEY 鉴权 (HTTP 401)", "error"); return; }
-        if (!r.ok) {
-          showToast("断开配对失败: HTTP " + r.status, "error");
-          return;
-        }
-        showroomArmUrlDirty = false;
-        srArmToken.value = "";
-        srClearToken.checked = false;
-        renderShowroomStatus(data);
-        srTestResult.className = "sr-test-result";
-        srTestResult.textContent = "已断开机械臂配对（语音端保持独立运行）";
-        showToast("已断开机械臂配对", "success");
-      } catch (e) {
-        showToast("断开配对失败: " + e.message, "error");
-      } finally {
-        btnSrUnpair.disabled = false;
-      }
-    });
-  }
-
-  // ── Dashboard bootstrap (passwordless internal panel by default) ──
-  async function bootstrapDashboard() {
-    wsAllowed = true;
-    connect();
-    refreshModes();
-    const srMeta = document.querySelector('meta[name="ovs-showroom"]');
-    if (srMeta && srMeta.getAttribute("content") === "1") {
-      const hasSr = await refreshShowroomStatus({ silent: true });
-      if (hasSr) startShowroomPolling();
-    } else {
-      loadMcpServers({ silent: true });
-    }
-  }
-  bootstrapDashboard();
+  connect();
 })();

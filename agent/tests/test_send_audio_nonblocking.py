@@ -129,6 +129,8 @@ async def test_playback_uses_callback_buffer_and_stop_clears_it():
     audio._playback_response_id = None
     audio._discard_playback = False
     audio._is_playing = False
+    audio._output_volume = 1.0
+    audio._output_muted = False
     audio._output_stream = object()
     audio.output_sr = 24000
     audio._source_sr = 24000

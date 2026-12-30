@@ -197,6 +197,32 @@ overwriting the buffer with it) truncates: the production agent used to overwrit
 `_last_user_utterance_text` per final, which is exactly the "head kept, tail
 dropped" row of the table above. Accumulate instead.
 
+## ASR hotword / context bias
+
+`openvoicestream` stays a pure speech engine with no hardcoded domain vocabulary.
+Callers pass per-request (`POST /asr`, `POST /v1/asr`) or per-session
+(`WS /asr/stream`, `WS /v2v/stream`) `context`, or operators configure
+language-isolated defaults:
+
+| Var | Purpose | Default |
+|---|---|---|
+| `OVS_ASR_CONTEXT_FILE_<LANG>` | Per-language hotword file (e.g. `OVS_ASR_CONTEXT_FILE_ZH`, `OVS_ASR_CONTEXT_FILE_EN`; mtime-cached) | _(unset)_ |
+| `OVS_ASR_CONTEXT_PROMPT_<LANG>` | Per-language inline hotword text | _(unset)_ |
+| `OVS_ASR_CONTEXT_DIR` | Directory containing `<lang>.txt` files (e.g. `zh.txt`, `en.txt`) | _(unset)_ |
+| `OVS_ASR_CONTEXT_FILE` / `OVS_ASR_CONTEXT_PROMPT` | Single-language fallback when no per-language var/dir is set (ignored when `language=auto`) | _(unset)_ |
+| `OVS_ASR_CONTEXT_MAX_CHARS` | Maximum allowed context length in characters | `4096` |
+| `OVS_ASR_FORCE_ACCUMULATE` | Operator override (`1`/`true`/`yes`) forcing `stream_mode="accumulate"` on `jetson.trt_edge_llm` even when a profile owns `EDGE_LLM_ASR_STREAM_MODE` | _(unset)_ |
+| `OVS_ASR_STREAM_MODE` | Operator override for `EDGE_LLM_ASR_STREAM_MODE` (preserves `max_slots` and `require_ifb`) | _(unset)_ |
+| `OVS_ASR_MIN_SINGLE_SEGMENT_S` | Optional single-segment short-audio minimum (seconds) forwarded to `TRTEdgeLLMASRConfig.min_single_segment_s` when supported by the installed `voxedge` build | _(unset)_ |
+
+**Isolation rules:**
+- `language="auto"` (or empty / `detect` / `default`) **never** injects server-side
+  default hotwords, preventing monolingual hotword lists from biasing language
+  detection.
+- Per-language configs (`*_ZH`, `*_EN`, `OVS_ASR_CONTEXT_DIR`) are strictly
+  isolated per normalized language tag (`zh`/`Chinese`/`zh-CN` → `zh`,
+  `en`/`English`/`en-US` → `en`).
+
 ## Stuck ASR worker diagnostics
 
 `/asr/stream` tracks in-flight native operations (`accept_waveform`,

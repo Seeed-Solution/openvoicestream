@@ -412,3 +412,244 @@ async def test_base_app_local_audio_capability_controls_mic_skip():
     app._wake_mic_skip_until = 0.0
     await app.wake(source="http")
     assert app._wake_mic_skip_until == 0.0
+
+
+def test_sherpa_backend_reset_stream_delegates():
+    FakeSpotter.loads = 0
+    module = SimpleNamespace(KeywordSpotter=FakeSpotter)
+    backend = SherpaKwsBackend({"tokens": "t", "encoder": "e", "decoder": "d", "joiner": "j"}, module=module)
+    # Safe no-op before load or with None stream.
+    backend.reset_stream(None)
+    stream = backend.create_stream(CompiledKeywords(("a",), "A\n"))
+    stream.keyword = "A"
+    backend.reset_stream(stream)
+    assert stream.keyword == ""
+
+
+class RotationFakeBackend:
+    def __init__(
+        self,
+        *,
+        trigger_on_stream_index: int | None = None,
+        trigger_on_stream_indices: set[int] | None = None,
+        trigger_on_call: int | None = None,
+        fail_create_after: int | None = None,
+    ):
+        self.streams: list[dict] = []
+        self.calls: list[int] = []
+        self.resets: list[int] = []
+        self._trigger_indices: set[int] = set(trigger_on_stream_indices or ())
+        if trigger_on_stream_index is not None:
+            self._trigger_indices.add(trigger_on_stream_index)
+        self._trigger_call = trigger_on_call
+        self._fail_create_after = fail_create_after
+        self._call_count_by_stream: dict[int, int] = {}
+
+    def create_stream(self, compiled):
+        if self._fail_create_after is not None and len(self.streams) >= self._fail_create_after:
+            raise RuntimeError("warmup alloc failed")
+        s = {"idx": len(self.streams), "keywords": compiled.keywords}
+        self.streams.append(s)
+        return s
+
+    def detect(self, stream, samples, sample_rate):
+        idx = stream["idx"]
+        self.calls.append(idx)
+        c = self._call_count_by_stream.get(idx, 0) + 1
+        self._call_count_by_stream[idx] = c
+        if idx in self._trigger_indices and (self._trigger_call is None or c == self._trigger_call):
+            self._trigger_indices.discard(idx)
+            return stream["keywords"]
+        return None
+
+    def reset_stream(self, stream):
+        self.resets.append(stream["idx"])
+
+
+def test_runtime_kws_staggered_rotation_creates_warmup_and_promotes():
+    app = FakeApp()
+    backend = RotationFakeBackend()
+    # At 16kHz: chunk=1600 samples (0.1s). rotate_s=0.4 (6400), warmup_s=0.2 (3200).
+    source = RuntimeKwsSource(
+        app,
+        phrases=["Hey Seeed"],
+        compiler=FakeCompiler(),
+        backend=backend,
+        cooldown_s=0,
+        stream_rotate_s=0.4,
+        stream_warmup_s=0.2,
+    )
+    assert source.setup()
+    assert len(backend.streams) == 1
+    samples = np.zeros(1600, dtype=np.float32)
+
+    # Chunk 1 (0.1s): primary only
+    assert source._process_samples(samples, 16000) is None
+    assert len(backend.streams) == 1
+
+    # Chunk 2 (0.2s >= rotate-warmup): warmup stream created and fed
+    assert source._process_samples(samples, 16000) is None
+    assert len(backend.streams) == 2
+    assert source._warm_stream is backend.streams[1]
+
+    # Chunks 3 & 4 (0.4s >= rotate): warmup promoted to primary, old stream retired
+    assert source._process_samples(samples, 16000) is None
+    assert source._process_samples(samples, 16000) is None
+    assert source._stream is backend.streams[1]
+    assert source._warm_stream is None
+
+    # Chunk 5: old stream 0 must NOT receive audio anymore
+    backend.calls.clear()
+    assert source._process_samples(samples, 16000) is None
+    assert 0 not in backend.calls
+    assert 1 in backend.calls
+
+
+def test_runtime_kws_warmup_hit_triggers_once_and_resets_counters():
+    app = FakeApp()
+    backend = RotationFakeBackend(trigger_on_stream_index=1, trigger_on_call=1)
+    source = RuntimeKwsSource(
+        app,
+        phrases=["Hey Seeed"],
+        compiler=FakeCompiler(),
+        backend=backend,
+        cooldown_s=0,
+        stream_rotate_s=0.4,
+        stream_warmup_s=0.2,
+    )
+    assert source.setup()
+    samples = np.zeros(1600, dtype=np.float32)
+    assert source._process_samples(samples, 16000) is None
+    assert source._process_samples(samples, 16000) == "Hey Seeed"
+    assert source._warm_stream is None
+    assert source._stream_samples == 0
+    assert 0 in backend.resets
+    assert 1 in backend.resets
+
+
+def test_runtime_kws_simultaneous_primary_and_warmup_hit_returns_once():
+    app = FakeApp()
+    # Both stream 0 (on its 2nd call) and stream 1 (on its 1st call) trigger on the same chunk.
+    class DualHitBackend(RotationFakeBackend):
+        def detect(self, stream, samples, sample_rate):
+            idx = stream["idx"]
+            self.calls.append(idx)
+            c = self._call_count_by_stream.get(idx, 0) + 1
+            self._call_count_by_stream[idx] = c
+            if (idx == 0 and c == 2) or (idx == 1 and c == 1):
+                return f"kw_{idx}"
+            return None
+
+    backend = DualHitBackend()
+    source = RuntimeKwsSource(
+        app,
+        phrases=["Hey Seeed"],
+        compiler=FakeCompiler(),
+        backend=backend,
+        cooldown_s=0,
+        stream_rotate_s=0.4,
+        stream_warmup_s=0.2,
+    )
+    assert source.setup()
+    samples = np.zeros(1600, dtype=np.float32)
+    assert source._process_samples(samples, 16000) is None
+    assert source._process_samples(samples, 16000) == "kw_0"
+    assert source._warm_stream is None
+    assert source._stream_samples == 0
+    assert 0 in backend.resets
+    assert 1 in backend.resets
+
+
+def test_runtime_kws_warmup_create_failure_degrades_gracefully():
+    app = FakeApp()
+    backend = RotationFakeBackend(fail_create_after=1)
+    source = RuntimeKwsSource(
+        app,
+        phrases=["Hey Seeed"],
+        compiler=FakeCompiler(),
+        backend=backend,
+        cooldown_s=0,
+        stream_rotate_s=0.4,
+        stream_warmup_s=0.2,
+    )
+    assert source.setup()
+    samples = np.zeros(1600, dtype=np.float32)
+    for _ in range(5):
+        assert source._process_samples(samples, 16000) is None
+    assert source._stream is backend.streams[0]
+    assert source._warm_stream is None
+
+
+@pytest.mark.asyncio
+async def test_runtime_kws_update_phrases_discards_old_warmup():
+    app = FakeApp()
+    backend = RotationFakeBackend()
+    source = RuntimeKwsSource(
+        app,
+        phrases=["old"],
+        compiler=FakeCompiler(),
+        backend=backend,
+        cooldown_s=0,
+        stream_rotate_s=0.4,
+        stream_warmup_s=0.2,
+    )
+    assert source.setup()
+    samples = np.zeros(1600, dtype=np.float32)
+    assert source._process_samples(samples, 16000) is None
+    assert source._process_samples(samples, 16000) is None
+    assert source._warm_stream is backend.streams[1]
+
+    # Hot update phrases -> drops old warm stream, resets counters, installs idx=2
+    await source.update_phrases(["new phrase"])
+    assert source._warm_stream is None
+    assert source._stream_samples == 0
+    assert source._stream is backend.streams[2]
+
+    # Further chunks run on idx=2, never promoting old warm idx=1
+    for _ in range(3):
+        assert source._process_samples(samples, 16000) is None
+    assert source._stream is not backend.streams[1]
+    assert source.phrases == ("new phrase",)
+
+
+def test_runtime_kws_zero_warmup_boundary():
+    app = FakeApp()
+    backend = RotationFakeBackend()
+    source = RuntimeKwsSource(
+        app,
+        phrases=["Hey Seeed"],
+        compiler=FakeCompiler(),
+        backend=backend,
+        cooldown_s=0,
+        stream_rotate_s=0.2,
+        stream_warmup_s=0.0,
+    )
+    assert source.setup()
+    samples = np.zeros(1600, dtype=np.float32)
+    assert source._process_samples(samples, 16000) is None
+    assert len(backend.streams) == 1
+    assert source._process_samples(samples, 16000) is None
+    assert len(backend.streams) == 2
+    assert source._stream is backend.streams[1]
+    assert source._warm_stream is None
+
+
+def test_runtime_kws_rotation_disabled_when_zero():
+    app = FakeApp()
+    backend = RotationFakeBackend()
+    source = RuntimeKwsSource(
+        app,
+        phrases=["Hey Seeed"],
+        compiler=FakeCompiler(),
+        backend=backend,
+        cooldown_s=0,
+        stream_rotate_s=0,
+        stream_warmup_s=3.0,
+    )
+    assert source._stream_warmup_s == 0.0
+    assert source.setup()
+    samples = np.zeros(1600, dtype=np.float32)
+    for _ in range(10):
+        assert source._process_samples(samples, 16000) is None
+    assert len(backend.streams) == 1
+    assert source._warm_stream is None

@@ -1,7 +1,7 @@
 """ShowroomDirectorApp: deterministic showroom voice + button director.
 
 Follows ConversationApp template (MultiModeApp + TappedAudioIO + optional
-RuntimeKwsSource) with strict showroom invariants:
+AsrWakeSource) with strict showroom invariants:
   - Client-loop ONLY (refuses startup if server_loop or OVS_AGENT_SERVER_LOOP=1)
   - tools_enabled MUST be False; dedicated empty ToolRegistry (arm is NEVER an LLM tool)
   - Strict metadata.showroom YAML & env token validation at startup
@@ -13,11 +13,10 @@ RuntimeKwsSource) with strict showroom invariants:
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import json
 import logging
 import math
-import shutil
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -25,14 +24,15 @@ from ovs_agent.app_base import _join_asr_segment_text
 from ovs_agent.app_mode import ModeManager
 from ovs_agent.apps.multi_mode.app import MultiModeApp
 from ovs_agent.audio.tapped_audio_io import TappedAudioIO
-from ovs_agent.kws import PhraseCompiler
 from ovs_agent.plugin import Plugin
+from ovs_agent.plugins.console_host import ConsoleExtensionSpec
 from ovs_agent.plugins.debug_dashboard import (
     load_agent_settings_overrides,
     resolve_agent_settings_state_path,
 )
+from ovs_agent.plugins.doa_lock import DoaLockPlugin
 from ovs_agent.tools import ToolRegistry
-from ovs_agent.wake_sources.runtime_kws import RuntimeKwsSource
+from ovs_agent.wake_sources.asr_wake import AsrWakeSource, normalise_wake_phrases
 
 from .arm_client import ARM_AUTH_REQUIRED_HINT, ArmClient, ArmTargetStore
 from .catalog import CatalogSync
@@ -73,197 +73,6 @@ def _load_persisted_phrases(wake: dict, fallback: list[str]) -> list[str]:
     """Load optional runtime wake-word override without mutating shipped YAML."""
     persisted, _ = _read_persisted_phrases_info(wake)
     return persisted if persisted is not None else fallback
-
-
-def _validate_showroom_kws_assets(
-    model_config: dict[str, Any],
-    compiler_config: dict[str, Any],
-) -> None:
-    """Fail fast with a distinct RuntimeError when KWS model files or deps are missing."""
-    if importlib.util.find_spec("sherpa_onnx") is None:
-        raise RuntimeError(
-            "runtime KWS dependency missing: python package 'sherpa_onnx' is not installed"
-        )
-    cli = str(compiler_config.get("cli") or "sherpa-onnx-cli")
-    cli_has_sep = "/" in cli or "\\" in cli
-    if cli_has_sep:
-        if not Path(cli).is_file():
-            raise RuntimeError(f"runtime KWS dependency missing: CLI {cli!r} not found")
-    elif shutil.which(cli) is None:
-        raise RuntimeError(f"runtime KWS dependency missing: CLI {cli!r} not found on PATH")
-
-    tokens_type = str(compiler_config.get("tokens_type") or "phone+ppinyin").strip().lower()
-    uses_bpe = "bpe" in tokens_type
-    asset_checks: list[tuple[str, str]] = [
-        ("tokens", str(compiler_config.get("tokens") or model_config.get("tokens") or "")),
-    ]
-    if uses_bpe:
-        asset_checks.append(("bpe_model", str(compiler_config.get("bpe_model") or "")))
-    if (not uses_bpe) or ("phone" in tokens_type) or ("lexicon" in tokens_type):
-        asset_checks.append(("lexicon", str(compiler_config.get("lexicon") or "")))
-    asset_checks.extend(
-        (
-            ("encoder", str(model_config.get("encoder") or "")),
-            ("decoder", str(model_config.get("decoder") or "")),
-            ("joiner", str(model_config.get("joiner") or "")),
-        )
-    )
-    missing: list[str] = []
-    for name, raw_path in asset_checks:
-        if not raw_path or not Path(raw_path).is_file():
-            missing.append(f"{name}={raw_path!r}")
-    if missing:
-        raise RuntimeError(
-            "runtime KWS model asset missing: " + ", ".join(missing)
-        )
-
-
-def _resolve_showroom_kws_phrases(
-    wake: dict[str, Any],
-    base_phrases: list[str],
-    *,
-    model_config: dict[str, Any],
-    compiler_config: dict[str, Any],
-    required: bool,
-    compiler: Any | None = None,
-) -> tuple[list[str], Any | None, Any]:
-    """Validate KWS assets and compile effective wake phrases for showroom_director.
-
-    - Missing model files / CLI / sherpa_onnx raise RuntimeError (when required).
-    - Invalid persisted phrases in state_path log a WARNING, leave the file
-      untouched, and fall back to base_phrases (.env/YAML).
-    - Invalid base_phrases raise ValueError naming the offending phrase (when required).
-    """
-    kws_compiler = compiler or PhraseCompiler(
-        tokens=str(compiler_config.get("tokens") or model_config.get("tokens") or ""),
-        lexicon=str(compiler_config.get("lexicon") or ""),
-        bpe_model=str(compiler_config.get("bpe_model") or ""),
-        cli=str(compiler_config.get("cli", "sherpa-onnx-cli")),
-        tokens_type=str(compiler_config.get("tokens_type") or "phone+ppinyin"),
-        timeout_s=float(compiler_config.get("timeout_s", 10.0)),
-    )
-    persisted, state_path = _read_persisted_phrases_info(wake)
-    if compiler is None:
-        try:
-            _validate_showroom_kws_assets(model_config, compiler_config)
-        except RuntimeError:
-            if required:
-                raise
-            logger.warning("runtime KWS assets unavailable; keeping configured phrases", exc_info=True)
-            return (persisted or base_phrases), None, kws_compiler
-
-    if persisted is not None:
-        try:
-            compiled = kws_compiler.compile(persisted)
-            return list(compiled.phrases), compiled, kws_compiler
-        except (FileNotFoundError, OSError) as exc:
-            if required:
-                raise RuntimeError(f"runtime KWS dependency missing: {exc}") from exc
-            logger.warning("runtime KWS compiler failed for persisted state %s: %s", state_path, exc)
-            return base_phrases, None, kws_compiler
-        except (ValueError, TimeoutError) as exc:
-            logger.warning(
-                "persisted wake-word state %s failed to compile (%s); "
-                "falling back to configured phrases %r without modifying file",
-                state_path,
-                exc,
-                base_phrases,
-            )
-
-    try:
-        compiled = kws_compiler.compile(base_phrases)
-        return list(compiled.phrases), compiled, kws_compiler
-    except (FileNotFoundError, OSError) as exc:
-        if required:
-            raise RuntimeError(f"runtime KWS dependency missing: {exc}") from exc
-        logger.warning("runtime KWS compiler unavailable: %s", exc)
-        return base_phrases, None, kws_compiler
-    except (ValueError, TimeoutError) as exc:
-        if required:
-            raise ValueError(
-                f"invalid configured wake phrase(s) {base_phrases!r}: {exc}"
-            ) from exc
-        logger.warning("configured wake phrase(s) %r failed to compile: %s", base_phrases, exc)
-        return base_phrases, None, kws_compiler
-
-
-class ShowroomDirectorKwsSource(RuntimeKwsSource):
-    """RuntimeKwsSource variant for ShowroomDirectorApp that refuses silent fake-alive."""
-
-    def __init__(
-        self,
-        app: Any,
-        *,
-        phrases: list[str] | tuple[str, ...],
-        model_config: dict[str, Any] | None = None,
-        compiler_config: dict[str, Any] | None = None,
-        cooldown_s: float = 2.0,
-        backend: Any = None,
-        compiler: Any = None,
-        precompiled: Any = None,
-        required: bool = True,
-    ) -> None:
-        super().__init__(
-            app,
-            phrases=phrases,
-            model_config=model_config,
-            compiler_config=compiler_config,
-            cooldown_s=cooldown_s,
-            backend=backend,
-            compiler=compiler,
-        )
-        self._precompiled = precompiled
-        self._required = bool(required)
-
-    def setup(self) -> bool:
-        try:
-            compiled = self._precompiled or self._compiler.compile(self._phrases)
-        except (FileNotFoundError, OSError) as exc:
-            if self._required:
-                raise RuntimeError(f"runtime KWS dependency missing: {exc}") from exc
-            logger.exception("runtime KWS setup failed; wake source disabled")
-            return False
-        except (ValueError, TimeoutError):
-            if self._required:
-                raise
-            logger.exception("runtime KWS setup failed; wake source disabled")
-            return False
-        except Exception as exc:
-            if self._required:
-                raise RuntimeError(f"runtime KWS compilation failed: {exc}") from exc
-            logger.exception("runtime KWS setup failed; wake source disabled")
-            return False
-
-        try:
-            stream = self._backend.create_stream(compiled)
-        except (ImportError, ModuleNotFoundError) as exc:
-            if self._required:
-                raise RuntimeError(f"runtime KWS dependency missing: {exc}") from exc
-            logger.exception("runtime KWS setup failed; wake source disabled")
-            return False
-        except FileNotFoundError as exc:
-            if self._required:
-                raise RuntimeError(f"runtime KWS model asset missing: {exc}") from exc
-            logger.exception("runtime KWS setup failed; wake source disabled")
-            return False
-        except RuntimeError:
-            if self._required:
-                raise
-            logger.exception("runtime KWS setup failed; wake source disabled")
-            return False
-        except Exception as exc:
-            if self._required:
-                raise RuntimeError(
-                    f"runtime KWS model/backend initialization failed: {exc}"
-                ) from exc
-            logger.exception("runtime KWS setup failed; wake source disabled")
-            return False
-
-        self._precompiled = None
-        self._phrases = compiled.phrases
-        self._stream = stream
-        logger.info("ShowroomDirectorKwsSource ready: %d phrase(s)", len(self._phrases))
-        return True
 
 
 class ShowroomStopBridgePlugin(Plugin):
@@ -373,6 +182,9 @@ class ShowroomDirectorApp(MultiModeApp):
     """Universal showroom voice & button director."""
 
     AUDIO_IO_CLASS = TappedAudioIO
+    dashboard_default_view: str = "console"
+    has_modes: bool = False
+    dashboard_settings_skip_keys: tuple[str, ...] = ("exit_words",)
     dashboard_control_auth_prefixes: tuple[str, ...] = ("/api/showroom/",)
 
     def __init__(self, config: Any) -> None:
@@ -392,31 +204,44 @@ class ShowroomDirectorApp(MultiModeApp):
             )
         meta = dict(getattr(config, "metadata", None) or {})
 
-        # 2. Wake-word phrase setup (mirrors ConversationApp) before showroom
-        #    self-trigger validation so wake_phrases are active in the router check.
+        # 2. Wake-word phrase setup before showroom self-trigger validation
+        #    so wake_phrases are active in the router check.
         wake = dict(meta.get("wakeword", {}) or {})
-        kws_enabled = (
+        raw_backend = str(wake.get("backend", "asr") or "").strip().lower()
+        wake_disabled = raw_backend in ("", "disabled", "none")
+        asr_wake_enabled = (
             getattr(config, "pipeline_mode", "always_on") == "wake_word"
-            and wake.get("backend") == "sherpa_onnx"
+            and bool(wake)
+            and not wake_disabled
         )
-        other_wake_sources = [s for s in (getattr(config, "wake_sources", None) or []) if s]
-        kws_required = kws_enabled and not other_wake_sources
-        wake_model = dict(wake.get("model", {}) or {})
-        wake_compiler_cfg = dict(wake.get("compiler", {}) or {})
-        phrases = wake.get("phrases") or []
-        if isinstance(phrases, str):
-            phrases = [phrases]
-        phrases = [str(p).strip() for p in phrases if str(p).strip()]
-        precompiled_kws: Any = None
-        kws_compiler: Any = None
-        if kws_enabled:
-            phrases, precompiled_kws, kws_compiler = _resolve_showroom_kws_phrases(
-                wake,
-                phrases,
-                model_config=wake_model,
-                compiler_config=wake_compiler_cfg,
-                required=kws_required,
+        if asr_wake_enabled and raw_backend != "asr":
+            logger.warning(
+                "legacy wakeword backend %r is deprecated for showroom_director; "
+                "falling back to 'asr' (AsrWakeSource)",
+                raw_backend,
             )
+        base_phrases = wake.get("phrases") or []
+        if isinstance(base_phrases, str):
+            base_phrases = [base_phrases]
+        base_phrases = [str(p).strip() for p in base_phrases if str(p).strip()]
+        phrases = base_phrases
+        if asr_wake_enabled:
+            persisted, state_path = _read_persisted_phrases_info(wake)
+            resolved_phrases: tuple[str, ...] | None = None
+            if persisted is not None:
+                try:
+                    resolved_phrases = normalise_wake_phrases(persisted)
+                except ValueError as exc:
+                    logger.warning(
+                        "persisted wake-word state %s failed validation (%s); "
+                        "falling back to configured phrases %r without modifying file",
+                        state_path,
+                        exc,
+                        base_phrases,
+                    )
+            if resolved_phrases is None:
+                resolved_phrases = normalise_wake_phrases(base_phrases)
+            phrases = list(resolved_phrases)
             existing = [
                 str(p).strip()
                 for p in (getattr(config, "wake_phrases", []) or [])
@@ -535,19 +360,29 @@ class ShowroomDirectorApp(MultiModeApp):
         self.modes = ModeManager(self._make_mode_ctx)
         self.modes.register(self.showroom_mode)
 
-        if kws_enabled:
+        if asr_wake_enabled:
             self.register(
-                ShowroomDirectorKwsSource(
+                AsrWakeSource(
                     self,
                     phrases=phrases,
-                    model_config=wake_model,
-                    compiler_config=wake_compiler_cfg,
+                    model_name=str(wake.get("model_name") or "Qwen3-ASR-0.6B"),
+                    min_rms=float(wake.get("min_rms", 0.035)),
+                    silence_ms=int(float(wake.get("silence_ms", 450))),
+                    max_speech_ms=int(float(wake.get("max_speech_ms", 3000))),
                     cooldown_s=float(wake.get("cooldown_s", 2.0)),
-                    compiler=kws_compiler,
-                    precompiled=precompiled_kws,
-                    required=kws_required,
                 )
             )
+
+        doa_cfg = meta.get("doa_lock") if isinstance(meta.get("doa_lock"), dict) else {}
+        self.register(
+            DoaLockPlugin(
+                self,
+                enabled=doa_cfg.get("enabled", True),
+                tolerance_deg=doa_cfg.get("tolerance_deg", 25.0),
+                lock_duration_s=doa_cfg.get("lock_duration_s", 15.0),
+                agc_max_gain=doa_cfg.get("agc_max_gain", 8.0),
+            )
+        )
 
         # Start catalog polling only after every construction step succeeded
         # (avoids leaking a task when construction fails partway).
@@ -561,6 +396,12 @@ class ShowroomDirectorApp(MultiModeApp):
                 pass
             else:
                 self.catalog_sync.start()
+
+    def asr_command_phrases(self) -> Iterator[str]:
+        """Bias the current validated catalog and stop phrases on each connection."""
+        yield from self.showroom_config.stop_phrases
+        for action in self.catalog_sync.current().actions.values():
+            yield from action.phrases
 
     @property
     def showroom_router(self) -> Any:
@@ -681,7 +522,7 @@ class ShowroomDirectorApp(MultiModeApp):
             service.record_asr(text, language=detected_language)
         await super().on_user_utterance(text, detected_language)
 
-    def register_dashboard_routes(self, web_app: Any, dashboard: Any) -> None:  # noqa: ARG002
+    def register_dashboard_routes(self, web_app: Any, dashboard: Any) -> None:
         """Mount showroom button, pairing, observability, and health endpoints onto :18000."""
         # Re-verify bind security right before binding the socket.
         validate_dashboard_bind_security()
@@ -696,6 +537,34 @@ class ShowroomDirectorApp(MultiModeApp):
         web_app.router.add_post("/api/showroom/arm/test", self._api_showroom_arm_test)
         web_app.router.add_put("/api/showroom/arm", self._api_showroom_arm_put)
         web_app.router.add_delete("/api/showroom/arm", self._api_showroom_arm_delete)
+
+        # Register the generic Action Bridge console UI extension on the 3-slot host.
+        console = getattr(dashboard, "console", None)
+        register_ext = getattr(console, "register_extension", None)
+        if callable(register_ext):
+            existing = getattr(console, "_extensions", {})
+            if not isinstance(existing, dict) or "action_bridge" not in existing:
+                ext_dir = (
+                    Path(__file__).resolve().parents[2]
+                    / "plugins"
+                    / "static"
+                    / "extensions"
+                    / "action_bridge"
+                )
+                register_ext(
+                    ConsoleExtensionSpec(
+                        id="action_bridge",
+                        title="Action Bridge",
+                        entry_js="index.js",
+                        style_css="style.css",
+                        slots=("header_badge", "side_panel", "settings_tab"),
+                        static_dir=ext_dir,
+                        client_config={
+                            "api_base": "/api/showroom",
+                            "wake_endpoint": "/api/showroom/wake",
+                        },
+                    )
+                )
 
     async def _api_showroom_health(self, request: Any) -> Any:  # noqa: ARG002
         from aiohttp import web
@@ -1033,6 +902,5 @@ App = ShowroomDirectorApp
 __all__ = [
     "App",
     "ShowroomDirectorApp",
-    "ShowroomDirectorKwsSource",
     "ShowroomStopBridgePlugin",
 ]

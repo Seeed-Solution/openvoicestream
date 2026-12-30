@@ -11,7 +11,7 @@ from ovs_agent.llm.noop import NoopLLM
 from ovs_agent.plugins.llm_availability import LLMUnavailable
 
 from .catalog import ActionSnapshot
-from .config import ShowroomConfig
+from .config import ShowroomConfig, locked_reply_language
 from .router import RouteKind, ShowroomRouter
 from .service import ShowroomService
 
@@ -90,11 +90,12 @@ class ShowroomMode(AppMode):
             if (callable(sl_fn) and sl_fn()) or bool(getattr(cfg, "server_loop", False)):
                 raise RuntimeError("showroom_director forbids server-loop mode")
 
+        locked = locked_reply_language(getattr(ctx, "config", None))
         if isinstance(getattr(ctx, "llm", None), NoopLLM) or (
             cfg is not None and not str(getattr(cfg, "llm_base_url", "") or "").strip()
         ):
             logger.info("LLM not configured; speaking fixed showroom fallback")
-            fallback_text = self.config.reply_text("llm_unavailable", utterance=text)
+            fallback_text = self.config.reply_text("llm_unavailable", utterance=text, locked_language=locked)
             self.service.record_spoken_text(fallback_text)
             await ctx.speak(fallback_text)
             return
@@ -105,7 +106,7 @@ class ShowroomMode(AppMode):
             raise
         except (LLMUnavailable, LLMTimeoutError) as exc:
             logger.warning("LLM unavailable during showroom chat (%s); speaking fallback", exc)
-            fallback_text = self.config.reply_text("llm_unavailable", utterance=text)
+            fallback_text = self.config.reply_text("llm_unavailable", utterance=text, locked_language=locked)
             self.service.record_spoken_text(fallback_text)
             await ctx.speak(fallback_text)
         except Exception as exc:
@@ -116,7 +117,7 @@ class ShowroomMode(AppMode):
                 type(exc).__name__,
                 exc,
             )
-            fallback_text = self.config.reply_text("llm_unavailable", utterance=text)
+            fallback_text = self.config.reply_text("llm_unavailable", utterance=text, locked_language=locked)
             self.service.record_spoken_text(fallback_text)
             await ctx.speak(fallback_text)
 
@@ -159,7 +160,11 @@ class ShowroomMode(AppMode):
 
         if decision.kind == RouteKind.AMBIGUOUS:
             self.service.record_route("AMBIGUOUS", None, text)
-            ambiguous_text = self.config.reply_text("ambiguous", utterance=text)
+            ambiguous_text = self.config.reply_text(
+                "ambiguous",
+                utterance=text,
+                locked_language=locked_reply_language(getattr(ctx, "config", None)),
+            )
             self.service.record_spoken_text(ambiguous_text)
             await ctx.speak(ambiguous_text)
             return
@@ -190,7 +195,11 @@ class ShowroomMode(AppMode):
         if not self.config.dialogue_enabled:
             if not self._hint_spoken_this_wake:
                 self._hint_spoken_this_wake = True
-                hint_text = self.config.reply_text("action_only_hint", utterance=text)
+                hint_text = self.config.reply_text(
+                    "action_only_hint",
+                    utterance=text,
+                    locked_language=locked_reply_language(getattr(ctx, "config", None)),
+                )
                 self.service.record_spoken_text(hint_text)
                 await ctx.speak(hint_text)
             else:

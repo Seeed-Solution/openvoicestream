@@ -188,6 +188,7 @@ def _make_config(
         tools_enabled=False,
         pipeline_mode="always_on",
         default_mode="showroom",
+        slv_config={"asr_language": "auto", "tts_language": "auto"},
         metadata={
             "dashboard_port": 0,
             "showroom": _base_showroom_meta(tmp_path, arm=arm, omit_arm=omit_arm),
@@ -502,16 +503,34 @@ async def test_dashboard_passwordless_default_cross_origin_guard_and_optional_ap
 
     try:
         async with aiohttp.ClientSession() as http:
-            # 1) Passwordless by default: no auth wall, /api/auth/* removed (404), core endpoints open (200)
+            # 1) Passwordless by default: / serves Console, /debug serves legacy dashboard,
+            #    /api/auth/* removed (404), core endpoints open (200)
             async with http.get(f"{base}/") as r:
                 assert r.status == 200
-                html = await r.text()
-                assert "authOverlay" not in html
-                assert "changePwModal" not in html
-                assert "btnChangePw" not in html
-                assert "btnLogout" not in html
-                assert "showroomSection" in html
-                assert 'name="ovs-showroom" content="1"' in html
+                console_html = await r.text()
+                assert "authOverlay" not in console_html
+                assert "changePwModal" not in console_html
+                assert "btnChangePw" not in console_html
+                assert "btnLogout" not in console_html
+                assert "/static/console/console.js" in console_html
+                assert "slotHeaderBadge" in console_html
+                assert "slotSidePanel" in console_html
+            async with http.get(f"{base}/console") as r:
+                assert r.status == 200
+                assert "/static/console/console.js" in await r.text()
+            async with http.get(f"{base}/debug") as r:
+                assert r.status == 200
+                debug_html = await r.text()
+                assert "showroomSection" not in debug_html
+                assert 'name="ovs-showroom"' not in debug_html
+                assert "/static/dashboard.js" in debug_html
+            async with http.get(f"{base}/api/console/capabilities") as r:
+                assert r.status == 200
+                caps = await r.json()
+                assert caps["default_view"] == "console"
+                assert caps["has_modes"] is False
+                ext_ids = [ext["id"] for ext in caps["extensions"]]
+                assert "action_bridge" in ext_ids
             async with http.get(f"{base}/static/dashboard.js") as r:
                 assert r.status == 200
             async with http.get(f"{base}/health") as r:
@@ -547,6 +566,13 @@ async def test_dashboard_passwordless_default_cross_origin_guard_and_optional_ap
                     req_kwargs["json"] = payload
                 async with http.request(method, f"{base}{path}", **req_kwargs) as r:
                     assert r.status == 403, f"cross-origin {method} {path} expected 403 got {r.status}"
+
+            async with http.post(
+                f"{base}/api/agent/settings",
+                headers={"Origin": base.replace("http://", "https://")},
+                json={"sleep_timeout_s": 60},
+            ) as r:
+                assert r.status == 403
 
             # Origin: null (sandboxed iframe / file://) on write request -> 403
             async with http.post(
@@ -843,52 +869,105 @@ async def test_showroom_wake_endpoint_auth_and_behavior(
 
 
 def test_showroom_dashboard_static_cleanup_and_guidance() -> None:
+    import re
+    import subprocess
+
     static_dir = Path(__file__).resolve().parents[1] / "ovs_agent" / "plugins" / "static"
     html = (static_dir / "dashboard.html").read_text(encoding="utf-8")
     css = (static_dir / "dashboard.css").read_text(encoding="utf-8")
     js = (static_dir / "dashboard.js").read_text(encoding="utf-8")
 
-    # Guidance & manual wake button in showroom card
-    assert (
-        "配对方向：由本语音端主动连接机械臂。在机械臂页面（:5000）右上角「设备与设置 → 外部接入」复制地址与接入码，填入下方并点「保存配对」。"
-        in html
-    )
-    assert 'id="btnSrWake"' in html
-    assert "手动唤醒" in html
+    # G3: legacy dashboard.{html,css,js} must be 100% purged of showroom hardcoding
+    for name, content in (("dashboard.html", html), ("dashboard.css", css), ("dashboard.js", js)):
+        for forbidden in (
+            "showroomSection",
+            "mode-showroom-director",
+            "srArmUrl",
+            "srActionBtns",
+            "ovs-showroom",
+        ):
+            assert forbidden not in content, f"{forbidden!r} leaked back into {name}"
 
-    # CSS hides irrelevant generic panels & duplicate controls in showroom_director mode
-    for selector in (
-        "body.mode-showroom-director #modeWrap",
-        "body.mode-showroom-director #btnWake",
-        "body.mode-showroom-director #btnSleep",
-        "body.mode-showroom-director #btnPTT",
-        "body.mode-showroom-director #btnAbort",
-        "body.mode-showroom-director #btnSrRefresh",
-        "body.mode-showroom-director #exitReplyField",
-        "body.mode-showroom-director #wordListsGroup",
-        "body.mode-showroom-director #setExitWords",
-        "body.mode-showroom-director #setExitReply",
-        "body.mode-showroom-director #setStopWords",
-        'body.mode-showroom-director .tabs .tab[data-tab="history"]',
-        "body.mode-showroom-director #tab-history",
-        "body.mode-showroom-director #llm-health-card",
-        "body.mode-showroom-director #llmEndpointSection",
-        "body.mode-showroom-director #msTab-mcp",
-        "body.mode-showroom-director #msTab-translator",
-    ):
-        assert selector in css, f"missing CSS rule for {selector}"
+    # All original DOM IDs in dashboard.html remain intact and globally unique
+    id_pat = re.compile(r'\bid="([^"]+)"')
+    cur_ids = id_pat.findall(html)
+    assert len(cur_ids) == len(set(cur_ids)), "duplicate DOM IDs detected in dashboard.html"
+    assert len(cur_ids) >= 169
+    try:
+        orig_html = subprocess.check_output(
+            ["git", "show", "origin/main:agent/ovs_agent/plugins/static/dashboard.html"],
+            stderr=subprocess.DEVNULL,
+        ).decode("utf-8")
+    except Exception:
+        orig_html = ""
+    if orig_html:
+        missing = set(id_pat.findall(orig_html)) - set(cur_ids)
+        assert not missing, f"missing protected DOM IDs relative to origin/main: {sorted(missing)}"
 
-    # HTML hard bounds & unit hints for retained inputs
-    assert 'id="setSleepTimeout" type="number" step="1" min="0" max="86400"' in html
-    assert "休眠超时（秒，0–86400；0 表示不休眠）" in html
-    assert 'id="setWakeReply" type="text" maxlength="200"' in html
-    assert "最多 200 字符，留空不播报" in html
-    assert 'id="wwPhrases" type="text" maxlength="200"' in html
-    assert 'id="srArmUrl" type="url" maxlength="256"' in html
-    assert 'id="srArmToken" type="password" maxlength="256"' in html
+    # Generic action_bridge extension hosts guidance, bounds, stop, and 3-slot contract
+    ext_dir = static_dir / "extensions" / "action_bridge"
+    ext_js = (ext_dir / "index.js").read_text(encoding="utf-8")
+    ext_css = (ext_dir / "style.css").read_text(encoding="utf-8")
 
-    # JS toggles body class, updates #sendInput placeholder, and calls /api/showroom/wake
-    assert 'document.body.classList.add("mode-showroom-director")' in js
-    assert 'document.body.classList.remove("mode-showroom-director")' in js
-    assert "模拟语音指令（如：dance / 停）…" in js
-    assert 'fetch("/api/showroom/wake"' in js
+    assert "export async function mount(" in ext_js
+    assert "export function unmount(" in ext_js
+    assert "ctx.apiFetch" in ext_js
+    assert "ctx.setStageOutcome" in ext_js
+    assert "ctx.openSettingsTab" in ext_js
+    assert "ctx.getLang" in ext_js
+    assert "ctx.onLangChange" in ext_js
+    assert "localStorage" not in ext_js
+    assert "maxLength = 256" in ext_js
+    assert "■ 停止动作" in ext_js
+    assert "■ Stop Action" in ext_js
+    assert "外部动作服务" in ext_js
+    assert "Action Bridge" in ext_js
+    assert "本语音端 (:18000)" in ext_js
+    assert "rejected" in ext_js
+    assert "var(--surface" in ext_css
+    assert "var(--border" in ext_css
+    assert "var(--text" in ext_css
+    assert "var(--accent" in ext_css
+    assert "var(--err" in ext_css
+
+
+@pytest.mark.asyncio
+async def test_showroom_console_capabilities_exposes_asr_wakeword(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("OVS_AGENT_SERVER_LOOP", "0")
+    monkeypatch.delenv("OVS_CONTROL_API_KEY", raising=False)
+    monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
+
+    cfg = _make_config(tmp_path)
+    cfg.pipeline_mode = "wake_word"
+    cfg.metadata["wakeword"] = {
+        "backend": "asr",
+        "model_name": "Qwen3-ASR-0.6B",
+        "state_path": str(tmp_path / "absent-wakeword.json"),
+        "phrases": ["HELLO ROBOT", "你好小智"],
+    }
+    app = ShowroomDirectorApp(cfg)
+    for plugin in app.plugins:
+        if getattr(plugin, "name", "") == "asr_wake":
+            assert plugin.setup() is True
+    dashboard, base = await _start_dashboard(app)
+    try:
+        async with aiohttp.ClientSession() as http:
+            async with http.get(f"{base}/api/console/capabilities") as r:
+                assert r.status == 200
+                caps = await r.json()
+        assert caps["has_modes"] is False
+        assert caps["has_kws"] is True
+        assert any(getattr(p, "name", "") == "doa_lock" for p in app.plugins)
+        assert isinstance(caps.get("doa_lock"), dict)
+        assert caps["doa_lock"]["enabled"] is True
+        ww = caps["wakeword"]
+        assert ww["backend"] == "asr"
+        assert ww["model_name"] == "Qwen3-ASR-0.6B"
+        assert ww["language_profile"] == "multilingual"
+        assert ww["phrases"] == ["HELLO ROBOT", "你好小智"]
+    finally:
+        await dashboard.stop()
+        await app.showroom_service.close()

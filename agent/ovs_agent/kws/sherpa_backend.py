@@ -89,6 +89,10 @@ class SherpaKwsBackend:
             # Older wheels expose the runtime keyword string positionally.
             return self._spotter.create_stream(compiled.keywords)
 
+    def reset_stream(self, stream) -> None:
+        if self._spotter is not None and stream is not None:
+            self._spotter.reset_stream(stream)
+
     def detect(self, stream, samples: np.ndarray, sample_rate: int) -> str | None:
         data = np.asarray(samples, dtype=np.float32)
         stream.accept_waveform(int(sample_rate), data)
