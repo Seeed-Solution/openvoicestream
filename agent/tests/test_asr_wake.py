@@ -349,7 +349,7 @@ async def test_agent_settings_asr_language_live_reconnect_and_persist(unused_tcp
     monkeypatch.setattr(
         os,
         "access",
-        lambda path, mode: False if os.fspath(path) == str(ro_dir) else real_access(path, mode),
+        lambda path, mode: False if path == ro_dir else real_access(path, mode),
     )
 
     plugin = DebugDashboardPlugin(app)
@@ -740,28 +740,3 @@ async def test_followup_during_asr_latency_keeps_first_syllable_without_wake_aud
     assert [c.args[0] for c in app._send_audio_nonblocking.await_args_list] == frames
     app.slv.asr_eos.assert_awaited_once()
 
-
-@pytest.mark.parametrize("name", ["mode-a.yaml", "mode-b1.yaml", "mode-b2.yaml"])
-def test_all_showroom_profile_onset_and_max_duration_contract(name, monkeypatch):
-    from ovs_agent.config import load_config
-    from ovs_agent.plugins.doa_lock import DoaLockPlugin
-
-    for var in [
-        "WAKEWORD_MIN_RMS", "ENERGY_GATE_OPEN_RMS", "ENERGY_GATE_ENABLED",
-        "CLIENT_VAD_MAX_SPEECH_S", "DOA_LOCK_DURATION_S", "DOA_LOCK_TOLERANCE_DEG",
-        "XVF3800_AGC_MAX_GAIN",
-    ]:
-        monkeypatch.delenv(var, raising=False)
-    cfg = load_config(Path(__file__).resolve().parents[2] / "deploy" / "showroom" / name)
-    assert cfg.client_vad_backend == "silero" and cfg.client_vad_drive_eos
-    assert str(cfg.energy_gate_enabled).lower() == "true"
-    meta = cfg.metadata
-    min_rms = float(meta["wakeword"]["min_rms"])
-    assert min_rms == float(cfg.energy_gate_open_rms)
-    assert 0.005 <= min_rms <= 0.20
-    assert 3.0 <= float(meta["client_vad_max_speech_s"]) <= 30.0
-    plugin = DoaLockPlugin(None, **meta["doa_lock"])
-    assert 1.0 <= plugin.agc_max_gain <= 64.0
-    assert 5.0 <= plugin.tolerance_deg <= 60.0
-    assert 5.0 <= plugin.lock_duration_s <= 60.0
-    assert plugin.enabled

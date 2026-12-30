@@ -379,21 +379,14 @@ def resolve_portaudio_device(
     """Deterministically resolve a PortAudio string device name to an int index.
 
     ``sounddevice.query_devices(str, kind=...)`` splits the query on whitespace
-    and requires every word to appear anywhere in the device name. On USB
-    Reachy Mini Lite, PortAudio exposes both:
-      - ``[0] Reachy Mini Camera: USB Audio (hw:0,0)`` (2 in, 0 out)
-      - ``[25] Reachy Mini Audio: USB Audio (hw:3,0)`` (2 in, 2 out)
-    so ``"Reachy Mini Audio"`` matches both devices via word-splitting and
-    raises ``ValueError: Multiple input devices found``.
-
-    For string selectors, inspect the live PortAudio device list (filtered to
-    devices supporting ``kind``):
+    and requires every word to appear anywhere in the device name, which can
+    raise ``ValueError: Multiple devices found`` when multiple USB audio nodes
+    share tokens. For string selectors, inspect the live device list (filtered
+    to devices supporting ``kind``):
       1. Unique case-insensitive exact name match -> return ``int`` index.
-      2. Unique case-insensitive contiguous substring match -> return ``int``
-         index (``"Reachy Mini Audio"`` matches only ``[25]``).
-      3. Zero or multiple contiguous matches (or PortAudio query error) ->
-         return ``device`` unchanged so ``sounddevice`` retains its original
-         error/fallback semantics without silently guessing.
+      2. Unique case-insensitive contiguous substring match -> return ``int`` index.
+      3. Zero or multiple contiguous matches (or query error) -> return ``device``
+         unchanged so ``sounddevice`` keeps its original error/fallback behavior.
     """
     if kind not in ("input", "output"):
         raise ValueError(f"unsupported audio device kind: {kind!r}")

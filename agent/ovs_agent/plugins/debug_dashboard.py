@@ -111,7 +111,7 @@ def _is_readonly_dir(directory: Path) -> bool:
                 return True
         except OSError:
             pass
-    return not os.access(str(directory), os.W_OK)
+    return not os.access(directory, os.W_OK)
 
 
 def _is_readonly_persistence_error(exc: BaseException) -> bool:
