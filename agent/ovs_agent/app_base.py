@@ -430,6 +430,10 @@ class BaseApp:
         # send asr_eos. Send at most one per turn. Cleared on every
         # ASRFinal, on PTT/start (next turn), and on reconnect.
         self._eos_sent_this_turn: bool = False
+        self._asr_expired = False
+        self._capture_epoch = 0
+        self._playback_tail_until = 0.0
+        self._echo_audio_sent = False
         # Watchdog: SLV in `always_on` pipeline mode does NOT emit
         # asr_final when ASR yields empty text (it filters server-side
         # to avoid noise turns). Without this watchdog the state machine
@@ -558,6 +562,20 @@ class BaseApp:
         old = getattr(self, "_state", ConvState.IDLE)
         if new == old:
             return
+        if self._turn_based_audio():
+            if new in (ConvState.THINKING, ConvState.SPEAKING) or old == ConvState.SPEAKING:
+                self._reset_client_vad()
+                self._capture_epoch = getattr(self, "_capture_epoch", 0) + 1
+                self._cancel_stall_watchdog()
+            if old == ConvState.SPEAKING and new == ConvState.IDLE:
+                self._playback_tail_until = time.monotonic() + 0.35
+                if self._should_accumulate_speaking_asr_segment():
+                    self._echo_tail_prefix = _join_asr_segment_text(
+                        self._echo_tail_prefix if self._is_echo_tail_active() else "",
+                        self._take_pending_asr_utterance(),
+                    )
+                    self._echo_tail_until = max(self._playback_tail_until, getattr(self, "_echo_tail_until", 0.0))
+                    self._echo_tail_active = True
         self._state = new
         logger.info("ConvState: %s → %s", old.value, new.value)
         bus = getattr(self, "events", None)
@@ -776,16 +794,19 @@ class BaseApp:
         src = self._asr_wake_source()
         if src is not None:
             src.reset_sleep_vad_state()
-            self._vad_state = "idle"
-            self._vad_speech_ms = 0
-            self._vad_silence_ms = 0
-            self._vad_onset_peak_rms = 0.0
-            self._vad_eos_sent = False
-            self._vad_echo_segment = False
-            if getattr(self, "_client_vad", None) is not None:
-                self._client_vad.reset()
+            self._reset_client_vad()
 
-    async def wake(self, source: str = "external") -> None:
+    def _reset_client_vad(self) -> None:
+        self._vad_state = "idle"
+        self._vad_speech_ms = 0
+        self._vad_silence_ms = 0
+        self._vad_onset_peak_rms = 0.0
+        self._vad_eos_sent = False
+        self._vad_echo_segment = False
+        if getattr(self, "_client_vad", None) is not None:
+            self._client_vad.reset()
+
+    async def wake(self, source: str = "external", *, skip_wake_reply: bool = False) -> None:
         """Transition SLEEPING → IDLE and (re-)arm the sleep timer.
 
         No-op if not currently SLEEPING. Broadcasts on_wake with source.
@@ -821,6 +842,9 @@ class BaseApp:
                 self._wake_mic_skip_until = time.monotonic() + skip_ms / 1000.0
         if getattr(self, "_state", ConvState.IDLE) != ConvState.SLEEPING:
             return
+        self._clear_pending_asr_utterance()
+        self._asr_expired = False
+        self._playback_tail_until = 0.0
         logger.info("wake from %s", source)
         # Health-gated reconnect on wake. SLV server v1.15+ added an ASR
         # turn wall-clock timeout (SessionLimiter slot is force-released
@@ -912,7 +936,8 @@ class BaseApp:
         self._reset_sleep_timer()
         self._arm_wake_command_timeout()
         self._play_wake_tone()
-        await self._speak_wake_reply()
+        if not skip_wake_reply:
+            await self._speak_wake_reply()
 
     def _play_wake_tone(self) -> None:
         """Play a short notification tone so the user knows the wake word landed."""
@@ -1008,6 +1033,7 @@ class BaseApp:
         self._first_tts_seen = False
         self._set_state(ConvState.SLEEPING)
         self._accept_wake_followup = False
+        self._echo_audio_sent = False
         self._reset_asr_wake()
         if (doa := self._doa_lock()) is not None:
             doa.unlock()
@@ -1154,6 +1180,15 @@ class BaseApp:
             self._arm_wake_command_timeout()
 
     async def _complete_assistant_turn(self) -> None:
+        if getattr(self, "_echo_audio_sent", False):
+            # STOP monitoring may have left unfinalized audio on SLV. Playback
+            # has drained, so discard it before accepting the next visitor turn.
+            self._echo_audio_sent = False
+            self._playback_tail_until = time.monotonic() + 0.35
+            try:
+                await asyncio.wait_for(self.slv.abort(), timeout=0.5)
+            except Exception:
+                logger.warning("Failed to clear playback ASR buffer", exc_info=True)
         if getattr(self, "_sleep_after_assistant_turn", False):
             self._sleep_after_assistant_turn = False
             await self.sleep()
@@ -1253,13 +1288,17 @@ class BaseApp:
         """
         return False
 
-    def _suppress_speaking_head_echo_eos(self) -> bool:
-        """Optional subclass hook (default False): when barge-in is disabled,
-        still mark client VAD speech starting inside the initial playback echo
-        window as an echo segment so speaker leak does not flip SPEAKING to
-        THINKING.
-        """
-        return False
+    def _turn_based_audio(self) -> bool:
+        """Opt in separately from barge-in. Captioning keeps the mic open."""
+        return bool(getattr(getattr(self, "config", None), "mic_drop_while_speaking", False))
+
+    def _capture_suppressed(self) -> bool:
+        if not self._turn_based_audio():
+            return False
+        state = getattr(self, "_state", ConvState.IDLE)
+        return (state == ConvState.THINKING
+                or (state == ConvState.SPEAKING and getattr(self.config, "mic_drop_while_speaking", False))
+                or (state in (ConvState.IDLE, ConvState.SPEAKING) and time.monotonic() < getattr(self, "_playback_tail_until", 0)))
 
     def _speaking_echo_tail_window_s(self) -> float:
         """Optional subclass hook (default 0.0 = disabled): bounded window (s)
@@ -2031,7 +2070,12 @@ class BaseApp:
                         followup.clear()
                     yield frame
 
+            epoch = getattr(self, "_capture_epoch", 0)
             async for chunk in capture_with_followup():
+                if epoch != getattr(self, "_capture_epoch", 0):
+                    epoch = self._capture_epoch
+                    preroll.clear()
+                    _reset_energy_gate("turn boundary")
                 self._last_mic_chunk_ts = time.monotonic()
                 # pipeline_mode gating: drop audio entirely while SLEEPING.
                 # WS stays connected so wake-time reconnect cost is zero.
@@ -2097,7 +2141,7 @@ class BaseApp:
                     self._reset_asr_wake()
                     _reset_energy_gate(_st.value)
                     continue
-                if drop_while_speaking and _st in (ConvState.SPEAKING, ConvState.THINKING):
+                if self._capture_suppressed():
                     # Also clear pre-roll so we don't leak pre-sleep / TTS-echo
                     # audio into the next user utterance.
                     preroll.clear()
@@ -2291,12 +2335,17 @@ class BaseApp:
                     preroll.clear()
                     continue
                 if self._vad_state == "speech":
+                    if self._vad_echo_segment and self._turn_based_audio():
+                        self._echo_audio_sent = True
                     # Drain the pre-roll buffer at speech onset (no-op on
                     # subsequent chunks once drained), then stream this chunk
                     # plus subsequent ones in real time.
                     for buffered in preroll.drain():
+                        if epoch != getattr(self, "_capture_epoch", 0):
+                            break
                         await self._send_audio_nonblocking(buffered)
-                    await self._send_audio_nonblocking(chunk)
+                    if epoch == getattr(self, "_capture_epoch", 0):
+                        await self._send_audio_nonblocking(chunk)
                 else:
                     # Idle: keep a short rolling buffer but don't transmit.
                     preroll.append(chunk)
@@ -2319,6 +2368,7 @@ class BaseApp:
         """
         if getattr(self, "_eos_sent_this_turn", False):
             return False
+        self._asr_expired = False
         self._eos_sent_this_turn = True
         try:
             if only_on_ws is None:
@@ -3290,6 +3340,8 @@ class BaseApp:
         # before the EOS belong to it and must not be glued onto the NEXT
         # utterance's text (the post-EOS final carries the full text when the
         # backend actually emits one; this path only runs when it didn't).
+        self._asr_expired = True
+        self._expired_ws = getattr(self.slv, "_ws", None)
         if getattr(self, "_pending_asr_utterance_text", ""):
             logger.warning(
                 "dropping %d accumulated ASR segment char(s) with the abandoned "
@@ -3311,6 +3363,7 @@ class BaseApp:
                 await self._broadcast("on_assistant_done")
         else:
             self._set_state(ConvState.IDLE)
+            self._ensure_sleep_timer()
 
     async def _update_vad(
         self,
@@ -3325,6 +3378,8 @@ class BaseApp:
         period of silence following speech, so Paraformer has accumulated
         enough audio to produce a non-empty final."""
         assert self._client_vad is not None
+        if self._capture_suppressed():
+            return
         # Gate while SLEEPING: don't update counters or fire eos.
         if getattr(self, "_state", ConvState.IDLE) == ConvState.SLEEPING:
             return
@@ -3352,8 +3407,10 @@ class BaseApp:
                         self._vad_speech_ms = 0
                         self._vad_onset_peak_rms = 0.0
                         return
+                    self._doa_matched = False
                     if callable(allow_onset_fn):
                         allowed, info = allow_onset_fn()
+                        self._doa_matched = allowed and "diff_deg" in info
                         if allowed and "reason" in info:
                             logger.info("DOA onset allowed: %s", info)
                         if not allowed:
@@ -3366,6 +3423,17 @@ class BaseApp:
                                 logger.info("DOA lock rejected onset: %s", info)
                             return
                     self._vad_onset_peak_rms = 0.0
+                    if self._turn_based_audio() and self._state == ConvState.IDLE:
+                        self._clear_pending_asr_utterance()
+                        # V1 has no utterance IDs. If the old socket still owns a
+                        # timed-out EOS, isolate the next turn before sending PCM.
+                        if (getattr(self, "_asr_expired", False)
+                                and getattr(self, "_expired_ws", None) is not None
+                                and self._expired_ws is getattr(self.slv, "_ws", None)):
+                            await self.slv.reconnect()
+                            if self._state != ConvState.IDLE:
+                                return
+                        self._asr_expired = False
                     self._vad_state = "speech"
                     self._vad_silence_ms = 0
                     self._vad_eos_sent = False
@@ -3416,19 +3484,8 @@ class BaseApp:
                             minimum_ms,
                         )
                         self._vad_echo_segment = True
-                    elif (
-                        self.audio.is_playing
-                        and self._state == ConvState.SPEAKING
-                        and self._suppress_speaking_head_echo_eos()
-                        and not self._barge_in_delay_elapsed()[0]
-                    ):
-                        _, elapsed_ms, minimum_ms = self._barge_in_delay_elapsed()
-                        logger.info(
-                            "client VAD speech %.0fms after playback start "
-                            "(need >=%dms; marking echo segment with barge-in off)",
-                            elapsed_ms,
-                            minimum_ms,
-                        )
+                    elif self._state == ConvState.SPEAKING and self._turn_based_audio():
+                        # Keep streaming for the raw STOP hook, never drive a second EOS.
                         self._vad_echo_segment = True
                     elif self.audio.is_playing:
                         logger.info(
@@ -3508,7 +3565,7 @@ class BaseApp:
                     self._set_state(ConvState.THINKING)
                     self._arm_thinking_watchdog()
                     self._vad_eos_sent = True
-                    if (doa := self._doa_lock()) is not None:
+                    if getattr(self, "_doa_matched", False) and (doa := self._doa_lock()) is not None:
                         doa.renew_lock()
                 self._vad_state = "idle"
                 self._vad_speech_ms = 0
@@ -3676,9 +3733,11 @@ class BaseApp:
                     if not matched:
                         self._reset_asr_wake()
                     else:
-                        self._accept_wake_followup = not rem
-                        await self.wake(source=asr_wake.name)
-                        if rem and getattr(self, "_state", ConvState.IDLE) != ConvState.SLEEPING and not _is_low_signal_text(rem):
+                        await self._broadcast("on_asr_final", evt.text)
+                        inline = bool(rem) and (not _is_low_signal_text(rem) or self._is_stop_intent(rem))
+                        self._accept_wake_followup = not inline
+                        await self.wake(source=asr_wake.name, skip_wake_reply=inline)
+                        if inline and self._state != ConvState.SLEEPING:
                             self._set_state(ConvState.THINKING)
                             try:
                                 await self.on_user_utterance(rem)
@@ -3704,6 +3763,8 @@ class BaseApp:
             # the command-listening phase (IDLE/LISTENING) so a barge-in
             # partial during the assistant's reply doesn't arm it. No-op when
             # vad_stall_eos_ms<=0.
+            if self._capture_suppressed():
+                return
             if self._state in (ConvState.IDLE, ConvState.LISTENING):
                 self._arm_stall_watchdog()
             # Barge-in: user spoke (real text) while we were SPEAKING.
@@ -3842,26 +3903,6 @@ class BaseApp:
             # the empty-final bug the watchdog was designed to catch,
             # because the watchdog never even arms).
             self._eos_sent_this_turn = False
-            # A close-out final whose text duplicates what was already
-            # streamed (server: ``duplicate_of_streamed = final_text ==
-            # last_streamed_final``, server/main.py multi_utterance close) carries
-            # NO new content — joining it would append the same segment twice once
-            # mid-utterance accumulation is in play.
-            _final_text = "" if evt.duplicate_of_streamed else (evt.text or "")
-            if evt.duplicate_of_streamed and not getattr(
-                self, "_pending_asr_utterance_text", ""
-            ):
-                # A duplicate final means there is no new utterance to route.
-                # If the duplicate is the only final after client-driven EOS,
-                # cancelling the watchdog and returning here would strand the
-                # FSM in THINKING forever.
-                if getattr(self, "_state", ConvState.IDLE) == ConvState.THINKING:
-                    logger.info(
-                        "duplicate asr_final ignored while THINKING; resetting to IDLE"
-                    )
-                    self._set_state(ConvState.IDLE)
-                    self._reset_sleep_timer()
-                return
             # SLV closes the WS after every asr_eos-triggered final
             # (session_complete=True), regardless of whether the final
             # text is empty. Reconnect FIRST, then decide whether the
@@ -3882,6 +3923,26 @@ class BaseApp:
                     await self._readvertise_after_reconnect()  # (#38)
                 except Exception:
                     logger.exception("SLV reconnect failed")
+            # A close-out final whose text duplicates what was already
+            # streamed (server: ``duplicate_of_streamed = final_text ==
+            # last_streamed_final``, server/main.py multi_utterance close) carries
+            # NO new content — joining it would append the same segment twice once
+            # mid-utterance accumulation is in play.
+            _final_text = "" if evt.duplicate_of_streamed else (evt.text or "")
+            if evt.duplicate_of_streamed and not getattr(
+                self, "_pending_asr_utterance_text", ""
+            ):
+                # A duplicate final means there is no new utterance to route.
+                # If the duplicate is the only final after client-driven EOS,
+                # cancelling the watchdog and returning here would strand the
+                # FSM in THINKING forever.
+                if getattr(self, "_state", ConvState.IDLE) == ConvState.THINKING:
+                    logger.info(
+                        "duplicate asr_final ignored while THINKING; resetting to IDLE"
+                    )
+                    self._set_state(ConvState.IDLE)
+                    self._reset_sleep_timer()
+                return
             # Drop empty finals — clawd's proven pattern. SLV's server-side
             # VAD or a too-short utterance produces empty text. Treating
             # those as real utterances would call the LLM with no input.
@@ -3892,6 +3953,17 @@ class BaseApp:
             # short "safe" fallback, that fallback enters history, and
             # after 3-4 such turns the small model latches onto the
             # pattern and replies with the same canned line forever.
+            if (getattr(self, "_asr_expired", False)
+                    and self._state == ConvState.IDLE
+                    and not self._is_stop_intent(evt.text or "")):
+                logger.info("Ignoring late ASR final after EOS timeout")
+                return
+            if (self._turn_based_audio() and not _had_pending_eos
+                    and (self._state == ConvState.THINKING
+                         or (self._state == ConvState.SPEAKING and self._vad_state != "speech"))
+                    and not self._is_stop_intent(evt.text or "") and not self._is_echo_tail_active()):
+                logger.info("Ignoring unsolicited final during assistant turn")
+                return
             stripped_for_signal = _strip_for_signal(evt.text or "")
             _is_low_signal = _is_low_signal_text(evt.text or "")
             # A low-signal final that ANSWERS our client-side EOS still
@@ -4173,6 +4245,7 @@ class BaseApp:
                     _cv.reset()
                 except Exception:  # pragma: no cover
                     pass
+            await self._broadcast("on_asr_final", full_text)
             await self._broadcast("on_user_utterance", full_text)
             # (reconnect already happened above, before the empty-text guard)
             # Exit-intent ("退下", "退出", "再见", "bye") and Stop-intent ("停下", "stop", etc.)

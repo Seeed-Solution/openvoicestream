@@ -171,10 +171,12 @@ async def test_PR142_P0_1_stop_during_speaking_head_500ms_and_old_server_no_keep
             assert slv.asr_wiped_by_abort is False, (
                 "P0 #1: VAD onset aborted old server and wiped in-flight ASR '别跳了'"
             )
-            # Silence ends speech -> client VAD drives EOS -> old server emits final
+            # Silence must not drive another dialogue EOS during playback.
+            # A server endpoint final must still reach STOP without an abort.
             vad.speaking = False
             await app._update_vad(b"\x00\x00" * 1600, 700.0)
-            assert slv.asr_eos_calls >= 1
+            assert slv.asr_eos_calls == 0
+            assert app._state == ConvState.SPEAKING
             if slv.inflight_asr_text:
                 await app._dispatch_one(ASRFinal(text=slv.inflight_asr_text))
                 if app._llm_turn_task is not None:

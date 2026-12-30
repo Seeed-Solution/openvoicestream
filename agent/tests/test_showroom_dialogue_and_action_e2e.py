@@ -1,0 +1,431 @@
+"""Real showroom pipeline, deterministic PCM and loopback-only transports."""
+
+import asyncio
+import struct
+import time
+from unittest.mock import Mock
+
+import aiohttp
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from ovs_agent.apps.showroom_director.app import ShowroomDirectorApp
+from ovs_agent.audio.xvf3800 import DoaSample
+from ovs_agent.plugins.acoustic_profile import apply_acoustic_profile
+from ovs_agent.plugins.debug_dashboard import DebugDashboardPlugin
+from ovs_agent.state import ConvState
+
+from .test_dialogue_config_api import _free_port, _make_config, _StubOpenAIServer
+from .test_showroom_catalog import FakeCatalogArmServer, _catalog, _invocation
+from .test_showroom_service import FakeAudio
+
+
+class LLM(_StubOpenAIServer):
+    delay = 0
+
+    async def _handle_chat(self, request):
+        await asyncio.sleep(self.delay)
+        return await super()._handle_chat(request)
+
+
+class Rig:
+    def __init__(self):
+        self.frames = asyncio.Queue()
+        self.spoken = []
+        self.eos = 0
+        self.audio = 0
+        self.connections = 0
+        self.states = []
+
+    async def stream(self, request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        self.ws = ws
+        self.connections += 1
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.BINARY:
+                self.audio += 1
+            else:
+                data = msg.json()
+                if data["type"] == "text":
+                    self.spoken.append(data["text"])
+                elif data["type"] == "asr_eos":
+                    self.eos += 1
+                await self.frames.put(data["type"])
+        return ws
+
+    async def until(self, kind):
+        while await asyncio.wait_for(self.frames.get(), 3) != kind:
+            pass
+
+    async def inject(self, kind, **kw):
+        await self.ws.send_json({"type": kind, "session_complete": False, **kw})
+        await self.dispatch()
+
+    async def dispatch(self):
+        evt = await asyncio.wait_for(self.app.slv.events().__anext__(), 2)
+        await self.app._dispatch_one(evt)
+
+    async def speech(self):
+        async def capture():
+            for value in [6000] * 5 + [0] * 8:
+                yield struct.pack("<h", value) * 1600
+
+        self.app.audio.start_capture = capture
+        await self.app._mic_pump()
+
+    async def say(self, text, *, wait=True):
+        await self.speech()
+        await self.until("asr_eos")
+        await self.inject("asr_final", text=text)
+        if wait and self.app._llm_turn_task:
+            await asyncio.wait_for(self.app._llm_turn_task, 6)
+
+    async def playback(self):
+        await self.until("tts_flush")
+        await self.inject("tts_started", sentence=self.spoken[-1])
+        await self.ws.send_bytes(struct.pack("<Ih", 24000, 42))
+        await self.dispatch()
+        assert self.app._state == ConvState.SPEAKING
+
+    async def finish(self):
+        await self.inject("tts_done")
+        assert self.app._state == ConvState.IDLE
+
+    async def request(self, path="/api/showroom/status", **body):
+        async with self.http.request(
+            "PATCH" if body else "GET", self.base + path, json=body or None
+        ) as response:
+            assert response.status == 200, await response.text()
+            return await response.json()
+
+
+@pytest.fixture
+async def rig(tmp_path, monkeypatch):
+    monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
+    monkeypatch.delenv("OVS_CONTROL_API_KEY", raising=False)
+    monkeypatch.setattr("ovs_agent.plugins.doa_lock.discover_xvf3800_usb", lambda: None)
+    r = Rig()
+    server = web.Application()
+    server.router.add_get("/stream", r.stream)
+    arm = r.arm = FakeCatalogArmServer()
+    arm.catalog_payload = _catalog(
+        "1",
+        ("wave", _invocation(["say hi", "挥挥手"])),
+        ("dance", _invocation(["dance", "跳舞"])),
+    )
+    server.router.add_get("/api/catalog", arm._on_catalog)
+    server.router.add_post("/api/trigger", arm._on_trigger)
+    server.router.add_post("/api/actions/stop", arm._on_stop)
+
+    async def run(request):
+        return web.json_response(
+            {"run_id": request.match_info["id"], "status": "completed"}
+        )
+
+    server.router.add_get("/api/runs/{id}", run)
+    async with TestServer(server) as slv, aiohttp.ClientSession() as http:
+        r.http = http
+        r.llm = LLM()
+        await r.llm.start()
+        port = _free_port()
+        r.base = f"http://127.0.0.1:{port}"
+        cfg = _make_config(tmp_path, port)
+        cfg.pipeline_mode = "wake_word"
+        cfg.realtime_protocol_version = 1
+        cfg.slv_url = str(slv.make_url("/stream").with_scheme("ws"))
+        cfg.metadata["wakeword"] = {
+            "backend": "asr",
+            "phrases": ["Hey Jarvis", "你好小哥"],
+            "cooldown_s": 0,
+            "state_path": str(tmp_path / "wake"),
+        }
+        cfg.metadata["showroom"]["arm"].update(
+            base_url=str(slv.make_url("/")).rstrip("/"), catalog_sync=True
+        )
+        cfg.client_vad_backend = "energy"
+        vad = Mock(is_speech=lambda chunk: any(chunk))
+        monkeypatch.setattr("ovs_agent.app_base.create_vad", lambda *a, **kw: vad)
+        monkeypatch.setattr(
+            "ovs_agent.app_base.resolve_mic_setup",
+            Mock(return_value=Mock(channels=1, channel_select=0, makeup_gain=1)),
+        )
+        monkeypatch.setattr(
+            ShowroomDirectorApp, "AUDIO_IO_CLASS", Mock(return_value=FakeAudio())
+        )
+        cfg.client_vad_drive_eos = True
+        cfg.client_vad_speech_min_ms = 200
+        cfg.client_vad_silence_ms = 600
+        cfg.sleep_timeout_s = 20
+        app = r.app = ShowroomDirectorApp(cfg)
+        app._state = ConvState.SLEEPING
+        app.audio.set_output_sample_rate = Mock()
+
+        async def play(pcm):
+            app.audio.is_playing = True
+
+        app.audio.play = play
+        app.audio.mark_playback_done = lambda: setattr(app.audio, "is_playing", False)
+        app._play_wake_tone = Mock()
+        app.events.subscribe(
+            "state_change", lambda d: r.states.append((d["prev"], d["state"]))
+        )
+        dash = DebugDashboardPlugin(app)
+        assert app.register(dash)
+        await dash.start()
+        await app.modes.start("showroom")
+        app.slv._RECONNECT_GRACE_S = 0.01
+        await app.slv.connect()
+        try:
+            await r.request(
+                "/api/dialogue/config",
+                enabled=True,
+                base_url=r.llm.base_url,
+                model="mock-gpt",
+                system_prompt="Custom rules",
+            )
+            assert arm.catalog_hits
+            yield r
+        finally:
+            await app.sleep()
+            await dash.stop()
+            await app.slv.close()
+            await app.catalog_sync.stop()
+            await app.showroom_service.close()
+            await r.llm.stop()
+
+
+@pytest.mark.parametrize(
+    "lang,wake,question,rule",
+    [
+        ("en", "Hey Jarvis", "How is the weather?", "English"),
+        ("zh", "你好小哥", "今天天气怎么样", "中文"),
+    ],
+)
+async def test_chat(rig, lang, wake, question, rule):
+    rig.app.config.slv_config["asr_language"] = lang
+    async with rig.http.ws_connect(rig.base + "/ws") as ws:
+        await rig.say(wake)
+        await rig.say(question)
+        assert (await rig.request())["last_route_kind"] == "chat"
+        for _ in range(30):
+            evt = await ws.receive_json(timeout=2)
+            if evt["event"] == "on_showroom_route":
+                break
+        assert evt["event"] == "on_showroom_route"
+        assert evt["data"]["route_kind"] == "chat"
+        prompt = rig.llm.chat_calls[0]["messages"][0]["content"]
+        assert rule in prompt and "Custom rules" in prompt
+        assert not rig.arm.triggers
+
+
+async def test_inline_and_stop(rig):
+    rig.app.config.wake_reply_text = "我在"
+    await rig.say("Hey Jarvis, say hi")
+    await rig.playback()
+    assert "我在" not in rig.spoken
+    assert (await rig.request())["last_arm_result"]["http_status"] == 202
+    await rig.finish()
+    await rig.speech()
+    assert rig.app._state == ConvState.IDLE and rig.app._vad_state == "idle"
+    await asyncio.sleep(0.42)
+    await rig.say("停下")
+    await rig.say("跳舞")
+    await rig.inject("asr_final", text="stop")
+    assert len(rig.arm.triggers) == len(rig.arm.stops) == 2
+    assert not rig.llm.chat_calls
+
+
+async def test_overlap(rig):
+    await rig.say("Hey Jarvis")
+    rig.llm.delay = 1.5
+    await rig.say("What is the weather?", wait=False)
+    await rig.speech()
+    await rig.playback()
+    await asyncio.sleep(0.55)
+    await rig.speech()
+    await rig.inject("asr_final", text="dance")
+    assert not rig.arm.triggers and rig.app._state == ConvState.SPEAKING
+    await rig.inject("asr_partial", text="stop")
+    await asyncio.wait_for(rig.app.showroom_service._last_early_stop_task, 2)
+    assert rig.arm.stops
+    assert ("thinking", "listening") not in rig.states
+    assert ("speaking", "thinking") not in rig.states
+    assert rig.eos == 2 and len(rig.llm.chat_calls) == 1
+
+
+async def test_doa_sleep(rig):
+    app = rig.app
+    doa = app._doa_lock()
+    now = time.monotonic()
+    doa._client = Mock(read_doa=lambda **kw: None, read_version=lambda: None)
+    doa._clock = lambda: now
+    doa.setup()
+    try:
+        doa.record_sample(DoaSample(now, 30, True, 1))
+        await rig.say("Hey Jarvis")
+        assert doa.status()["locked_deg"] == 30
+        now += 16
+        doa.record_sample(DoaSample(now, 120, True, 1))
+        before = rig.audio
+        await rig.speech()
+        await rig.inject("asr_endpoint")
+        assert app._state == ConvState.IDLE and rig.audio == before
+        assert not rig.llm.chat_calls
+        for name in ("quiet", "normal", "noisy"):
+            apply_acoustic_profile(app, name)
+            assert doa.lock_duration_s >= app.config.sleep_timeout_s
+        now += 60
+        assert not doa.allows_onset()[0] and not doa.allows_onset()[0]
+        await app._sleep_after(0)
+        assert app._state == ConvState.SLEEPING
+    finally:
+        doa.teardown()
+
+
+async def test_history(rig):
+    await rig.say("Hey Jarvis")
+    for i in range(8):
+        rig.llm.reply_text = f"Answer number {i}."
+        await rig.say(f"Visitor question number {i}")
+        await rig.until("tts_flush")
+        await rig.finish()
+    assert max(len(c["messages"]) for c in rig.llm.chat_calls) <= 12
+    assert 8 <= len(rig.app.session.history) <= 12
+    await rig.app.sleep()
+    await rig.say("Hey Jarvis")
+    await rig.say("New question")
+    assert len(rig.llm.chat_calls[-1]["messages"]) == 2
+
+
+async def test_late_final(rig):
+    await rig.say("Hey Jarvis")
+    rig.app.config.asr_final_timeout_s = 0.05
+    await rig.speech()
+    await rig.until("asr_eos")
+    await asyncio.sleep(0.1)
+    assert rig.app._state == ConvState.IDLE
+    await rig.inject("asr_final", text="What time is it?", session_complete=True)
+    assert rig.connections == 2 and rig.app._llm_turn_task is None
+    assert not rig.llm.chat_calls and not rig.arm.triggers
+    await rig.inject("asr_final", text="stop")
+    assert rig.arm.stops
+    await rig.say("What day is it?")
+    assert len(rig.llm.chat_calls) == 1
+
+
+async def test_hot_config_and_degradation(rig):
+    await rig.say("Hey Jarvis")
+    for enabled, phrase in [(False, "Action-only"), (True, "temporarily unavailable")]:
+        await rig.request("/api/dialogue/config", enabled=enabled)
+        rig.llm.chat_status = 500
+        await rig.say("What time is it?")
+        await rig.until("tts_flush")
+        assert phrase in rig.spoken[-1]
+        assert bool(rig.llm.chat_calls) == enabled
+        await rig.finish()
+        await rig.say("dance")
+        await rig.until("tts_flush")
+        await rig.finish()
+        await rig.say("stop")
+    assert len(rig.arm.triggers) == 2
+
+
+async def test_stale_fragment(rig):
+    await rig.say("Hey Jarvis")
+    rig.app._accumulate_asr_segment("那个星期我们不是有一个很。")
+    await rig.say("Say hi.")
+    assert len(rig.arm.triggers) == 1
+
+
+async def test_observe_inhibits_start_but_never_stop(rig):
+    async with rig.http.ws_connect(
+        rig.base + "/ws", headers={"X-OVS-Observe": "1"}
+    ) as ws:
+        assert (await ws.receive_json())["data"]["observe"]
+        await rig.say("Hey Jarvis, say hi")
+        assert (await rig.request())["last_arm_result"]["code"] == "OBSERVE_ONLY"
+        await rig.inject("asr_final", text="stop")
+        assert not rig.arm.triggers and rig.arm.stops
+        assert (await rig.request())["last_stop_result"]["ok"]
+
+
+async def test_missing_final_isolated_from_next_socket(rig):
+    await rig.say("Hey Jarvis")
+    rig.app.config.asr_final_timeout_s = 0.05
+    await rig.speech()
+    await rig.until("asr_eos")
+    await asyncio.sleep(0.1)
+    await rig.say("Say hi")
+    assert rig.connections == 2 and len(rig.arm.triggers) == 1
+
+
+async def test_playback_audio_does_not_survive_drain(rig):
+    rig.app.config.wake_reply_text = "我在"
+    await rig.say("Hey Jarvis")
+    await rig.playback()
+    assert rig.spoken == ["我在"]
+    await rig.speech()
+    await rig.finish()
+    await rig.until("abort")
+    assert rig.eos == 1 and not rig.arm.triggers and not rig.llm.chat_calls
+
+
+async def test_gpd_against_actual_dashboard(rig, monkeypatch, unused_tcp_port):
+    """Exercise real route names, WS payloads, pairing and catalog validation."""
+    from .test_gpd_voice_e2e import gpd
+
+    app = rig.app
+    app.config.wake_reply_text = "我在"
+    doa = app._doa_lock()
+    doa.available = True
+    doa.record_sample(DoaSample(time.monotonic(), 30, True, 1))
+
+    class LoopbackPlayer:
+        async def prepare(self, dry, keys):
+            self.keys = keys
+
+        async def enable(self):
+            self.enabled = True
+
+        async def restore(self):
+            self.enabled = False
+
+        async def play(self, key):
+            assert self.enabled and key in self.keys
+            doa.record_sample(DoaSample(time.monotonic(), 30, True, 1))
+            if key == "noise":
+                await rig.speech()
+                await asyncio.sleep(0.65)  # playback continues during the echo tail
+                await rig.finish()
+                return
+            rig.llm.reply_text = (
+                "天空很蓝。" if key.endswith("_zh") else "Because of the atmosphere."
+            )
+            await rig.say(gpd.CLIPS[key])
+            if key.startswith("stop") or key == "background":
+                return
+            await rig.playback()
+            if key != "question":
+                await rig.finish()
+            if key == "followup":
+                # Shorten only this inactivity timer. Keep real VAD and echo windows.
+                app._sleep_task.cancel()
+                app._sleep_task = asyncio.create_task(app._sleep_after(0.8))
+
+    monkeypatch.setattr(gpd, "LIMIT", 3)
+    monkeypatch.setattr(gpd, "NEGATIVE", 0.05)
+    monkeypatch.setattr(gpd, "SETTLE", 0.45)
+    args = gpd.parse(
+        [
+            "--director-url",
+            rig.base,
+            "--arm-mode",
+            "mock",
+            "--mock-arm-url",
+            f"http://127.0.0.1:{unused_tcp_port}",
+        ]
+    )
+    player = LoopbackPlayer()
+    assert await gpd.run(args, player) == 0
+    assert not player.enabled and not rig.arm.triggers and not rig.arm.stops
