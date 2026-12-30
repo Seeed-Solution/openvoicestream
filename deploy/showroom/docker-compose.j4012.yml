@@ -1,0 +1,171 @@
+# Universal Showroom Director — Jetson Orin NX / reComputer J4012 (contract v1.5).
+#
+# First-field default: J4012 + Wired Reachy Mini (Mode B2) + Arm, Action-Only
+# (`dialogue_enabled: false`, NO local edge-llm service in this compose).
+#
+# Services:
+#   profile-init — resolves (LANGUAGE, orin_nx_v091) -> OVS speech profile
+#   speech       — OpenVoiceStream GPU TensorRT ASR + TTS server (:8621)
+#   director     — showroom_director voice + button app (:18000)
+#
+# External sibling services (outside this compose, coupled over HTTP only):
+#   arm (:5000, Docker bridge port mapping 5000:8000, nice -10) — Love4yzp/rebot-teleop-interact
+#     (docker compose --env-file .env -f deploy/docker-compose.yml -f deploy/docker-compose.showroom.yml up -d)
+#   reachy-mini-daemon (:8000, Mode B2) — wired USB Reachy Mini on this box
+#
+# Usage:
+#   cp deploy/showroom/.env.example deploy/showroom/.env
+#   docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env up -d
+
+name: showroom
+
+services:
+  profile-init:
+    image: ${SPEECH_IMAGE:-sensecraft-missionpack.seeed.cn/solution/seeed-local-voice:jetson-jp62-trt103-edgellm-v091-vox080a0-7330af9}
+    container_name: showroom-profile-init
+    init: true
+    network_mode: none
+    entrypoint:
+      - python3
+      - /opt/voice/config/resolve_profile.py
+      - --matrix=/opt/voice/config/language_device.yaml
+      - --language=${LANGUAGE:-en}
+      - --device=orin_nx_v091
+      - --no-verify-profile
+      - --write-env=/opt/voice/resolved/ovs.env
+    volumes:
+      - ../../tools/resolve_profile.py:/opt/voice/config/resolve_profile.py:ro
+      - ../../configs/matrix/language_device.yaml:/opt/voice/config/language_device.yaml:ro
+      - showroom-resolved-profile:/opt/voice/resolved
+    restart: "no"
+
+  speech:
+    image: ${SPEECH_IMAGE:-sensecraft-missionpack.seeed.cn/solution/seeed-local-voice:jetson-jp62-trt103-edgellm-v091-vox080a0-7330af9}
+    container_name: showroom-speech
+    runtime: nvidia
+    ipc: host
+    network_mode: host
+    command:
+      - /bin/sh
+      - -c
+      - 'set -a; . /opt/voice/resolved/ovs.env; set +a; exec python3 -m uvicorn server.main:app --host ${OVS_SPEECH_BIND:-127.0.0.1} --port 8621'
+    depends_on:
+      profile-init:
+        condition: service_completed_successfully
+    environment:
+      OVS_PROFILE: jetson-edgellm-v091-matcha
+      OVS_PROFILE_DEFAULT: jetson-edgellm-v091-matcha
+      HF_ENDPOINT: ${HF_ENDPOINT:-https://hf-mirror.com}
+      OVS_V2V_VAD_ENDPOINT_SILENCE_MS: ${OVS_V2V_VAD_ENDPOINT_SILENCE_MS:-0}
+      HF_MODEL_CACHE_ROOT: /opt/models
+      # Default 1 so first boot populates the new `showroom-speech-models` volume
+      # (matches deploy/docker-compose.conversation-orin-nx.yml). For offline
+      # delivery, pre-populate the volume and set OVS_AUTO_DOWNLOAD_ARTIFACTS=0.
+      OVS_AUTO_DOWNLOAD_ARTIFACTS: ${OVS_AUTO_DOWNLOAD_ARTIFACTS:-1}
+      TTS_PROVIDER: cuda
+      STREAMING_ASR_PROVIDER: cuda
+      OVS_ASR_FORCE_ACCUMULATE: ${OVS_ASR_FORCE_ACCUMULATE:-1}
+      CUDA_MODULE_LOADING: LAZY
+    volumes:
+      - showroom-resolved-profile:/opt/voice/resolved:ro
+      - showroom-speech-models:/opt/models
+      - showroom-voice-data:/opt/seeed-local-voice/data
+      - /usr/local/cuda/lib64:/host-cuda:ro
+      - /usr/lib/aarch64-linux-gnu/nvidia:/host-nvidia-libs:ro
+      - /lib/aarch64-linux-gnu:/host-libs:ro
+      - /usr/lib/python3.10/dist-packages/tensorrt:/usr/lib/python3.10/dist-packages/tensorrt:ro
+      - /usr/src/tensorrt:/usr/src/tensorrt:ro
+    mem_limit: 8g
+    memswap_limit: 14g
+    restart: unless-stopped
+    healthcheck:
+      # /health, NOT /readyz: SessionLimiter allows ONE /v2v/stream session,
+      # which `director` holds permanently — /readyz returns 503 sessions_full
+      # as soon as director connects, falsely marking `speech` (unhealthy) in
+      # `docker ps` even when ASR and TTS are both healthy.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8621/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 900s
+
+  director:
+    # Build locally on J4012 from repo root (pure Debian arm64 + Python +
+    # PortAudio + torch-free silero-vad + alsa-utils; wakeword reuses the
+    # resident Qwen3-ASR-0.6B stream via AsrWakeSource; zero RKNN/CUDA deps;
+    # note `agent/Dockerfile` omits silero-vad and would fail
+    # `client_vad_backend: silero`):
+    #   docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env build director
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.rk.agent
+    image: ${AGENT_IMAGE:-ovs-agent:showroom-director}
+    container_name: showroom-director
+    init: true
+    network_mode: host
+    command:
+      - ovs-agent
+      - run
+      - showroom_director
+      - --config
+      - /opt/voice/config/${SHOWROOM_CONFIG:-mode-b2.yaml}
+    depends_on:
+      speech:
+        condition: service_healthy
+    device_cgroup_rules:
+      - "c 116:* rwm"
+    devices:
+      - /dev/bus/usb:/dev/bus/usb
+    group_add: ["29"]
+    volumes:
+      - /dev/snd:/dev/snd
+      - /sys/bus/usb:/sys/bus/usb:ro
+      - ./:/opt/voice/config:ro
+      - showroom-agent-state:/var/lib/ovs-agent
+    environment:
+      ASR_LANGUAGE: ${ASR_LANGUAGE:-auto}
+      TTS_LANGUAGE: ${TTS_LANGUAGE:-auto}
+      SHOWROOM_PRIMARY_LANGUAGE: ${SHOWROOM_PRIMARY_LANGUAGE:-en}
+      OVS_SLV_URL: ${OVS_SLV_URL:-ws://127.0.0.1:8621/v2v/stream}
+      OVS_AGENT_SERVER_LOOP: "0"
+      OVS_DEBUG_DASHBOARD_BIND: ${OVS_DEBUG_DASHBOARD_BIND:-127.0.0.1}
+      OVS_CONTROL_API_KEY: ${OVS_CONTROL_API_KEY:-}
+      REBOT_BASE_URL: ${REBOT_BASE_URL:-}
+      REBOT_TRIGGER_TOKEN: ${REBOT_TRIGGER_TOKEN:-}
+      REACHY_BASE_URL: ${REACHY_BASE_URL:-http://127.0.0.1:8000}
+      ARM_AZIMUTH_DEG: ${ARM_AZIMUTH_DEG:-30}
+      AUDIO_INPUT_DEVICE: ${AUDIO_INPUT_DEVICE:-auto}
+      AUDIO_OUTPUT_DEVICE: ${AUDIO_OUTPUT_DEVICE:-auto}
+      MIC_MAKEUP_GAIN: ${MIC_MAKEUP_GAIN:-1.0}
+      PIPELINE_MODE: ${PIPELINE_MODE:-wake_word}
+      SLEEP_TIMEOUT_S: ${SLEEP_TIMEOUT_S:-20}
+      ENERGY_GATE_ENABLED: ${ENERGY_GATE_ENABLED:-true}
+      ENERGY_GATE_OPEN_RMS: ${ENERGY_GATE_OPEN_RMS:-0.038}
+      CLIENT_VAD_MAX_SPEECH_S: ${CLIENT_VAD_MAX_SPEECH_S:-8.0}
+      DOA_LOCK_ENABLED: ${DOA_LOCK_ENABLED:-true}
+      DOA_LOCK_TOLERANCE_DEG: ${DOA_LOCK_TOLERANCE_DEG:-25}
+      DOA_LOCK_DURATION_S: ${DOA_LOCK_DURATION_S:-15}
+      XVF3800_AGC_MAX_GAIN: ${XVF3800_AGC_MAX_GAIN:-8.0}
+      WAKEWORD_BACKEND: ${WAKEWORD_BACKEND:-asr}
+      WAKEWORD_MODEL_NAME: ${WAKEWORD_MODEL_NAME:-Qwen3-ASR-0.6B}
+      WAKEWORD_PHRASE: ${WAKEWORD_PHRASE:-HELLO ROBOT}
+      WAKEWORD_PHRASE_2: ${WAKEWORD_PHRASE_2-你好小智}
+      WAKEWORD_MIN_RMS: ${WAKEWORD_MIN_RMS:-0.038}
+      WAKEWORD_SILENCE_MS: ${WAKEWORD_SILENCE_MS:-450}
+      WAKEWORD_MAX_SPEECH_MS: ${WAKEWORD_MAX_SPEECH_MS:-3000}
+      WAKEWORD_MIC_SKIP_MS: ${WAKEWORD_MIC_SKIP_MS:-120}
+      # Action-only default (contract v1.3): NoopLLM, zero LLM traffic.
+      # To opt into external dialogue later, set DIALOGUE_ENABLED=true,
+      # LLM_BACKEND=openai_compat, and LLM_BASE_URL=http://<host>:1828/v1 (never :8000).
+      DIALOGUE_ENABLED: ${DIALOGUE_ENABLED:-false}
+      LLM_BACKEND: ${LLM_BACKEND:-noop}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-EMPTY}
+      LLM_MODEL: ${LLM_MODEL:-Qwen/Qwen3.5-4B}
+    restart: unless-stopped
+
+volumes:
+  showroom-resolved-profile:
+  showroom-speech-models:
+  showroom-voice-data:
+  showroom-agent-state:

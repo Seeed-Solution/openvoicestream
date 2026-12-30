@@ -1,0 +1,129 @@
+# Showroom Mode B2 (First-Field Default): Wired Reachy Mini connected via USB
+# to the main control box (J4012 or RK3576) + Arm (:5000).
+# Audio default: Reachy Mini's built-in mic array + speaker. Start
+# reachy-mini-daemon with --no-media so it releases the USB audio card; this
+# turns off face tracking and turning toward the speaker's voice.
+# Alternative: keep daemon media on and use an independent USB mic/speaker.
+# Pin AUDIO_INPUT_DEVICE / AUDIO_OUTPUT_DEVICE in .env either way.
+slv_url: "${OVS_SLV_URL:-ws://127.0.0.1:8621/v2v/stream}"
+
+slv_config:
+  asr_language: "${ASR_LANGUAGE:-auto}"
+  tts_language: "${TTS_LANGUAGE:-auto}"
+  tts_speaker_id: null
+  tts_speed: 1.0
+  sample_rate: 16000
+  vad: none
+  multi_utterance: true
+
+client_vad_backend: silero
+client_vad_threshold: null
+client_vad_speech_min_ms: 200
+client_vad_silence_ms: 600
+client_vad_drive_eos: true
+
+barge_in_enabled: false
+barge_in_min_chars: 2
+barge_in_min_speaking_ms: 500
+exit_words: []
+playback_drain_enabled: true
+playback_drain_timeout_s: 15.0
+
+server_loop: false
+tools_enabled: false
+
+llm_backend: "${LLM_BACKEND:-noop}"
+llm_base_url: "${LLM_BASE_URL:-}"
+llm_api_key: "${LLM_API_KEY:-EMPTY}"
+llm_model: "${LLM_MODEL:-Qwen/Qwen3.5-4B}"
+llm_enable_thinking: false
+llm_availability_enabled: false
+
+system_prompt: "${SYSTEM_PROMPT:-你是展厅语音助手。回答简短自然，一两句话即可，不要使用列表或Markdown。不要宣称你已经触发了机械臂动作。}"
+
+# Mode B2 audio: input and output should be the same card so its echo
+# cancellation has a reference. See the header for the two supported wirings.
+audio_input_device: "${AUDIO_INPUT_DEVICE:-auto}"
+audio_output_device: "${AUDIO_OUTPUT_DEVICE:-auto}"
+mic_channels: auto
+# 1.0 = use the matched audio profile (no boost for unknown cards).
+mic_makeup_gain: "${MIC_MAKEUP_GAIN:-1.0}"
+mic_channel_select: auto
+audio_input_sample_rate: 16000
+audio_output_sample_rate: 24000
+
+pipeline_mode: "${PIPELINE_MODE:-wake_word}"
+sleep_timeout_s: "${SLEEP_TIMEOUT_S:-20}"
+energy_gate_enabled: "${ENERGY_GATE_ENABLED:-true}"
+energy_gate_open_rms: "${ENERGY_GATE_OPEN_RMS:-0.038}"
+wake_sources: []
+wake_mic_skip_ms: "${WAKEWORD_MIC_SKIP_MS:-120}"
+wake_phrases:
+  - "${WAKEWORD_PHRASE:-HELLO ROBOT}"
+  - "${WAKEWORD_PHRASE_2:-你好小智}"
+default_mode: showroom
+realtime_protocol_version: 1
+log_level: INFO
+
+metadata:
+  dashboard_port: 18000
+  client_vad_max_speech_s: "${CLIENT_VAD_MAX_SPEECH_S:-8.0}"
+  doa_lock:
+    enabled: "${DOA_LOCK_ENABLED:-true}"
+    tolerance_deg: "${DOA_LOCK_TOLERANCE_DEG:-25}"
+    lock_duration_s: "${DOA_LOCK_DURATION_S:-15}"
+    agc_max_gain: "${XVF3800_AGC_MAX_GAIN:-8.0}"
+  wake_tone:
+    hz: 880
+    ms: 130
+    mic_suppress_tail_ms: 120
+  wakeword:
+    backend: "${WAKEWORD_BACKEND:-asr}"
+    model_name: "${WAKEWORD_MODEL_NAME:-Qwen3-ASR-0.6B}"
+    state_path: "${WAKEWORD_STATE_PATH:-/var/lib/ovs-agent/wakeword.json}"
+    phrases:
+      - "${WAKEWORD_PHRASE:-HELLO ROBOT}"
+      - "${WAKEWORD_PHRASE_2:-你好小智}"
+    min_rms: "${WAKEWORD_MIN_RMS:-0.038}"
+    silence_ms: "${WAKEWORD_SILENCE_MS:-450}"
+    max_speech_ms: "${WAKEWORD_MAX_SPEECH_MS:-3000}"
+    cooldown_s: "${WAKEWORD_COOLDOWN_S:-2.0}"
+  showroom:
+    primary_language: "${SHOWROOM_PRIMARY_LANGUAGE:-en}"
+    dialogue_enabled: "${DIALOGUE_ENABLED:-false}"
+    arm:
+      base_url: "${REBOT_BASE_URL:-http://127.0.0.1:5000}"
+      token_env: REBOT_TRIGGER_TOKEN
+      connect_timeout_s: 1.0
+      request_timeout_s: 3.0
+      azimuth_deg: "${ARM_AZIMUTH_DEG:-30}"
+      catalog_sync: true
+      catalog_poll_s: 10
+    actions:
+      dance:
+        phrases: [跳个舞, 跳舞, dance, dance for me]
+        start: "Watch me go."
+      lift:
+        phrases: [举起来, 抬起来, lift it up]
+        objects: [把机械臂, 把手臂, 把它, 把盒子, 把箱子, 把东西]
+        start: "Here we go."
+    stop_phrases: [别跳了, 不要动了]
+    replies:
+      ARM_BUSY: "The arm is busy right now. Please try again shortly."
+      ARM_IN_TELEOP: "The arm is in teleoperation mode. Switch back to standby first."
+      ARM_OFFLINE: "The arm is offline right now and cannot run demos."
+      ARM_ESTOP: "The arm is locked. Please have staff check safety before unlocking."
+      action_only_hint: "To see a demo, try one of the phrases on the sign."
+      unknown: "The arm did not begin that motion. Please try again later."
+    replies_zh:
+      ARM_BUSY: "机械臂正在忙，请稍等一下。"
+      ARM_IN_TELEOP: "机械臂正在遥操作模式中，请先切回待机。"
+      ARM_OFFLINE: "机械臂目前离线，暂时无法演示。"
+      ARM_ESTOP: "机械臂已锁定，请工作人员现场确认安全后再解除。"
+      action_only_hint: "想看表演，请照着提示牌上的话跟我说。"
+      unknown: "机械臂暂时没有开始动作，请稍后再试。"
+    reachy:
+      enabled: true
+      base_url: "${REACHY_BASE_URL:-http://127.0.0.1:8000}"
+      transport: wired
+      allow_daemon_restart: false

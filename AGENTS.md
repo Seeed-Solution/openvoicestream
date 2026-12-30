@@ -54,8 +54,8 @@ Source of truth: `agent/ovs_agent/apps/voice_rebot_arm/RUNBOOK.md`.
   (cd bench/asr_bench && uv run --with pytest pytest test_bench_collection.py -q)
   ```
 - **Test layering**:
-  - **L1 Behavior & safety invariants** (hard-locked in CI): state machines, auth/CSRF, safety guards, language locking.
-  - **L2 Black-box golden voice eval**: run before field rollouts or model/engine swaps.
+  - **L1 Behavior & safety invariants** (hard-locked in CI): state machines, auth/CSRF, safety guards, `exit_words == []`, language locking.
+  - **L2 Black-box golden voice eval** (`deploy/showroom/eval_voice_live.py`): run before field rollouts or model/engine swaps.
   - **L3 Config sanity bounds**: assert valid ranges rather than pinning live tuning numbers.
 
 ## 4. On-Demand References

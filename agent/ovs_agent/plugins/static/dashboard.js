@@ -826,7 +826,10 @@
         }
       } else {
         if (settingsPersisted) {
-          msg = "已保存并写入配置文件"; kind = "success";
+          msg = data.persisted_to
+            ? "已保存并持久化到 " + data.persisted_to
+            : "已保存并写入配置文件";
+          kind = "success";
         } else if (data.persist_error) {
           msg = "运行时已生效，写入配置文件失败: " + data.persist_error; kind = "warn";
         } else {

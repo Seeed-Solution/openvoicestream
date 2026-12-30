@@ -84,79 +84,206 @@ _AGENT_SETTINGS_KEYS = (
     "exit_reply_text",
     "asr_language",
 )
-_DEFAULT_AGENT_SETTINGS_STATE_PATH = Path("/var/lib/ovs-agent/agent_settings.json")
+_PIPELINE_MODES = ("always_on", "wake_word", "push_to_talk")
+DEFAULT_AGENT_SETTINGS_STATE_PATH = "/var/lib/ovs-agent/agent_settings.json"
+_MAX_AGENT_SETTINGS_STATE_BYTES = 64 * 1024
 
 
-def _agent_settings_state_path(cfg: Any) -> Path:
-    meta = getattr(cfg, "metadata", None) or {}
-    raw = meta.get("agent_settings_state_path") if isinstance(meta, dict) else None
-    if not raw:
-        raw = os.environ.get("OVS_AGENT_SETTINGS_STATE_PATH")
-    return Path(str(raw)) if raw else _DEFAULT_AGENT_SETTINGS_STATE_PATH
+def resolve_agent_settings_state_path(config: Any = None) -> Path:
+    """Resolve writable fallback state path for agent settings overrides."""
+    meta = getattr(config, "metadata", None) if config is not None else None
+    raw_meta = meta.get("agent_settings_state_path") if isinstance(meta, dict) else None
+    if isinstance(raw_meta, str) and raw_meta.strip():
+        return Path(raw_meta.strip())
+    raw = os.environ.get("OVS_AGENT_SETTINGS_STATE_PATH", "").strip()
+    return Path(raw) if raw else Path(DEFAULT_AGENT_SETTINGS_STATE_PATH)
+
+
+def _is_readonly_dir(directory: Path) -> bool:
+    """Return True if an existing directory is on a read-only mount or not writable."""
+    if not directory.exists():
+        return False
+    statvfs_fn = getattr(os, "statvfs", None)
+    if callable(statvfs_fn):
+        try:
+            st_vfs = statvfs_fn(str(directory))
+            if st_vfs.f_flag & getattr(os, "ST_RDONLY", 1):
+                return True
+        except OSError:
+            pass
+    return not os.access(directory, os.W_OK)
+
+
+def _is_readonly_persistence_error(exc: BaseException) -> bool:
+    """Return True if exc indicates a read-only filesystem or permission denial."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, PermissionError):
+            return True
+        if isinstance(cur, OSError) and cur.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+            return True
+        if isinstance(cur, ConfigPersistenceError) and getattr(cur, "errno", None) in (
+            errno.EROFS,
+            errno.EACCES,
+            errno.EPERM,
+        ):
+            return True
+        cur = cur.__cause__
+    return False
+
+
+def _read_agent_settings_state(path: Path) -> dict[str, Any]:
+    """Read existing JSON override map (filtered to _AGENT_SETTINGS_KEYS)."""
+    try:
+        if not path.is_file():
+            return {}
+        if path.stat().st_size > _MAX_AGENT_SETTINGS_STATE_BYTES:
+            logger.warning("ignoring oversized agent settings state file: %s", path)
+            return {}
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            logger.warning("ignoring non-object agent settings state file: %s", path)
+            return {}
+        return {k: raw[k] for k in _AGENT_SETTINGS_KEYS if k in raw}
+    except Exception:
+        logger.warning("ignoring invalid agent settings state file: %s", path, exc_info=True)
+        return {}
+
+
+def persist_agent_settings_state(updated: dict[str, Any], path: Path | str | None = None) -> Path:
+    """Atomically merge and persist _AGENT_SETTINGS_KEYS to a 0600 JSON state file."""
+    target = Path(path) if path is not None else resolve_agent_settings_state_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    merged = _read_agent_settings_state(target)
+    for k, v in updated.items():
+        if k in _AGENT_SETTINGS_KEYS:
+            merged[k] = v
+    serialized = (json.dumps(merged, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+    tmp_path = f"{target}.tmp.{uuid.uuid4().hex}"
+    fd = -1
+    try:
+        fd = _open_atomic_tmp(tmp_path)
+        _write_all(fd, serialized)
+        _safe_fsync_file(fd)
+        _safe_close(fd, raise_on_error=True)
+        fd = -1
+        _safe_replace(tmp_path, str(target))
+        _safe_fsync_dir(str(target.parent))
+    except Exception:
+        if fd >= 0:
+            _safe_close(fd)
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError as unl_err:
+            if unl_err.errno != errno.ENOENT:
+                logger.warning("failed to unlink temp settings state file %s: %s", tmp_path, unl_err)
+        raise
+    return target
 
 
 def load_agent_settings_overrides(
-    cfg: Any,
+    config: Any,
     path: Path | str | None = None,
     *,
-    skip_keys: Any = (),
+    skip_keys: tuple[str, ...] | frozenset[str] = (),
 ) -> list[str]:
-    """Load persisted agent setting overrides (e.g. ``asr_language``) into ``cfg``."""
-    if cfg is None:
+    """Load persisted agent_settings.json overrides onto config at startup.
+
+    Invalid individual fields are logged and skipped rather than blocking startup.
+    Returns the list of keys applied to config.
+    """
+    import math
+
+    if config is None:
         return []
-    skipped = set(skip_keys or ())
-    state_path = Path(path) if path is not None else _agent_settings_state_path(cfg)
-    if not state_path.is_file():
+    target = Path(path) if path is not None else resolve_agent_settings_state_path(config)
+    if not target.is_file():
         return []
-    try:
-        raw = json.loads(state_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        logger.warning("failed reading agent settings state %s: %s", state_path, exc)
+    raw = _read_agent_settings_state(target)
+    if not raw:
         return []
-    if not isinstance(raw, dict):
-        return []
+
+    skipped = set(skip_keys)
     applied: list[str] = []
-    if "asr_language" in raw and "asr_language" not in skipped:
-        val = raw["asr_language"]
-        if isinstance(val, str) and val in _ASR_LANGUAGES:
-            slv_cfg = getattr(cfg, "slv_config", None)
-            if not isinstance(slv_cfg, dict):
-                slv_cfg = {}
-                try:
-                    cfg.slv_config = slv_cfg
-                except Exception:
-                    pass
-            slv_cfg["asr_language"] = val
-            applied.append("asr_language")
+    meta = getattr(config, "metadata", None)
+
+    for k in _AGENT_SETTINGS_KEYS:
+        if k in skipped or k not in raw:
+            continue
+        val = raw[k]
+        if k == "pipeline_mode":
+            if isinstance(val, str) and val in _PIPELINE_MODES:
+                config.pipeline_mode = val
+                applied.append(k)
+            else:
+                logger.warning("ignoring invalid persisted pipeline_mode=%r from %s", val, target)
+        elif k == "sleep_timeout_s":
+            if (
+                not isinstance(val, bool)
+                and isinstance(val, (int, float))
+                and math.isfinite(val)
+                and 0.0 <= float(val) <= 86400.0
+            ):
+                config.sleep_timeout_s = 0.0 if val == 0 else float(val)
+                applied.append(k)
+            else:
+                logger.warning("ignoring invalid persisted sleep_timeout_s=%r from %s", val, target)
+        elif k == "asr_language":
+            if isinstance(val, str) and val in _ASR_LANGUAGES:
+                slv_cfg = getattr(config, "slv_config", None)
+                if not isinstance(slv_cfg, dict):
+                    slv_cfg = {}
+                    try:
+                        config.slv_config = slv_cfg
+                    except Exception:
+                        pass
+                slv_cfg["asr_language"] = val
+                applied.append(k)
+            else:
+                logger.warning("ignoring invalid persisted asr_language=%r from %s", val, target)
+        elif k in ("wake_reply_text", "exit_reply_text"):
+            if isinstance(val, str) and len(val) <= 200:
+                cleaned = val.strip()
+                out: Any = cleaned
+                if "," in cleaned:
+                    items = [x.strip() for x in cleaned.split(",") if x.strip()]
+                    if len(items) > 1:
+                        out = items
+                setattr(config, k, out)
+                if not cleaned and isinstance(meta, dict):
+                    if k == "wake_reply_text":
+                        meta.pop("wake_reply_text", None)
+                        if isinstance(meta.get("wakeword"), dict):
+                            meta["wakeword"].pop("reply_text", None)
+                    else:
+                        meta.pop("exit_reply_text", None)
+                applied.append(k)
+            elif isinstance(val, list) and all(isinstance(x, str) for x in val):
+                cleaned_items = [x.strip() for x in val if x.strip()]
+                setattr(config, k, cleaned_items if len(cleaned_items) > 1 else (cleaned_items[0] if cleaned_items else ""))
+                applied.append(k)
+            else:
+                logger.warning("ignoring invalid persisted %s=%r from %s", k, val, target)
+        elif k in ("stop_words", "exit_words"):
+            if isinstance(val, list) and len(val) <= 100 and all(
+                isinstance(x, str) and len(x) <= 50 for x in val
+            ):
+                cleaned_list: list[str] = []
+                seen_items: set[str] = set()
+                for item in val:
+                    item_s = item.strip()
+                    if item_s and item_s not in seen_items:
+                        seen_items.add(item_s)
+                        cleaned_list.append(item_s)
+                setattr(config, k, cleaned_list)
+                applied.append(k)
+            else:
+                logger.warning("ignoring invalid persisted %s=%r from %s", k, val, target)
     return applied
-
-
-def _write_agent_settings_state_json(path: Path, updates: dict[str, Any]) -> None:
-    import tempfile
-
-    existing: dict[str, Any] = {}
-    if path.is_file():
-        try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        except Exception:
-            existing = {}
-    existing.update(updates)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(existing, fh, ensure_ascii=False)
-            fh.write("\n")
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
 
 
 class DebugDashboardPlugin(Plugin):
@@ -252,7 +379,16 @@ class DebugDashboardPlugin(Plugin):
         except Exception:
             self._control_api_keys = []
         try:
-            load_agent_settings_overrides(getattr(self.app, "config", None))
+            raw_skip = getattr(self.app, "dashboard_settings_skip_keys", ())
+            skip_keys = (
+                tuple(raw_skip)
+                if isinstance(raw_skip, (tuple, list, set, frozenset))
+                else ()
+            )
+            load_agent_settings_overrides(
+                getattr(self.app, "config", None),
+                skip_keys=skip_keys,
+            )
         except Exception:
             logger.debug("load_agent_settings_overrides skipped", exc_info=True)
 
@@ -284,28 +420,71 @@ class DebugDashboardPlugin(Plugin):
 
         @web.middleware
         async def control_auth_middleware(request, handler):
+            # Cross-origin CSRF guard: reject non-safe requests carrying an Origin header
+            # whose host[:port] does not match Host (no-op for curl/tests without Origin).
             if request.method not in ("GET", "HEAD", "OPTIONS"):
                 origin = request.headers.get("Origin")
                 if origin:
-                    req_host = request.headers.get("Host", "").strip()
+                    req_host = (request.headers.get("Host") or "").strip().lower()
                     try:
                         parsed_origin = urlsplit(origin)
                         origin_host = parsed_origin.netloc.lower() if parsed_origin.scheme == request.scheme else ""
                     except Exception:
                         origin_host = ""
-                    if not origin_host or not req_host or origin_host != req_host.lower():
+                    if not origin_host or not req_host or origin_host != req_host:
                         return web.json_response(
-                            {"ok": False, "code": "FORBIDDEN", "error": "cross-origin request blocked", "request_id": uuid.uuid4().hex},
+                            {
+                                "ok": False,
+                                "code": "FORBIDDEN",
+                                "error": "cross-origin request blocked",
+                                "request_id": uuid.uuid4().hex,
+                            },
                             status=403,
                         )
-            if request.path.startswith("/api/control/") or (request.method != "GET" and request.path == "/api/audio/output"):
+            # Use strict `is True` / container-type checks so MagicMock test doubles
+            # in existing dashboard tests do not inadvertently enable full-route auth.
+            auth_all = getattr(self.app, "dashboard_auth_all_routes", False) is True
+            raw_exempt = getattr(self.app, "dashboard_auth_exempt_paths", ())
+            exempt_paths = (
+                set(raw_exempt)
+                if isinstance(raw_exempt, (tuple, list, set, frozenset))
+                else set()
+            )
+            raw_exempt_prefixes = getattr(self.app, "dashboard_auth_exempt_prefixes", ())
+            exempt_prefixes = (
+                tuple(raw_exempt_prefixes)
+                if isinstance(raw_exempt_prefixes, (tuple, list, set, frozenset))
+                else ()
+            )
+            raw_prefixes = getattr(self.app, "dashboard_control_auth_prefixes", ())
+            extra_prefixes = (
+                tuple(raw_prefixes)
+                if isinstance(raw_prefixes, (tuple, list, set, frozenset))
+                else ()
+            )
+            if auth_all:
+                is_exempt = False
+                if request.path in exempt_paths:
+                    # Root shell "/" is exempt only for read methods.
+                    is_exempt = request.path != "/" or request.method in ("GET", "HEAD")
+                elif request.method in ("GET", "HEAD") and any(
+                    request.path.startswith(prefix) for prefix in exempt_prefixes
+                ):
+                    is_exempt = True
+                protected = not is_exempt
+            else:
+                protected = (
+                    request.path.startswith("/api/control/")
+                    or (request.method != "GET" and request.path == "/api/audio/output")
+                    or any(request.path.startswith(prefix) for prefix in extra_prefixes)
+                )
+            if protected:
                 keys = self._get_control_api_keys()
-                if keys:
-                    if not self._check_control_auth(request, keys):
-                        return web.json_response(
-                            {"ok": False, "error": "unauthorized"},
-                            status=401,
-                        )
+                if keys and not self._check_control_auth(request, keys):
+                    return web.json_response(
+                        {"ok": False, "error": "unauthorized"},
+                        status=401,
+                    )
             return await handler(request)
 
         web_app = web.Application(middlewares=[control_auth_middleware])
@@ -403,12 +582,20 @@ class DebugDashboardPlugin(Plugin):
         await self._site.start()
         logger.info("debug_dashboard listening on http://%s:%d", bind_host, self._port)
         if bind_host != "127.0.0.1":
-            logger.warning(
-                "debug_dashboard bound to %s — /api/control/inject_user_text "
-                "and other control endpoints are UNAUTHENTICATED. Restrict "
-                "access via firewall / SSH tunnel.",
-                bind_host,
-            )
+            auth_all = getattr(self.app, "dashboard_auth_all_routes", False) is True
+            if auth_all and self._get_control_api_keys():
+                logger.info(
+                    "debug_dashboard bound to %s with authentication enforced "
+                    "on all non-exempt routes.",
+                    bind_host,
+                )
+            else:
+                logger.warning(
+                    "debug_dashboard bound to %s — /api/control/inject_user_text "
+                    "and other control endpoints are UNAUTHENTICATED. Restrict "
+                    "access via firewall / SSH tunnel.",
+                    bind_host,
+                )
 
         self._stats_task = asyncio.create_task(self._stats_loop(), name="dashboard-stats")
 
@@ -495,7 +682,13 @@ class DebugDashboardPlugin(Plugin):
             text = _INDEX_HTML.read_text(encoding="utf-8")
         except FileNotFoundError:
             return web.Response(status=500, text="dashboard.html not found")
-        token = self._mcp_admin_token or ""
+        auth_all = getattr(self.app, "dashboard_auth_all_routes", False) is True
+        include_admin_token = True
+        if auth_all:
+            keys = self._get_control_api_keys()
+            if keys:
+                include_admin_token = bool(self._check_control_auth(request, keys))
+        token = (self._mcp_admin_token or "") if include_admin_token else ""
         meta_tag = f'<meta name="ovs-admin-token" content="{token}">'
         if "<head>" in text:
             text = text.replace("<head>", f"<head>\n    {meta_tag}", 1)
@@ -1810,6 +2003,7 @@ class DebugDashboardPlugin(Plugin):
         # Compute changed: normalized values that differ from current cfg,
         # were left unsaved by an earlier failure, or differ from on-disk configuration.
         src = getattr(cfg, "_source_path", None)
+        src_dir_readonly = src is not None and _is_readonly_dir(Path(src).parent)
         current = self._build_agent_settings_payload()
         changed: list[str] = []
         for k in _AGENT_SETTINGS_KEYS:
@@ -1818,7 +2012,7 @@ class DebugDashboardPlugin(Plugin):
                 is_unsaved = (k in self._unsaved_agent_settings_fields)
                 if differs_runtime or is_unsaved:
                     changed.append(k)
-                elif src is not None and os.path.exists(src):
+                elif src is not None and not src_dir_readonly and os.path.exists(src):
                     try:
                         import yaml
                         with open(src, "r", encoding="utf-8") as f:
@@ -1884,43 +2078,72 @@ class DebugDashboardPlugin(Plugin):
                 pass
 
         persisted = False
+        persisted_to: str | None = None
         persist_error: str | None = None
         updates_to_persist = {k: normalized[k] for k in changed}
         src = getattr(cfg, "_source_path", None)
         if src is not None and changed:
             src_path = Path(src)
-            if src_path.parent.exists() and os.access(src_path.parent, os.W_OK):
+            if src_dir_readonly:
+                try:
+                    state_path = persist_agent_settings_state(
+                        updates_to_persist, path=resolve_agent_settings_state_path(cfg)
+                    )
+                    persisted = True
+                    persisted_to = str(state_path)
+                    self._unsaved_agent_settings_fields.difference_update(changed)
+                    logger.info(
+                        "config dir %s is read-only; persisted agent_settings to %s",
+                        src_path.parent,
+                        state_path,
+                    )
+                except Exception as fallback_err:
+                    persist_error = str(fallback_err)
+                    persisted = False
+                    self._unsaved_agent_settings_fields.update(changed)
+                    logger.warning("fallback persist agent_settings failed: %s", fallback_err)
+            else:
                 try:
                     self._persist_agent_settings_to_yaml(src_path, updates_to_persist)
                     persisted = True
+                    persisted_to = str(src_path)
                     self._unsaved_agent_settings_fields.difference_update(changed)
                 except Exception as e:
-                    persist_error = str(e)
-                    persisted = False
-                    self._unsaved_agent_settings_fields.update(changed)
-                    logger.warning("persist agent_settings failed: %s", e)
-            elif src_path.parent.exists():
-                state_path = _agent_settings_state_path(cfg)
-                try:
-                    _write_agent_settings_state_json(state_path, updates_to_persist)
-                    persisted = True
-                    self._unsaved_agent_settings_fields.difference_update(changed)
-                    logger.info("YAML config dir %s not writable; persisted agent settings to %s", src_path.parent, state_path)
-                except Exception as e:
-                    persist_error = str(e)
-                    persisted = False
-                    self._unsaved_agent_settings_fields.update(changed)
-                    logger.warning("fallback agent_settings persist failed: %s", e)
-            else:
-                persist_error = f"config directory does not exist: {src_path.parent}"
-                persisted = False
-                self._unsaved_agent_settings_fields.update(changed)
+                    if _is_readonly_persistence_error(e):
+                        try:
+                            state_path = persist_agent_settings_state(
+                                updates_to_persist, path=resolve_agent_settings_state_path(cfg)
+                            )
+                            persisted = True
+                            persisted_to = str(state_path)
+                            self._unsaved_agent_settings_fields.difference_update(changed)
+                            logger.info(
+                                "config path %s not writable (%s); persisted agent_settings to %s",
+                                src_path,
+                                e,
+                                state_path,
+                            )
+                        except Exception as fallback_err:
+                            persist_error = str(fallback_err)
+                            persisted = False
+                            self._unsaved_agent_settings_fields.update(changed)
+                            logger.warning(
+                                "fallback persist agent_settings failed: %s", fallback_err
+                            )
+                    else:
+                        persist_error = str(e)
+                        persisted = False
+                        self._unsaved_agent_settings_fields.update(changed)
+                        logger.warning("persist agent_settings failed: %s", e)
         elif changed:
             meta = getattr(cfg, "metadata", None) or {}
             if (isinstance(meta, dict) and meta.get("agent_settings_state_path")) or os.environ.get("OVS_AGENT_SETTINGS_STATE_PATH"):
                 try:
-                    _write_agent_settings_state_json(_agent_settings_state_path(cfg), updates_to_persist)
+                    state_path = persist_agent_settings_state(
+                        updates_to_persist, path=resolve_agent_settings_state_path(cfg)
+                    )
                     persisted = True
+                    persisted_to = str(state_path)
                     self._unsaved_agent_settings_fields.difference_update(changed)
                 except Exception as e:
                     persist_error = str(e)
@@ -1943,6 +2166,8 @@ class DebugDashboardPlugin(Plugin):
         payload = self._build_agent_settings_payload()
         payload["ok"] = True
         payload["persisted"] = persisted
+        if persisted_to is not None:
+            payload["persisted_to"] = persisted_to
         payload["changed"] = list(changed)
         if slv_reconnected is not None:
             payload["slv_reconnected"] = slv_reconnected

@@ -999,6 +999,9 @@ class BaseApp:
             )
         self._cancel_wake_command_timeout()
         self._clear_pending_asr_utterance()
+        if self._speaking_echo_tail_window_s() > 0.0:
+            self._clear_echo_tail()
+            self._clear_in_flight_stop_prefix()
         drain_task = getattr(self, "_playback_drain_task", None)
         if drain_task is not None and not drain_task.done():
             drain_task.cancel()
@@ -1224,6 +1227,84 @@ class BaseApp:
             logger.exception("wake command no-final feedback failed")
             return False
 
+    async def _should_defer_auto_sleep(self) -> bool:
+        """Optional subclass hook: return True to postpone auto-sleep."""
+        return False
+
+    def _should_accumulate_speaking_asr_segment(self) -> bool:
+        """Optional subclass hook (default False): accumulate mid-utterance
+        ASRFinal segments while SPEAKING if client VAD is in speech and
+        asr_eos has not yet been sent.
+        """
+        return False
+
+    def _should_cancel_stale_drain_on_final(self) -> bool:
+        """Optional subclass hook (default False): cancel a leftover
+        _playback_drain_task when a new valid ASRFinal arrives even when
+        barge-in is disabled, preventing the old drain from flipping the new
+        turn back to IDLE.
+        """
+        return False
+
+    def _is_protected_alert_playing(self) -> bool:
+        """Optional subclass hook (default False): return True while a critical
+        safety alert is actively playing so incoming finals do not abort or
+        cut off the alert.
+        """
+        return False
+
+    def _suppress_speaking_head_echo_eos(self) -> bool:
+        """Optional subclass hook (default False): when barge-in is disabled,
+        still mark client VAD speech starting inside the initial playback echo
+        window as an echo segment so speaker leak does not flip SPEAKING to
+        THINKING.
+        """
+        return False
+
+    def _speaking_echo_tail_window_s(self) -> float:
+        """Optional subclass hook (default 0.0 = disabled): bounded window (s)
+        after a suppressed head-echo VAD segment ends during which late-arriving
+        ASRFinals are joined with the echo segment's accumulated prefix so split
+        stops still fire immediately while late non-stop fragments never trigger
+        actions.
+        """
+        return 0.0
+
+    def _clear_echo_tail(self) -> None:
+        self._echo_tail_active = False
+        self._echo_tail_until = 0.0
+        self._echo_tail_prefix = ""
+
+    def _clear_in_flight_stop_prefix(self) -> None:
+        self._in_flight_stop_prefix = ""
+
+    def _is_user_utterance_in_progress(self) -> bool:
+        """True when FSM/VAD indicates the visitor has started a turn."""
+        state = getattr(self, "_state", ConvState.IDLE)
+        if state in (ConvState.LISTENING, ConvState.BARGED_IN, ConvState.THINKING):
+            return True
+        return (
+            state == ConvState.SPEAKING
+            and getattr(self, "_vad_state", "idle") == "speech"
+            and not getattr(self, "_vad_echo_segment", False)
+        )
+
+    def _should_use_inflight_prefix_candidate(self, full_text: str, candidate: str) -> bool:
+        """Optional subclass hook deciding whether to replace a post-echo-tail
+        utterance with the combined candidate (e.g. to preserve STOP/BLOCKED
+        negation without ever promoting echo residue into an ACTION).
+        """
+        return self._is_stop_intent(candidate)
+
+    def _is_echo_tail_active(self) -> bool:
+        if not getattr(self, "_echo_tail_active", False):
+            return False
+        import time as _t
+        if _t.monotonic() >= float(getattr(self, "_echo_tail_until", 0.0)):
+            self._clear_echo_tail()
+            return False
+        return True
+
     async def _sleep_after(self, timeout: float) -> None:
         try:
             await asyncio.sleep(timeout)
@@ -1231,6 +1312,11 @@ class BaseApp:
             return
         # Only sleep if still IDLE — an in-flight turn delays.
         if getattr(self, "_state", ConvState.IDLE) == ConvState.IDLE:
+            if await self._should_defer_auto_sleep():
+                self._reset_sleep_timer()
+                return
+            if getattr(self, "_state", ConvState.IDLE) != ConvState.IDLE:
+                return
             await self.sleep()
 
     # ── public API ──────────────────────────────────────────────────
@@ -1266,6 +1352,15 @@ class BaseApp:
         stale value.
         """
         raise NotImplementedError("Subclass BaseApp and implement on_user_utterance")
+
+    async def _on_raw_asr_partial(
+        self, text: str, detected_language: str | None = None
+    ) -> bool:
+        """Optional subclass hook invoked for non-empty ASRPartial BEFORE
+        barge-in length/delay gating. Return True if handled to skip default
+        barge-in/partial dispatch. Default: no-op returning False.
+        """
+        return False
 
     async def on_user_partial(
         self, text: str, detected_language: str | None = None
@@ -3157,6 +3252,11 @@ class BaseApp:
         # paths. Without clearing this, the next utterance could
         # short-circuit ``send_asr_eos_once`` and never receive a final.
         self._eos_sent_this_turn = False
+        if self._should_accumulate_speaking_asr_segment():
+            self._clear_pending_asr_utterance()
+        if self._speaking_echo_tail_window_s() > 0.0:
+            self._clear_echo_tail()
+            self._clear_in_flight_stop_prefix()
         self._set_state(ConvState.IDLE)
         self._reset_sleep_timer()
 
@@ -3197,6 +3297,9 @@ class BaseApp:
                 len(self._pending_asr_utterance_text), timeout,
             )
         self._clear_pending_asr_utterance()
+        if self._speaking_echo_tail_window_s() > 0.0:
+            self._clear_echo_tail()
+            self._clear_in_flight_stop_prefix()
         logger.warning(
             "asr_final not received within %.1fs after asr_eos; "
             "assuming empty/dropped final — resetting to IDLE", timeout,
@@ -3313,6 +3416,20 @@ class BaseApp:
                             minimum_ms,
                         )
                         self._vad_echo_segment = True
+                    elif (
+                        self.audio.is_playing
+                        and self._state == ConvState.SPEAKING
+                        and self._suppress_speaking_head_echo_eos()
+                        and not self._barge_in_delay_elapsed()[0]
+                    ):
+                        _, elapsed_ms, minimum_ms = self._barge_in_delay_elapsed()
+                        logger.info(
+                            "client VAD speech %.0fms after playback start "
+                            "(need >=%dms; marking echo segment with barge-in off)",
+                            elapsed_ms,
+                            minimum_ms,
+                        )
+                        self._vad_echo_segment = True
                     elif self.audio.is_playing:
                         logger.info(
                             "client VAD speech while playback buffered in state=%s; "
@@ -3320,6 +3437,8 @@ class BaseApp:
                             self._state.value,
                         )
                     else:
+                        if self._speaking_echo_tail_window_s() > 0.0:
+                            self._clear_in_flight_stop_prefix()
                         self._set_state(ConvState.LISTENING)
             else:
                 self._vad_speech_ms = 0
@@ -3342,10 +3461,31 @@ class BaseApp:
                     getattr(self, "_vad_echo_segment", False)
                     and getattr(self, "_state", ConvState.IDLE) == ConvState.SPEAKING
                 ):
+                    # The segment was rejected as a barge-in (echo guard)
+                    # and the assistant is still talking. Ending it used to
+                    # send asr_eos and flip SPEAKING -> THINKING mid-reply,
+                    # which then disabled barge-in for the rest of the reply
+                    # (both barge-in paths require SPEAKING) and let the
+                    # 3 s asr_final watchdog force IDLE while audio still
+                    # played.
                     logger.info(
                         "client VAD: echo segment ended during playback; "
                         "not ending a user turn"
                     )
+                    tail_s = float(self._speaking_echo_tail_window_s())
+                    if tail_s > 0.0:
+                        import time as _t
+                        prior = self._take_pending_asr_utterance()
+                        prev_tail = (
+                            getattr(self, "_echo_tail_prefix", "")
+                            if self._is_echo_tail_active()
+                            else ""
+                        )
+                        self._echo_tail_prefix = _join_asr_segment_text(prev_tail, prior)
+                        self._echo_tail_until = _t.monotonic() + tail_s
+                        self._echo_tail_active = True
+                    elif self._should_accumulate_speaking_asr_segment():
+                        self._clear_pending_asr_utterance()
                     self._vad_eos_sent = True
                 elif not self._vad_eos_sent:
                     import time as _t
@@ -3556,6 +3696,8 @@ class BaseApp:
             # bogus barge-ins or noise the dashboard.
             partial_text = (evt.text or "").strip()
             if not partial_text:
+                return
+            if await self._on_raw_asr_partial(evt.text, getattr(evt, "language", None)):
                 return
             # silero-primary stall fallback: a real partial means silero is
             # actively transcribing — (re)arm the no-partial timer. Scoped to
@@ -3809,6 +3951,8 @@ class BaseApp:
                     cur_state in (ConvState.LISTENING, ConvState.BARGED_IN)
                     and not getattr(self, "_pending_asr_utterance_text", "")
                 ):
+                    if self._speaking_echo_tail_window_s() > 0.0:
+                        self._clear_in_flight_stop_prefix()
                     self._set_state(ConvState.IDLE)
                     # noise final → don't extend the hot-mic window (see
                     # _ensure_sleep_timer): ambient room speech must not keep the
@@ -3825,6 +3969,8 @@ class BaseApp:
                         "empty asr_final after pending EOS while THINKING; "
                         "resetting to IDLE (race #2)"
                     )
+                    if self._speaking_echo_tail_window_s() > 0.0:
+                        self._clear_in_flight_stop_prefix()
                     if self._wake_command_single_turn_enabled():
                         if not await self._speak_wake_command_no_final_feedback():
                             await self._return_to_sleep_after_command_turn()
@@ -3849,25 +3995,102 @@ class BaseApp:
             # pausing mid-sentence. Accumulate such segments and wait for
             # the post-EOS final instead of splitting one spoken sentence
             # into two LLM turns.
-            if (
-                bool(getattr(self.config, "client_vad_drive_eos", False))
-                and not _had_pending_eos
-                and getattr(self, "_state", ConvState.IDLE)
-                in (ConvState.LISTENING, ConvState.BARGED_IN)
-            ):
-                self._accumulate_asr_segment(_final_text)
-                self._cancel_wake_command_timeout()
-                logger.info(
-                    "asr_final segment accumulated (pending=%r)",
-                    getattr(self, "_pending_asr_utterance_text", ""),
+            _echo_tail_stop = False
+            if self._is_echo_tail_active():
+                pending_now = self._take_pending_asr_utterance()
+                tail_prefix = _join_asr_segment_text(
+                    getattr(self, "_echo_tail_prefix", ""), pending_now
                 )
-                await self._broadcast("on_user_utterance", evt.text)
-                return
+                combined_echo = _join_asr_segment_text(tail_prefix, _final_text)
+                inflight_now = getattr(self, "_in_flight_stop_prefix", "")
+                combined_inflight = _join_asr_segment_text(inflight_now, _final_text)
+                if (
+                    self._is_stop_intent(combined_inflight)
+                    or self._is_stop_intent(combined_echo)
+                    or self._is_stop_intent(_final_text)
+                ):
+                    self._clear_echo_tail()
+                    self._clear_in_flight_stop_prefix()
+                    if self._is_stop_intent(combined_inflight):
+                        _final_text = combined_inflight
+                    elif self._is_stop_intent(combined_echo):
+                        _final_text = combined_echo
+                    _echo_tail_stop = True
+                else:
+                    self._echo_tail_prefix = combined_echo
+                    if not _had_pending_eos and self._is_user_utterance_in_progress():
+                        # Carry visitor-turn segments as a stop-only prefix
+                        # beyond the bounded echo-tail clock so split negations
+                        # (e.g. "你不要" | "跳舞", "don't" | "dance") never lose
+                        # their negation when the echo window expires, while
+                        # _pending_asr_utterance_text stays empty so echo residue
+                        # can never trigger an action.
+                        self._in_flight_stop_prefix = combined_inflight
+                    elif _had_pending_eos:
+                        self._clear_in_flight_stop_prefix()
+                    logger.info(
+                        "echo-tail window suppressed late non-stop final %r "
+                        "(combined=%r, had_pending_eos=%s)",
+                        _final_text,
+                        combined_echo,
+                        _had_pending_eos,
+                    )
+                    if (
+                        _had_pending_eos
+                        and getattr(self, "_state", ConvState.IDLE) == ConvState.THINKING
+                    ):
+                        self._set_state(ConvState.IDLE)
+                        self._ensure_sleep_timer()
+                    return
+            _state_allows_segment_accum = (
+                getattr(self, "_state", ConvState.IDLE)
+                in (ConvState.LISTENING, ConvState.BARGED_IN)
+                or (
+                    self._should_accumulate_speaking_asr_segment()
+                    and getattr(self, "_state", ConvState.IDLE) == ConvState.SPEAKING
+                    and getattr(self, "_vad_state", "idle") == "speech"
+                )
+            )
+            inflight_stop = getattr(self, "_in_flight_stop_prefix", "")
+            if (
+                not _echo_tail_stop
+                and bool(getattr(self.config, "client_vad_drive_eos", False))
+                and not _had_pending_eos
+                and _state_allows_segment_accum
+            ):
+                if inflight_stop:
+                    pending_before = getattr(self, "_pending_asr_utterance_text", "")
+                    combined_mid = _join_asr_segment_text(
+                        inflight_stop,
+                        _join_asr_segment_text(pending_before, _final_text),
+                    )
+                    if self._is_stop_intent(combined_mid) or self._is_stop_intent(_final_text):
+                        self._clear_pending_asr_utterance()
+                        self._clear_in_flight_stop_prefix()
+                        _final_text = (
+                            combined_mid if self._is_stop_intent(combined_mid) else _final_text
+                        )
+                        _echo_tail_stop = True
+                if not _echo_tail_stop:
+                    self._accumulate_asr_segment(_final_text)
+                    self._cancel_wake_command_timeout()
+                    logger.info(
+                        "asr_final segment accumulated (pending=%r)",
+                        getattr(self, "_pending_asr_utterance_text", ""),
+                    )
+                    await self._broadcast("on_user_utterance", evt.text)
+                    return
             # Utterance end (post-EOS final, or server-VAD mode where
             # every final ends a turn): join any accumulated segments.
             full_text = _join_asr_segment_text(
                 self._take_pending_asr_utterance(), _final_text
             )
+            inflight_stop = getattr(self, "_in_flight_stop_prefix", "")
+            self._clear_in_flight_stop_prefix()
+            if inflight_stop and full_text:
+                stop_candidate = _join_asr_segment_text(inflight_stop, full_text)
+                if self._should_use_inflight_prefix_candidate(full_text, stop_candidate):
+                    full_text = stop_candidate
             if full_text != (evt.text or ""):
                 logger.info("asr utterance assembled from segments: %r", full_text)
             self._last_user_utterance_text = full_text
@@ -3894,6 +4117,7 @@ class BaseApp:
                 and getattr(self.audio, "is_playing", False)
                 and self._barge_in_enabled()
                 and not self._server_loop_enabled()
+                and not self._is_protected_alert_playing()
             ):
                 logger.info(
                     "new user turn while the previous reply is still playing; "
@@ -3913,6 +4137,15 @@ class BaseApp:
                 # reply would otherwise play right after re-arming.
                 self._awaiting_new_reply = True
                 superseded = True
+            elif (
+                self._should_cancel_stale_drain_on_final()
+                and not self._server_loop_enabled()
+                and not self._is_protected_alert_playing()
+            ):
+                drain_task = getattr(self, "_playback_drain_task", None)
+                if drain_task is not None and not drain_task.done():
+                    drain_task.cancel()
+                    self._playback_drain_task = None
             # Re-enable speaker playback for the next turn. stop_playback
             # latched discard=True on the prior barge-in / sleep so SLV's
             # tail-end TTS didn't keep playing; clear that now so the new
@@ -3952,15 +4185,19 @@ class BaseApp:
                     full_text,
                     should_sleep,
                 )
-                drain_task = getattr(self, "_playback_drain_task", None)
-                if drain_task is not None and not drain_task.done():
-                    drain_task.cancel()
-                await self.abort_current_turn(
-                    keep_asr=False,
-                    reason="exit_intent" if is_exit else "stop_intent",
-                    stop_playback=True,
-                    reset_turn_state=False,
-                )
+                protected_alert = self._is_protected_alert_playing()
+                if protected_alert:
+                    await self._cancel_llm_turn_owned()
+                else:
+                    drain_task = getattr(self, "_playback_drain_task", None)
+                    if drain_task is not None and not drain_task.done():
+                        drain_task.cancel()
+                    await self.abort_current_turn(
+                        keep_asr=False,
+                        reason="exit_intent" if is_exit else "stop_intent",
+                        stop_playback=True,
+                        reset_turn_state=False,
+                    )
 
                 if is_exit:
                     await self._broadcast("on_user_exit_intent", full_text)
@@ -3986,11 +4223,17 @@ class BaseApp:
                         except Exception:
                             self._sleep_after_assistant_turn = False
                             logger.exception("exit reply failed")
-                    await self.sleep(already_aborted=True)
+                    await self.sleep(already_aborted=not protected_alert)
                     return
 
                 self._set_state(ConvState.IDLE)
                 self._reset_sleep_timer()
+                return
+            if self._is_protected_alert_playing():
+                logger.info(
+                    "protected alert actively playing; skipping non-stop turn for %r",
+                    full_text,
+                )
                 return
             # Spawn the LLM turn as a tracked task so the dispatch loop
             # stays free to handle queued TTSAudio (playback) and
