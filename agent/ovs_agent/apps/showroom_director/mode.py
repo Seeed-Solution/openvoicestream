@@ -100,12 +100,24 @@ class ShowroomMode(AppMode):
             return
 
         try:
+            options = {}
+            if isinstance(ctx, ModeContext):
+                # Showroom has no tool messages. Keep room for the incoming pair.
+                turns = int((cfg.metadata or {}).get("max_history_turns", 5))
+                keep = 2 * (max(4, min(6, turns)) - 1)
+                history = ctx.session.history
+                if len(history) > keep:
+                    del history[:-keep]
+                    ctx.session.prefix_cache_warmed = False
+                if locked:
+                    rule = "Reply only in English." if locked == "en" else "请只用中文回答。"
+                    options["system_prompt_override"] = ctx._resolve_system_prompt(None) + "\n" + rule
             lease = getattr(getattr(self.service, "app", None), "dialogue_client", None)
             if callable(lease):
                 async with lease(ctx.llm):
-                    await ctx.run_default_dialogue_turn(text)
+                    await ctx.run_default_dialogue_turn(text, **options)
             else:
-                await ctx.run_default_dialogue_turn(text)
+                await ctx.run_default_dialogue_turn(text, **options)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

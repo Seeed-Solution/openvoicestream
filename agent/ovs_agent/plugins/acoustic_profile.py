@@ -94,6 +94,8 @@ def apply_acoustic_profile(app: Any, profile_name: str) -> dict[str, Any]:
             if hasattr(asr_wake, "_min_rms"): asr_wake._min_rms = preset["min_rms"]
     doa = _find_plugin(app, "is_doa_lock")
     if doa is not None and callable(getattr(doa, "apply_runtime_settings", None)):
+        if callable(getattr(doa, "cover_sleep_timeout", None)):
+            doa.cover_sleep_timeout(preset["sleep_timeout_s"])
         try: doa.apply_runtime_settings(agc_max_gain=preset["agc_max_gain"], tolerance_deg=preset["doa_tolerance_deg"])
         except Exception as exc: logger.warning("acoustic_profile: doa apply degraded (%s)", exc)
     return get_acoustic_profile_snapshot(app)

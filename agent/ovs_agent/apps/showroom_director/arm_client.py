@@ -210,6 +210,9 @@ class ArmClient:
         *,
         session: aiohttp.ClientSession | None = None,
     ) -> None:
+        # A dashboard observation lease blocks every trigger (including retries)
+        # without changing the paired target or disabling emergency stops.
+        self.observers: set[object] = set()
         self._config = config
         self._target: tuple[str | None, str | None] = (
             config.base_url.strip().rstrip("/") if config.base_url else None,
@@ -274,6 +277,9 @@ class ArmClient:
                 error_kind="unpaired",
                 error_detail="arm is not paired",
             )
+        if self.observers:
+            return ArmTriggerResponse(http_status=409, code="OBSERVE_ONLY",
+                                      error_kind="http_error", has_json_code=True)
         url = f"{base_url}/api/trigger"
         timeout = aiohttp.ClientTimeout(
             total=self._config.request_timeout_s,
