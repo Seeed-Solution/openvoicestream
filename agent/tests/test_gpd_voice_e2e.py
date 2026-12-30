@@ -36,6 +36,7 @@ class Director:
             gpd.DIALOGUE: {"configured": True, "enabled": False},
             gpd.PROFILE: {"profile": "quiet"},
         }
+        self.transcripts = {}
         self.saved = copy.deepcopy(self.settings)
         self.status = {
             "action_only_hint": "蓝天",
@@ -147,7 +148,7 @@ class Director:
             if self.fault == "falsewake":
                 await self.emit("on_wake")
             return
-        text = gpd.CLIPS[key]
+        text = self.transcripts.get(key, gpd.CLIPS[key])
         await self.emit("on_asr_final", "wrong" if self.fault == "asr" else text)
         if key.startswith("wake") or key == "inline":
             await self.emit("on_wake")
@@ -316,7 +317,10 @@ def test_live_requires_confirmation():
     assert exc.value.code == 2
 
 
-async def test_player_restores_original_channels_and_mute(monkeypatch, tmp_path):
+@pytest.mark.parametrize("volume", [1, 85, 100])
+async def test_player_restores_original_channels_and_mute(
+    monkeypatch, tmp_path, volume
+):
     calls = []
 
     async def fake_command(*args):
@@ -329,14 +333,125 @@ async def test_player_restores_original_channels_and_mute(monkeypatch, tmp_path)
 
     monkeypatch.setattr(gpd, "command", fake_command)
     monkeypatch.setattr(gpd.shutil, "which", lambda cmd: cmd)
-    player = gpd.Player(tmp_path)
+    args = gpd.parse(["--director-url", "http://localhost", "--volume", str(volume)])
+    player = gpd.Player(tmp_path, args.volume)
     player.path("wake").touch()
     await player.prepare(False, ["wake"])
     await player.enable()
     await player.play("wake")
     await player.restore()
+    assert ("pactl", "set-sink-volume", "gpd-speaker", f"{volume}%") in calls
     assert calls[-2:] == [
         ("pactl", "set-sink-mute", "gpd-speaker", "1"),
         ("pactl", "set-sink-volume", "gpd-speaker", "12345", "34567"),
     ]
     assert not any(call[0] == "edge-tts" for call in calls)
+
+
+@pytest.mark.parametrize(
+    "key,variant,wrong",
+    [
+        ("wake", "Hey, JARVIS!", "Hey James"),
+        ("question", "Why is it blue in the sky?", "Why is the sky grey?"),
+        ("followup", "What about a sunset?", "What about sunrise?"),
+        ("inline", "Hey Jarvis, please say hi.", "Hey Jarvis, don't say hi."),
+        ("dance", "Dance please!", "cancel the dance"),
+        ("stop", "Please stop!", "nonstop"),
+        ("wake_zh", "你好，小哥啊", "你好小狗"),
+        ("question_zh", "天空为什么是蓝色", "天空为什么这么亮"),
+        ("followup_zh", "那晚霞呢啊", "那朝霞呢"),
+        ("wave_zh", "请挥一挥手吧", "别挥手"),
+        ("stop_zh", "停下来！", "不要停"),
+    ],
+)
+def test_asr_intent(key, variant, wrong):
+    assert gpd.matches_asr(key, gpd.CLIPS[key])
+    assert gpd.matches_asr(key, variant)
+    for rejected in (wrong, "???", None):
+        assert not gpd.matches_asr(key, rejected)
+
+
+@pytest.mark.parametrize("value", ["0", "101", "-1", "1.5"])
+def test_invalid_volume(value):
+    with pytest.raises(SystemExit) as exc:
+        gpd.parse(["--director-url", "http://localhost", "--volume", value])
+    assert exc.value.code == 2
+
+
+async def test_optional_doa_with_asr_variants(director):
+    director.status["doa"] = {"available": False}
+    director.fault = "doa"
+    director.transcripts = {
+        "followup": "What about a sunset?",
+        "question_zh": "天空为什么是蓝色",
+    }
+    args = gpd.parse(director.argv)
+    assert args.volume == 85
+    assert await gpd.run(args, director) == 0
+    assert director.played and director.restored
+
+
+@pytest.mark.parametrize("available,age", [(False, None), (True, 2), (True, None)])
+async def test_expect_doa_requires_fresh_sample(director, available, age):
+    director.status["doa"].update(available=available, sample_age_s=age)
+    args = gpd.parse(director.argv + ["--expect-doa"])
+    assert await gpd.run(args, director) == 1
+    assert not director.played and not director.writes
+    assert "No fresh DOA" in str(json.loads(args.json_out.read_text())["errors"])
+
+
+async def test_mock_bind_independent_of_advertised_address(unused_tcp_port):
+    url = "http://director.example:18555"
+    args = gpd.parse(
+        [
+            "--director-url",
+            "http://localhost",
+            "--arm-mode",
+            "mock",
+            "--mock-arm-url",
+            url,
+            "--mock-arm-bind",
+            f"127.0.0.1:{unused_tcp_port}",
+        ]
+    )
+    bridge = gpd.Bridge()
+    try:
+        await bridge.start(args.mock_arm_url, args.mock_arm_bind)
+        assert args.mock_arm_url == url
+        async with (
+            aiohttp.ClientSession() as http,
+            http.get(f"http://127.0.0.1:{unused_tcp_port}/api/catalog") as response,
+        ):
+            assert (await response.json())["revision"] == bridge.revision
+    finally:
+        await bridge.runner.cleanup()
+
+
+async def test_edge_tts_module_fallback(monkeypatch, tmp_path):
+    calls = []
+
+    async def fake_command(*args):
+        calls.append(args)
+        if args[0] == "ffmpeg":
+            args[-1].touch()
+        return {
+            "get-sink-volume": "Volume: mono: 12345 / 19%",
+            "get-sink-mute": "Mute: no",
+        }.get(args[1], "")
+
+    monkeypatch.setattr(gpd, "command", fake_command)
+    monkeypatch.setattr(
+        gpd.shutil, "which", lambda name: None if name == "edge-tts" else name
+    )
+    monkeypatch.setattr(
+        gpd.importlib.util,
+        "find_spec",
+        lambda name: object() if name == "edge_tts" else None,
+    )
+    player = gpd.Player(tmp_path)
+    await player.prepare(False, ["wake_zh"])
+    assert any(
+        call[:3] == (gpd.sys.executable, "-m", "edge_tts") and "你好小哥" in call
+        for call in calls
+    )
+    assert player.path("wake_zh").is_file()

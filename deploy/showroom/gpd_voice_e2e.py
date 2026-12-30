@@ -3,11 +3,13 @@
 
 import argparse
 import asyncio
+import importlib.util
 import json
 import os
 import re
 import secrets
 import shutil
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -45,6 +47,32 @@ CLIPS = {
     "wave_zh": "挥挥手",
     "stop_zh": "停下",
 }
+# Background and interference clips must not produce an accepted turn.
+# Anchor commands so a negation or a different action cannot pass on a substring.
+ASR_PATTERNS = {
+    "wake": r"^hey\s*jarvis$",
+    "question": r"\b(?:sky\b.*\bblue|blue\b.*\bsky)\b",
+    "followup": r"\bsunset\b",
+    "inline": r"^hey\s*jarvis\s*(?:please\s+)?say\s*hi$",
+    "dance": r"^(?:please\s+)?dance(?:\s+please)?$",
+    "stop": r"^(?:please\s+)?stop(?:\s+please)?$",
+    "wake_zh": r"^你好.*小哥[啊呀]?$",
+    "question_zh": r"天空.*蓝",
+    "followup_zh": r"晚霞",
+    "wave_zh": r"^(?:请|请你)?挥(?:挥|一挥|一下)?手[吧啊呀]?$",
+    "stop_zh": r"^(?:请|快)?停(?:下|下来|止)?[吧啊呀]?$",
+}
+
+
+def matches_asr(key, text):
+    if not isinstance(text, str):
+        return False
+    words = re.sub(r"[^\w]+", " ", text.casefold()).strip()
+    if key.endswith("_zh"):
+        words = words.replace(" ", "")
+    return re.search(ASR_PATTERNS[key], words) is not None
+
+
 CJK = re.compile(r"[\u3400-\u9fff]")
 
 
@@ -72,7 +100,8 @@ async def command(*args):
 
 
 class Player:
-    def __init__(self, directory):
+    def __init__(self, directory, volume_pct=85):
+        self.volume_pct = volume_pct
         self.directory = directory
 
     def path(self, key):
@@ -80,8 +109,15 @@ class Player:
 
     async def prepare(self, dry, keys):
         missing = [key for key in keys if not self.path(key).is_file()]
-        for tool in ["pactl", "paplay"] + (["edge-tts", "ffmpeg"] if missing else []):
+        for tool in ["pactl", "paplay"] + (["ffmpeg"] if missing else []):
             check(shutil.which(tool), f"Missing {tool}")
+        if missing:
+            tts = ["edge-tts"]
+            if not shutil.which("edge-tts"):
+                check(
+                    importlib.util.find_spec("edge_tts") is not None, "Missing edge-tts"
+                )
+                tts = [sys.executable, "-m", "edge_tts"]
         self.sink = await command("pactl", "get-default-sink")
         vol = await command("pactl", "get-sink-volume", self.sink)
         self.volume = re.findall(r":\s*(\d+)\s*/", vol)
@@ -101,7 +137,7 @@ class Player:
                 mp3 = Path(folder) / "clip.mp3"
                 wav = Path(folder) / "clip.wav"
                 await command(
-                    "edge-tts",
+                    *tts,
                     "--voice",
                     voice,
                     "--text",
@@ -124,7 +160,7 @@ class Player:
                 wav.replace(self.path(key))
 
     async def enable(self):
-        await command("pactl", "set-sink-volume", self.sink, "50%")
+        await command("pactl", "set-sink-volume", self.sink, f"{self.volume_pct}%")
         await command("pactl", "set-sink-mute", self.sink, "0")
 
     async def restore(self):
@@ -144,7 +180,7 @@ class Bridge:
         self.stops = 0
         self.runner = None
 
-    async def start(self, url):
+    async def start(self, url, bind=None):
         addr = urlsplit(url)
         check(
             addr.scheme == "http"
@@ -160,7 +196,8 @@ class Bridge:
         app.router.add_get("/api/runs/{id}", self.run)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
-        await web.TCPSite(self.runner, addr.hostname, addr.port or 80).start()
+        host, port = bind or (addr.hostname, addr.port or 80)
+        await web.TCPSite(self.runner, host, port).start()
 
     async def catalog(self, request):
         items = [
@@ -283,12 +320,22 @@ class Suite:
             )
             return
         final = await self.wait("on_asr_final")
-        check(
-            norm(final["data"]) == norm(CLIPS[key]), f"Unexpected ASR {final['data']!r}"
-        )
+        check(matches_asr(key, final["data"]), f"Unexpected ASR {final['data']!r}")
         if expected:
             await self.wait("on_showroom_route", lambda d: d["route_kind"] == expected)
         return final
+
+    def check_doa(self, status):
+        doa = status.get("doa") or {}
+        if self.args.expect_doa:
+            age = doa.get("sample_age_s")
+            check(
+                doa.get("available") is True
+                and type(age) in (int, float)
+                and 0 <= age < 2,
+                "No fresh DOA",
+            )
+        return doa
 
     async def wake(self, lang):
         key = "wake" if lang == "en" else "wake_zh"
@@ -317,11 +364,12 @@ class Suite:
                 "Wrong wake reply",
             )
         check(status["history_messages"] == 0, "Visitor history retained")
-        doa = status["doa"]
-        check(
-            doa["locked"] and doa["lock_duration_s"] >= self.timeout,
-            "DOA lock missing or short",
-        )
+        doa = self.check_doa(status)
+        if doa.get("available"):
+            check(
+                doa["locked"] and doa["lock_duration_s"] >= self.timeout,
+                "DOA lock missing or short",
+            )
         self.passed()
 
     async def chat(self, key, noise=False, disabled=False):
@@ -473,7 +521,7 @@ class Suite:
                 state = await self.api(STATUS)
                 check(
                     state["conv_state"] == "sleeping"
-                    and not state["doa"]["locked"]
+                    and not (state.get("doa") or {}).get("locked")
                     and state["history_messages"] == 0,
                     "Sleep did not reset visitor",
                 )
@@ -512,10 +560,7 @@ class Suite:
         check(
             saved[PROFILE]["profile"] in ("quiet", "normal", "noisy"), "Unknown profile"
         )
-        check(
-            status["doa"]["available"] and status["doa"]["sample_age_s"] < 2,
-            "No fresh DOA",
-        )
+        self.check_doa(status)
         token = os.getenv("REBOT_TRIGGER_TOKEN", "") if status["has_token"] else ""
         if self.mock:
             check(
@@ -563,7 +608,7 @@ class Suite:
                     (SLEEP, "POST", {}),
                 ]
                 if self.mock:
-                    await self.bridge.start(args.mock_arm_url)
+                    await self.bridge.start(args.mock_arm_url, args.mock_arm_bind)
                     restore.insert(
                         -1,
                         (ARM, "PUT", {"base_url": status["base_url"], "token": token})
@@ -633,7 +678,7 @@ async def run(args, player=None):
     async with aiohttp.ClientSession(
         headers=headers, timeout=aiohttp.ClientTimeout(total=12)
     ) as http:
-        suite = Suite(args, player or Player(args.clips_dir), http)
+        suite = Suite(args, player or Player(args.clips_dir, args.volume), http)
         try:
             await suite.run()
         except (Exception, asyncio.CancelledError) as exc:
@@ -657,6 +702,20 @@ async def run(args, player=None):
     return int(bool(suite.errors))
 
 
+def parse_bind(value):
+    addr = urlsplit("//" + value)
+    if (
+        not addr.hostname
+        or not addr.port
+        or addr.username is not None
+        or addr.path
+        or addr.query
+        or addr.fragment
+    ):
+        raise argparse.ArgumentTypeError("Expected HOST:PORT")
+    return addr.hostname, addr.port
+
+
 def parse(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--director-url", required=True)
@@ -670,9 +729,28 @@ def parse(argv=None):
         action="store_true",
         help="Confirm clear table and human at the physical e-stop",
     )
+    parser.add_argument(
+        "--mock-arm-bind",
+        type=parse_bind,
+        metavar="HOST:PORT",
+        help="Local mock listener, defaults to the advertised URL host and port",
+    )
+    parser.add_argument(
+        "--volume",
+        type=int,
+        default=85,
+        help="Playback volume in percent (1-100, default 85)",
+    )
+    parser.add_argument(
+        "--expect-doa",
+        action="store_true",
+        help="Require fresh XVF3800 direction samples",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args(argv)
+    if not 1 <= args.volume <= 100:
+        parser.error("--volume must be between 1 and 100")
     args.mock_arm_url = args.mock_arm_url.rstrip("/")
     if args.arm_mode == "live" and not args.confirm_clear_table:
         parser.error("live requires --confirm-clear-table and a human at the e-stop")

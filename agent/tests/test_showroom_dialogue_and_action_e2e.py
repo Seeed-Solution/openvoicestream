@@ -429,3 +429,34 @@ async def test_gpd_against_actual_dashboard(rig, monkeypatch, unused_tcp_port):
     player = LoopbackPlayer()
     assert await gpd.run(args, player) == 0
     assert not player.enabled and not rig.arm.triggers and not rig.arm.stops
+
+
+async def test_manual_wake_without_direction_accepts_action(rig):
+    doa = rig.app._doa_lock()
+    doa.available = True  # attached XVF3800, no samples in a quiet room
+    async with rig.http.post(rig.base + "/api/showroom/wake") as response:
+        assert response.status == 200
+        assert (await response.json())["conv_state"] == "idle"
+    assert doa._locked_deg is None
+    assert doa.allows_onset() == (True, {"reason": "unlocked"})
+    await rig.say("Say hi.")
+    assert [item["action"] for item in rig.arm.triggers] == ["wave"]
+    assert not rig.llm.chat_calls and not doa.status()["locked"]
+
+
+async def test_stale_sample_allows_speech_without_renewing_lock(rig):
+    doa = rig.app._doa_lock()
+    doa.available = True
+    now = time.monotonic()
+    doa._clock = lambda: now
+    doa.record_sample(DoaSample(now, 30, True, 1))
+    await rig.say("Hey Jarvis")
+    deadline = doa._expires_at
+    now += doa.stale_sample_s + 0.1
+    assert doa.allows_onset() == (True, {"reason": "stale"})
+    await rig.say("Say hi.")
+    assert len(rig.arm.triggers) == 1 and doa._expires_at == deadline
+    doa.record_sample(DoaSample(now, 120, True, 1))
+    assert not doa.allows_onset()[0]
+    now = deadline
+    assert doa.allows_onset() == (False, {"reason": "expired"})

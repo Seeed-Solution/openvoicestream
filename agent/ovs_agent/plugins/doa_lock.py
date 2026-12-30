@@ -71,6 +71,8 @@ class DoaLockPlugin(Plugin):
         super().__init__(app)
         self.enabled = _parse_bool(enabled, True)
         self.tolerance_deg = float(_parse_float(tolerance_deg, 25.0) or 25.0)
+        # Strict expiry only applies after a successful lock. Missing direction
+        # or a polling gap permits speech without a directional match or renewal.
         self.strict_until_sleep = strict_until_sleep
         default_duration = 22.0 if strict_until_sleep else 15.0
         self.lock_duration_s = float(_parse_float(lock_duration_s, default_duration) or default_duration)
@@ -217,7 +219,7 @@ class DoaLockPlugin(Plugin):
             return (True, {"reason": "unavailable"})
         with self._lock:
             if self._locked_deg is None:
-                return (not self.strict_until_sleep, {"reason": "unlocked"})
+                return (True, {"reason": "unlocked"})
             if ts >= self._expires_at:
                 if self.strict_until_sleep:
                     return (False, {"reason": "expired"})
@@ -225,7 +227,7 @@ class DoaLockPlugin(Plugin):
                 return (True, {"reason": "expired"})
             latest = self._samples[-1] if self._samples else None
             if latest is None or not 0 <= ts - latest.ts <= self.stale_sample_s:
-                return (not self.strict_until_sleep, {"reason": "stale"})
+                return (True, {"reason": "stale"})
             diff = angular_distance_deg(latest.azimuth_deg, self._locked_deg)
             return (diff <= self.tolerance_deg, {"cur_deg": round(latest.azimuth_deg, 1), "locked_deg": round(self._locked_deg, 1), "diff_deg": round(diff, 1), "tolerance_deg": self.tolerance_deg})
 
