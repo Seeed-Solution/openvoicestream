@@ -57,6 +57,10 @@ class AudioIO:
         self.output_device = "auto" if self._output_device_auto else output_device
         self._resolved_input_device = None
         self._resolved_output_device = None
+        self._active_input_name: str | None = None
+        self._active_output_name: str | None = None
+        self._output_volume: float = 1.0
+        self._output_muted: bool = False
         self._mic_channels_cfg = (
             "auto" if mic_channels_cfg is None and self._input_device_auto
             else mic_channels if mic_channels_cfg is None else mic_channels_cfg
@@ -383,6 +387,10 @@ class AudioIO:
         if sd is None:
             return self.input_sr
 
+        from .audio.devices import resolve_portaudio_device
+
+        device = resolve_portaudio_device(device, kind="input", sd_module=sd)
+
         # 1. Check if requested rate is supported
         try:
             sd.check_input_settings(
@@ -443,17 +451,25 @@ class AudioIO:
         return self.input_sr
 
     def _resolve_input_device(self):
-        if not self._input_device_auto:
-            return self.input_device
-        from .audio.devices import resolve_input_index
+        from .audio.devices import resolve_input_index, resolve_portaudio_device
 
-        resolved = resolve_input_index(
+        if not self._input_device_auto:
+            resolved = resolve_portaudio_device(
+                self.input_device, kind="input", sd_module=sd
+            )
+            self._resolved_input_device = resolved
+            return resolved
+
+        selector = resolve_input_index(
             "auto", wait_s=0.0, require_device=True
         )
-        if resolved is None or str(resolved).strip() == "":
+        if selector is None or (
+            isinstance(selector, str) and selector.strip() == ""
+        ):
             raise AudioDeviceUnavailable(
                 "no suitable physical input device is connected"
             )
+        resolved = resolve_portaudio_device(selector, kind="input", sd_module=sd)
         self._resolved_input_device = resolved
         return resolved
 
@@ -519,6 +535,8 @@ class AudioIO:
             setattr(self, attr, None)
         self._resolved_input_device = None
         self._resolved_output_device = None
+        self._active_input_name = None
+        self._active_output_name = None
         # PortAudio C library cycle. The sounddevice module exposes the
         # private helpers; this is the documented way to reinit.
         try:
@@ -565,6 +583,7 @@ class AudioIO:
         try:
             dev_idx = self._input_stream.device
             name = sd.query_devices(dev_idx)["name"] if dev_idx is not None else "(default)"
+            self._active_input_name = str(name)
             logger.info(
                 "input stream open: device=%s sr=%d chunk=%d",
                 name, self._input_device_sr, self._chunk_frames,
@@ -700,6 +719,7 @@ class AudioIO:
                 pass
             self._output_stream = None
             self._resolved_output_device = None
+            self._active_output_name = None
 
     def _safe_put(self, data: bytes) -> None:
         """Runs on the asyncio loop thread; drops the chunk if the queue is full."""
@@ -718,8 +738,8 @@ class AudioIO:
             except Exception:  # pragma: no cover
                 pass
             self._input_stream = None
-        if self._input_device_auto:
-            self._resolved_input_device = None
+        self._active_input_name = None
+        self._resolved_input_device = None
 
     # ── playback ────────────────────────────────────────────────────
 
@@ -756,7 +776,7 @@ class AudioIO:
         # Query the device's preferred sample rate. macOS Bluetooth in HFP
         # profile is mono 16k; pushing 24k into it produces silent playback.
         # Use whatever the device wants, and let play() resample to it.
-        device_sr = self._resolve_output_sample_rate()
+        device_sr = self._resolve_output_sample_rate(device)
         if device_sr != self.output_sr:
             logger.info(
                 "output stream sample rate %d -> %d (device-preferred)",
@@ -775,6 +795,7 @@ class AudioIO:
         try:
             dev_idx = self._output_stream.device
             name = sd.query_devices(dev_idx)["name"] if dev_idx is not None else "(default)"
+            self._active_output_name = str(name)
             logger.info(
                 "output stream open: device=%s sr=%d", name, self.output_sr,
             )
@@ -782,18 +803,29 @@ class AudioIO:
             pass
 
     def _resolve_output_device(self):
+        from .audio.devices import resolve_output_index, resolve_portaudio_device
+
         if not self._output_device_auto:
-            return self.output_device
-        from .audio.devices import resolve_output_index
+            resolved = resolve_portaudio_device(
+                self.output_device, kind="output", sd_module=sd
+            )
+            self._resolved_output_device = resolved
+            return resolved
 
         # Output may safely use the host default when no USB speaker exists;
         # the input selector is the one that must fail closed instead of
         # landing on a HDMI/APE capture alias.
-        resolved = resolve_output_index("auto", wait_s=0.0)
-        self._resolved_output_device = resolved or None
-        return self._resolved_output_device
+        selector = resolve_output_index("auto", wait_s=0.0)
+        if selector is None or (
+            isinstance(selector, str) and selector.strip() == ""
+        ):
+            self._resolved_output_device = None
+            return None
+        resolved = resolve_portaudio_device(selector, kind="output", sd_module=sd)
+        self._resolved_output_device = resolved
+        return resolved
 
-    def _resolve_output_sample_rate(self) -> int:
+    def _resolve_output_sample_rate(self, device=None) -> int:
         """Pick a sample rate the current default output device accepts.
 
         macOS Bluetooth in HFP/SCO profile only supports its native rate
@@ -803,12 +835,18 @@ class AudioIO:
         the query fails.
         """
         try:
-            device = (
-                self._resolved_output_device
-                if self._output_device_auto
-                else self.output_device
-            )
+            from .audio.devices import resolve_portaudio_device
+
+            if device is None:
+                device = (
+                    self._resolved_output_device
+                    if self._resolved_output_device is not None
+                    else (None if self._output_device_auto else self.output_device)
+                )
             if device is not None:
+                device = resolve_portaudio_device(
+                    device, kind="output", sd_module=sd
+                )
                 info = sd.query_devices(device, kind="output")
             else:
                 info = sd.query_devices(kind="output")
@@ -837,7 +875,10 @@ class AudioIO:
                 #   barge-in / shutdown   → stop_playback() sets False
                 try:
                     if self._output_stream is not None:
-                        await asyncio.to_thread(self._output_stream.write, pcm)
+                        await asyncio.to_thread(
+                            self._output_stream.write,
+                            self._apply_output_gain(pcm),
+                        )
                 except Exception as e:  # pragma: no cover
                     logger.warning("playback write error: %s", e)
         except asyncio.CancelledError:
@@ -875,8 +916,9 @@ class AudioIO:
         """
         self._ensure_output()
         self._ensure_playback_buffer()
+        scaled = self._apply_output_gain(pcm)
         with self._playback_lock:
-            self._playback_buffer.extend(pcm)
+            self._playback_buffer.extend(scaled)
 
     async def play(self, pcm: bytes) -> None:
         # After barge-in (or sleep / stop-intent), SLV may keep streaming
@@ -892,8 +934,90 @@ class AudioIO:
         # (e.g. 16k↔24k); avoids scipy dependency on edge images.
         if self._source_sr != self.output_sr and pcm:
             pcm = self._resample_int16(pcm, self._source_sr, self.output_sr)
+        pcm = self._apply_output_gain(pcm)
         with self._playback_lock:
             self._playback_buffer.extend(pcm)
+
+    @property
+    def output_volume(self) -> float:
+        return self._output_volume
+
+    @property
+    def output_muted(self) -> bool:
+        return self._output_muted
+
+    def set_output_volume(self, volume_pct: int | float, muted: bool | None = None) -> dict:
+        """Set software output volume (0..100%) and optional mute flag."""
+        import math
+
+        if isinstance(volume_pct, bool) or not isinstance(volume_pct, (int, float)):
+            raise ValueError("volume_pct must be a number")
+        val = float(volume_pct)
+        if not math.isfinite(val):
+            raise ValueError("volume_pct must be finite")
+        self._output_volume = max(0.0, min(100.0, val)) / 100.0
+        if muted is not None:
+            if not isinstance(muted, bool):
+                raise ValueError("muted must be a boolean")
+            self._output_muted = muted
+        return self.device_status()["output"]
+
+    def _apply_output_gain(self, pcm: bytes) -> bytes:
+        gain = 0.0 if self._output_muted else self._output_volume
+        if not pcm or gain == 1.0:
+            return pcm
+        if gain <= 0.0:
+            return b"\x00" * len(pcm)
+        arr = np.frombuffer(pcm, dtype=np.int16)
+        scaled = np.clip(np.rint(arr.astype(np.float32) * gain), -32768, 32767).astype(np.int16)
+        return scaled.tobytes()
+
+    async def set_output_device(self, device: str | None) -> dict:
+        """Hot-switch output device without touching active input capture."""
+        raw = "" if device is None else str(device).strip()
+        auto = _is_auto_selector(raw)
+        target = "auto" if auto else raw
+        if self._output_stream is None:
+            # Idle streams are opened lazily on first play, including startup restore.
+            self.output_device, self._output_device_auto = target, auto
+            self._resolved_output_device = self._active_output_name = None
+            return self.device_status()["output"]
+        if target == self.output_device:
+            return self.device_status()["output"]
+
+        old_stream = self._output_stream
+        previous = (
+            self.output_device, self._output_device_auto, self._resolved_output_device,
+            self._active_output_name, self.output_sr,
+        )
+        old_rate = self.output_sr
+        old_stream.stop()
+        self._ensure_playback_buffer()
+        with self._playback_lock:
+            pending = bytes(self._playback_buffer)
+            self._playback_buffer.clear()
+        self.output_device, self._output_device_auto = target, auto
+        self._resolved_output_device = self._active_output_name = None
+        self._output_stream = None
+        try:
+            self._ensure_output()
+            with self._playback_lock:
+                self._playback_buffer.extend(self._resample_int16(pending, old_rate, self.output_sr))
+        except Exception:
+            if self._output_stream is not None:
+                self._output_stream.close()
+            (self.output_device, self._output_device_auto, self._resolved_output_device,
+             self._active_output_name, self.output_sr) = previous
+            self._output_stream = old_stream
+            with self._playback_lock:
+                self._playback_buffer[:] = pending
+            old_stream.start()
+            raise
+        try:
+            old_stream.close()
+        except Exception:
+            logger.warning("failed to release old output device", exc_info=True)
+        return self.device_status()["output"]
 
     @staticmethod
     def _resample_int16(pcm: bytes, sr_in: int, sr_out: int) -> bytes:
@@ -958,6 +1082,125 @@ class AudioIO:
                 pass
             self._output_stream = None
             self._resolved_output_device = None
+            self._active_output_name = None
+
+    @staticmethod
+    def _default_device_pair() -> tuple[int | None, int | None]:
+        if sd is None:
+            return (None, None)
+        try:
+            raw = sd.default.device
+            if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+                return (
+                    int(raw[0]) if raw[0] is not None and int(raw[0]) >= 0 else None,
+                    int(raw[1]) if raw[1] is not None and int(raw[1]) >= 0 else None,
+                )
+            if raw is not None and int(raw) >= 0:
+                val = int(raw)
+                return (val, val)
+        except Exception:
+            pass
+        return (None, None)
+
+    def _preview_device_info(self, configured, kind: str) -> tuple[str, str, int | None]:
+        """Read-only device name preview; never opens streams or resets PortAudio."""
+        is_auto = _is_auto_selector(configured)
+        ch_key = "max_output_channels" if kind == "output" else "max_input_channels"
+        if sd is None:
+            return ("auto" if is_auto else str(configured), "fallback" if is_auto else "explicit", None)
+        try:
+            devs = list(sd.query_devices())
+        except Exception:
+            return ("auto" if is_auto else str(configured), "fallback" if is_auto else "explicit", None)
+        def_in, def_out = self._default_device_pair()
+        def_idx = def_out if kind == "output" else def_in
+        candidates = [(i, d) for i, d in enumerate(devs) if int(d.get(ch_key) or 0) > 0]
+        if not candidates:
+            return ("auto" if is_auto else str(configured), "fallback" if is_auto else "explicit", None)
+        if not is_auto:
+            cfg_str = str(configured).strip()
+            if cfg_str.isdigit():
+                idx = int(cfg_str)
+                for i, d in candidates:
+                    if i == idx:
+                        return (str(d.get("name") or cfg_str), "explicit", int(d.get("default_samplerate") or 0) or None)
+            needle = cfg_str.lower()
+            for matcher in (lambda n: n == needle, lambda n: n.startswith(needle), lambda n: needle in n):
+                for _, d in candidates:
+                    name = str(d.get("name") or "")
+                    if matcher(name.lower()):
+                        return (name, "explicit", int(d.get("default_samplerate") or 0) or None)
+            return (cfg_str, "fallback", None)
+        if def_idx is not None:
+            for i, d in candidates:
+                if i == def_idx:
+                    return (str(d.get("name") or "auto"), "default", int(d.get("default_samplerate") or 0) or None)
+        first = candidates[0][1]
+        return (str(first.get("name") or "auto"), "fallback", int(first.get("default_samplerate") or 0) or None)
+
+    def list_audio_devices(self) -> dict:
+        """Read-only enumeration of available input and output audio devices."""
+        if sd is None:
+            return {"inputs": [], "outputs": []}
+        try:
+            devs = list(sd.query_devices())
+        except Exception:
+            return {"inputs": [], "outputs": []}
+        def_in, def_out = self._default_device_pair()
+        in_name, _, _ = self._preview_device_info(self.input_device, "input")
+        out_name, _, _ = self._preview_device_info(self.output_device, "output")
+        cur_in = self._active_input_name or in_name
+        cur_out = self._active_output_name or out_name
+        inputs: list[dict] = []
+        outputs: list[dict] = []
+        for idx, d in enumerate(devs):
+            name = str(d.get("name") or f"device-{idx}")
+            sr = int(d.get("default_samplerate") or 0)
+            in_ch = int(d.get("max_input_channels") or 0)
+            out_ch = int(d.get("max_output_channels") or 0)
+            if in_ch > 0:
+                inputs.append({
+                    "index": idx, "name": name, "channels": in_ch,
+                    "default_samplerate": sr, "is_default": idx == def_in,
+                    "selected": name == cur_in,
+                })
+            if out_ch > 0:
+                outputs.append({
+                    "index": idx, "name": name, "channels": out_ch,
+                    "default_samplerate": sr, "is_default": idx == def_out,
+                    "selected": name == cur_out,
+                })
+        return {"inputs": inputs, "outputs": outputs}
+
+    def device_status(self) -> dict:
+        """Read-only snapshot of configured and active audio devices."""
+        in_cfg = str(self.input_device) if self.input_device is not None else "auto"
+        out_cfg = str(self.output_device) if self.output_device is not None else "auto"
+        in_act, out_act = self._input_stream is not None, self._output_stream is not None
+        in_prev, in_src, _ = self._preview_device_info(self.input_device, "input")
+        out_prev, out_src, _ = self._preview_device_info(self.output_device, "output")
+        in_name = self._active_input_name or (
+            str(self._resolved_input_device) if self._resolved_input_device is not None else in_prev
+        )
+        out_name = self._active_output_name or (
+            str(self._resolved_output_device) if self._resolved_output_device is not None else out_prev
+        )
+        return {
+            "input": {
+                "configured": in_cfg, "resolved_name": in_name,
+                "resolution_source": in_src,
+                "sample_rate": int(self._input_device_sr if in_act else self.input_sr),
+                "active": in_act,
+            },
+            "output": {
+                "configured": out_cfg, "resolved_name": out_name,
+                "resolution_source": out_src,
+                "sample_rate": int(self.output_sr),
+                "active": out_act,
+                "volume": int(round(self._output_volume * 100)),
+                "muted": bool(self._output_muted),
+            },
+        }
 
 
 __all__ = ["AudioIO"]
