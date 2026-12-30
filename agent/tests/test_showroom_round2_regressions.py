@@ -1070,15 +1070,12 @@ def test_showroom_asr_wake_yaml_and_compose_defaults(
         DEPLOY_DIR / "mode-b2.yaml",
     ):
         cfg = load_config(cfg_path)
-        assert isinstance(float(cfg.sleep_timeout_s), float)
         assert 10.0 <= float(cfg.sleep_timeout_s) <= 120.0
         assert str(cfg.energy_gate_enabled).lower() == "true"
-        assert isinstance(float(cfg.energy_gate_open_rms), float)
         assert 0.005 <= float(cfg.energy_gate_open_rms) <= 0.20
         wake = cfg.metadata["wakeword"]
         assert wake["backend"] == "asr"
         assert wake["model_name"] == "Qwen3-ASR-0.6B"
-        assert isinstance(float(wake["min_rms"]), float)
         assert 0.005 <= float(wake["min_rms"]) <= 0.20
         assert 100 <= int(float(wake["silence_ms"])) <= 2000
         assert 500 <= int(float(wake["max_speech_ms"])) <= 10000

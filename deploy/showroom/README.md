@@ -81,7 +81,7 @@ cp deploy/showroom/.env.example deploy/showroom/.env
     - 若现场固定 `ASR_LANGUAGE`，建议 `TTS_LANGUAGE` 保持 `auto`，否则中文开场白会用英文前端合成。
   - `SHOWROOM_PRIMARY_LANGUAGE=en`：无对应用户话语的播报（如按钮错误、后台 `stop_failed` 告警）使用的默认语言（`en` 或 `zh`）。
 - **双唤醒词配置（默认 `AsrWakeSource` 复用常驻 `Qwen3-ASR-0.6B`，英文 `HELLO ROBOT` + 中文 `你好小智`）**：
-  - `WAKEWORD_BACKEND=asr`、`WAKEWORD_PHRASE="HELLO ROBOT"`、`WAKEWORD_PHRASE_2=你好小智`、`WAKEWORD_MIN_RMS=0.055`（含空格的值须加双引号以兼容 `source deploy/showroom/.env`；留空 `WAKEWORD_PHRASE_2=` 可停用第二个唤醒词；直接支持任意中英文短语，无需额外 `sherpa-onnx` 唤醒模型或词典限制）。
+  - `WAKEWORD_BACKEND=asr`、`WAKEWORD_PHRASE="HELLO ROBOT"`、`WAKEWORD_PHRASE_2=你好小智`、`WAKEWORD_MIN_RMS=0.038`（含空格的值须加双引号以兼容 `source deploy/showroom/.env`；留空 `WAKEWORD_PHRASE_2=` 可停用第二个唤醒词；直接支持任意中英文短语，无需额外 `sherpa-onnx` 唤醒模型或词典限制）。
   - 设为 `WAKEWORD_BACKEND=disabled` 可停用唤醒源；若旧 `.env` 仍遗留 `sherpa_onnx`，启动时会记一条 deprecation warning 并自动回退到 `asr`。
   - **优先级**：若曾通过 `PATCH /api/wakeword/runtime` 修改过唤醒词，结果会持久化到 `state_path`（默认容器卷 `/var/lib/ovs-agent/wakeword.json`），**重启后优先于 `.env`**。要让 `.env` 新唤醒词生效并同步到路由器，需清理旧 `wakeword.json`（或未曾调用 PATCH）后执行 `docker compose -f deploy/showroom/docker-compose.j4012.yml --env-file deploy/showroom/.env up -d --force-recreate director`。
 - `OVS_AUTO_DOWNLOAD_ARTIFACTS=1`（**首次启动必须联网**以填充全新 `showroom-speech-models` 卷；离线预置见第 6 步）

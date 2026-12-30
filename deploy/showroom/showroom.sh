@@ -402,11 +402,11 @@ cmd_setup() {
   add_if_missing "PIPELINE_MODE" "wake_word"
   add_if_missing "SLEEP_TIMEOUT_S" "20"
   add_if_missing "ENERGY_GATE_ENABLED" "true"
-  add_if_missing "ENERGY_GATE_OPEN_RMS" "0.055"
+  add_if_missing "ENERGY_GATE_OPEN_RMS" "0.038"
   add_if_missing "WAKEWORD_BACKEND" "asr"
   add_if_missing "WAKEWORD_PHRASE" "\"HELLO ROBOT\""
   add_if_missing "WAKEWORD_PHRASE_2" "你好小智"
-  add_if_missing "WAKEWORD_MIN_RMS" "0.055"
+  add_if_missing "WAKEWORD_MIN_RMS" "0.038"
   add_if_missing "WAKEWORD_MIC_SKIP_MS" "120"
   local effective_cfg="${showroom_cfg}"
   if [[ -z "${effective_cfg}" ]]; then
