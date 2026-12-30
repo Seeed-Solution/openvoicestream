@@ -258,6 +258,7 @@ async def director(monkeypatch, tmp_path, unused_tcp_port):
 @pytest.mark.parametrize("mode", ["observe", "mock", "live"])
 async def test_run(director, mode):
     args = gpd.parse(director.argv + ["--arm-mode", mode, "--confirm-clear-table"])
+    assert args.scenario == "all"
     assert await gpd.run(args, director) == 0
     report = json.loads(args.json_out.read_text())
     assert report["timeline"] and len(report["results"]) >= 11
@@ -455,3 +456,30 @@ async def test_edge_tts_module_fallback(monkeypatch, tmp_path):
         for call in calls
     )
     assert player.path("wake_zh").is_file()
+
+
+@pytest.mark.parametrize(
+    "scenario,mode,triggers,stops",
+    [
+        ("dialogue", "observe", 0, 0),
+        ("actions", "observe", 0, 1),
+        ("actions", "mock", 3, 4),
+    ],
+)
+async def test_scenario(director, scenario, mode, triggers, stops):
+    args = gpd.parse(director.argv + ["--arm-mode", mode, "--scenario", scenario])
+    if scenario == "actions":
+        director.settings[gpd.DIALOGUE]["configured"] = False
+        director.saved[gpd.DIALOGUE]["configured"] = False
+    assert await gpd.run(args, director) == 0
+    report = json.loads(args.json_out.read_text())
+    played = {e["data"] for e in report["timeline"] if e["event"] == "clip"}
+    assert played == set(director.keys)
+    assert ("question" in played) == (scenario == "dialogue")
+    assert (director.triggers, director.stops) == (triggers, stops)
+
+
+def test_invalid_scenario():
+    with pytest.raises(SystemExit) as exc:
+        gpd.parse(["--director-url", "http://localhost", "--scenario", "invalid"])
+    assert exc.value.code == 2

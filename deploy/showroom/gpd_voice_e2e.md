@@ -17,6 +17,21 @@ uv run --with edge-tts --with aiohttp python deploy/showroom/gpd_voice_e2e.py --
 
 `--dry-run` 只读检查 REST、WS、工具和配置，不合成、不放音、不切换配对。正式测试会将 GPD 默认输出设备的音量设为 85% 并解除静音，可用 `--volume 1` 到 `--volume 100` 调整。GPD 外放到 Reachy Mini 时，现场在 0.038 能量门限下使用约 85%。正常退出、失败或首次 Ctrl-C 时尝试恢复原设备的逐通道音量和静音、Director 设置及休眠状态。断网、断电和强制结束可能使恢复无法完成。若报告恢复失败，请先核对配对和现场状态。
 
+## 单独复测
+
+默认 `--scenario all` 按原顺序跑对话和当前安全模式允许的动作。脚本只准备所选场景用到的 WAV。
+
+- `--scenario dialogue` 验证非唤醒拒识、双语多轮对话、播报干扰、自动休眠和关闭对话后的固定提示。始终使用观察保护，要求原配对目录同步正常，不切换配对、不发 STOP。
+- `--scenario actions` 临时关闭对话，无需配置 LLM。默认观察模式只测中文唤醒和「停下」。搭配 `--arm-mode mock` 可再测挥手、英文内联唤醒动作、跳舞及逐次急停。使用真实动作仍须满足下方 live 安全要求。
+
+在下文的反向隧道已建立时，可单独复测模拟动作。
+
+```bash
+uv run --with edge-tts --with aiohttp python deploy/showroom/gpd_voice_e2e.py \
+  --director-url "$DIRECTOR" --scenario actions --arm-mode mock \
+  --mock-arm-url http://127.0.0.1:18555 --json-out actions.json
+```
+
 ## 安全模式
 
 - 默认 `observe` 要求已配对且目录同步成功。服务端在观察连接存续期间拒绝新动作，包括按钮触发和重试。脚本先确认该保护已生效，再播放非动作语料。它会向原配对发送真实 STOP，不会更改配对，也无法撤销已经开始的运动。

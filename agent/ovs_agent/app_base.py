@@ -1179,6 +1179,12 @@ class BaseApp:
             self._set_state(ConvState.IDLE)
             self._arm_wake_command_timeout()
 
+    def _idle_after_playback(self) -> None:
+        self._set_state(ConvState.IDLE)
+        self._reset_sleep_timer()
+        if (doa := self._doa_lock()) is not None:
+            doa.renew_lock()
+
     async def _complete_assistant_turn(self) -> None:
         if getattr(self, "_echo_audio_sent", False):
             # STOP monitoring may have left unfinalized audio on SLV. Playback
@@ -1197,8 +1203,7 @@ class BaseApp:
         if getattr(self, "_in_wake_greeting", False):
             self._in_wake_greeting = False
             if self._state != ConvState.BARGED_IN:
-                self._set_state(ConvState.IDLE)
-                self._reset_sleep_timer()
+                self._idle_after_playback()
                 if self._wake_command_single_turn_enabled():
                     self._arm_wake_command_timeout()
             await self._broadcast("on_assistant_done")
@@ -1217,8 +1222,7 @@ class BaseApp:
         ):
             await self._return_to_sleep_after_command_turn()
         elif self._state != ConvState.BARGED_IN:
-            self._set_state(ConvState.IDLE)
-            self._reset_sleep_timer()
+            self._idle_after_playback()
         await self._broadcast("on_assistant_done")
 
     async def _finish_assistant_turn_after_playback(self) -> None:
@@ -2001,7 +2005,7 @@ class BaseApp:
             # only buffers idle chunks and replays them once at onset, which
             # is exactly the prior inline `deque` behaviour.
             preroll = PrerollRing(preroll_max)
-            sleep_roll = PrerollRing(preroll_max)
+            sleep_roll = PrerollRing(max(preroll_max, math.ceil(800 / max(chunk_ms, 1))))
 
             was_sleeping = False
             import numpy as _np
@@ -2017,7 +2021,18 @@ class BaseApp:
             # All default OFF so existing deployments are unchanged; a solution
             # tunes these in its agent.yaml for its specific mic / acoustics.
             gate_enabled = _parse_bool_flag(getattr(self.config, "energy_gate_enabled", False))
-            gate_open = float(getattr(self.config, "energy_gate_open_rms", 0.08))
+
+            def read_gate_open(previous: float) -> float:
+                raw = getattr(self.config, "energy_gate_open_rms", None)
+                if isinstance(raw, bool):
+                    return previous
+                try:
+                    value = float(raw)
+                except (TypeError, ValueError, OverflowError):
+                    return previous
+                return value if 0.0 <= value <= 1.0 else previous
+
+            gate_open = read_gate_open(0.08)
             if (src := self._asr_wake_source()) is not None:
                 logger.info(
                     "PCM onset thresholds wake_rms=%.4f command_rms=%.4f gate=%s",
@@ -2072,6 +2087,8 @@ class BaseApp:
 
             epoch = getattr(self, "_capture_epoch", 0)
             async for chunk in capture_with_followup():
+                # One consistent snapshot per frame, including live profile changes.
+                gate_open = read_gate_open(gate_open)
                 if epoch != getattr(self, "_capture_epoch", 0):
                     epoch = self._capture_epoch
                     preroll.clear()
@@ -2101,6 +2118,8 @@ class BaseApp:
                             sleep_roll.append(chunk)
                         elif _act == "waiting":
                             followup.append(chunk)
+                            # A miss can overlap the beginning of the next wake phrase.
+                            sleep_roll.append(chunk)
                         elif _act == "timeout":
                             followup.clear()
                             sleep_roll.clear()
@@ -2321,7 +2340,7 @@ class BaseApp:
 
                 # Update VAD first; it may transition idle→speech this chunk.
                 try:
-                    self._vad_onset_rejected = False
+                    self._vad_doa_rejected = False
                     doa = self._doa_lock()
                     allow_fn = doa.allows_onset if doa is not None else None
                     if gate_enabled and gate_open > 0.0:
@@ -2331,7 +2350,7 @@ class BaseApp:
                 except Exception:
                     logger.exception("client VAD update failed")
 
-                if getattr(self, "_vad_onset_rejected", False):
+                if self._vad_doa_rejected:
                     preroll.clear()
                     continue
                 if self._vad_state == "speech":
@@ -3400,13 +3419,6 @@ class BaseApp:
                 if onset_gated:
                     self._vad_onset_peak_rms = max(float(getattr(self, "_vad_onset_peak_rms", 0.0)), float(rms))
                 if self._vad_speech_ms >= self.config.client_vad_speech_min_ms:
-                    if onset_gated and float(getattr(self, "_vad_onset_peak_rms", 0.0)) < float(min_onset_rms):
-                        logger.info("VAD rejected quiet onset peak_rms=%.4f open_rms=%.4f",
-                                    self._vad_onset_peak_rms, min_onset_rms)
-                        self._vad_onset_rejected = True
-                        self._vad_speech_ms = 0
-                        self._vad_onset_peak_rms = 0.0
-                        return
                     self._doa_matched = False
                     if callable(allow_onset_fn):
                         allowed, info = allow_onset_fn()
@@ -3414,7 +3426,7 @@ class BaseApp:
                         if allowed and "reason" in info:
                             logger.info("DOA onset allowed: %s", info)
                         if not allowed:
-                            self._vad_onset_rejected = True
+                            self._vad_doa_rejected = True
                             self._vad_speech_ms = 0
                             self._vad_onset_peak_rms = 0.0
                             now_t = time.monotonic()
@@ -3422,6 +3434,13 @@ class BaseApp:
                                 self._doa_reject_log_ts = now_t
                                 logger.info("DOA lock rejected onset: %s", info)
                             return
+                    if onset_gated and float(getattr(self, "_vad_onset_peak_rms", 0.0)) < float(min_onset_rms):
+                        logger.info("VAD rejected quiet onset peak_rms=%.4f open_rms=%.4f",
+                                    self._vad_onset_peak_rms, min_onset_rms)
+                        # Quiet consonants stay in the bounded preroll for the next vowel.
+                        self._vad_speech_ms = 0
+                        self._vad_onset_peak_rms = 0.0
+                        return
                     self._vad_onset_peak_rms = 0.0
                     if self._turn_based_audio() and self._state == ConvState.IDLE:
                         self._clear_pending_asr_utterance()

@@ -34,6 +34,7 @@ class Rig:
         self.spoken = []
         self.eos = 0
         self.audio = 0
+        self.pcm = []
         self.connections = 0
         self.states = []
 
@@ -45,6 +46,7 @@ class Rig:
         async for msg in ws:
             if msg.type == aiohttp.WSMsgType.BINARY:
                 self.audio += 1
+                self.pcm.append(msg.data)
             else:
                 data = msg.json()
                 if data["type"] == "text":
@@ -131,6 +133,7 @@ async def rig(tmp_path, monkeypatch):
         port = _free_port()
         r.base = f"http://127.0.0.1:{port}"
         cfg = _make_config(tmp_path, port)
+        cfg.metadata["acoustic_profile_state_path"] = str(tmp_path / "profile.json")
         cfg.pipeline_mode = "wake_word"
         cfg.realtime_protocol_version = 1
         cfg.slv_url = str(slv.make_url("/stream").with_scheme("ws"))
@@ -459,4 +462,116 @@ async def test_stale_sample_allows_speech_without_renewing_lock(rig):
     doa.record_sample(DoaSample(now, 120, True, 1))
     assert not doa.allows_onset()[0]
     now = deadline
+    assert doa.allows_onset() == (False, {"reason": "expired"})
+
+
+def pcm(level):
+    return struct.pack("<h", level) * 1600  # 100 ms at 16 kHz
+
+
+@pytest.mark.parametrize("off_axis", [False, True])
+async def test_command_prefix(rig, off_axis):
+    doa = rig.app._doa_lock()
+    doa.available = True
+    doa.record_sample(DoaSample(time.monotonic(), 30, True, 1))
+    await rig.say("Hey Jarvis")
+    assert doa.status()["locked_deg"] == 30
+    rig.app.config.energy_gate_enabled = True
+    rig.app.config.energy_gate_open_rms = 0.065
+    rig.pcm.clear()
+    prefix = [pcm(500), pcm(660)]
+    vowel = [pcm(4000), pcm(5000)]
+
+    async def capture():
+        if off_axis:
+            doa.record_sample(DoaSample(time.monotonic(), 120, True, 1))
+        for frame in prefix:
+            yield frame
+        doa.record_sample(DoaSample(time.monotonic(), 30, True, 1))
+        for frame in vowel + [pcm(0)] * 6:
+            yield frame
+
+    rig.app.audio.start_capture = capture
+    await rig.app._mic_pump()
+    await rig.until("asr_eos")
+    expected = vowel if off_axis else prefix + vowel
+    assert [p for p in rig.pcm if any(p)] == expected
+    await rig.inject("asr_final", text="停下")
+    assert rig.arm.stops
+
+
+async def test_running_gate_profile(rig):
+    await rig.say("Hey Jarvis")
+    app = rig.app
+    app.config.energy_gate_enabled = True
+    path = "/api/audio/acoustic-profile"
+    await rig.request(path, profile="noisy")
+    states = []
+
+    async def capture():
+        for profile in ("noisy", "normal", "noisy", None):
+            if profile is None:
+                app.config.energy_gate_open_rms = float("nan")
+            else:
+                await rig.request(path, profile=profile)
+            yield pcm(1475)
+            yield pcm(1475)
+            states.append(app._state)
+            for _ in range(6):
+                yield pcm(0)
+            if app._state == ConvState.THINKING:
+                await rig.until("asr_eos")
+                await rig.inject("asr_final", text="")
+
+    app.audio.start_capture = capture
+    await app._mic_pump()
+    assert states == [
+        ConvState.IDLE,
+        ConvState.LISTENING,
+        ConvState.IDLE,
+        ConvState.IDLE,
+    ]
+    assert rig.eos == 2
+
+
+@pytest.mark.parametrize("frames", [4, 6])
+async def test_waiting_wake_prefix(rig, frames):
+    prefix = [pcm(4000 + i) for i in range(frames)]
+    suffix = [pcm(6000)] * 3
+
+    async def capture():
+        for frame in [pcm(5000)] * 3 + [pcm(0)] * 5:
+            yield frame
+        await rig.until("asr_eos")
+        rig.pcm.clear()
+        for frame in prefix:
+            yield frame
+        await rig.inject("asr_final", text="office chatter")
+        for frame in suffix + [pcm(0)] * 5:
+            yield frame
+
+    rig.app.audio.start_capture = capture
+    await rig.app._mic_pump()
+    await rig.until("asr_eos")
+    assert [p for p in rig.pcm if any(p)] == prefix + suffix
+    await rig.inject("asr_final", text="Hey Jarvis, say hi")
+    assert rig.arm.triggers and rig.app._state != ConvState.SLEEPING
+
+
+async def test_long_playback_lock(rig):
+    doa = rig.app._doa_lock()
+    doa.available = True
+    now = time.monotonic()
+    doa._clock = lambda: now
+    doa.record_sample(DoaSample(now, 30, True, 1))
+    await rig.say("Hey Jarvis")
+    await rig.say("Why is the sky blue?")
+    await rig.playback()
+    now += 14
+    await rig.finish()
+    now += 10
+    doa.record_sample(DoaSample(now, 30, True, 1))
+    allowed, info = doa.allows_onset()
+    assert allowed and "diff_deg" in info
+    now += doa.lock_duration_s
     assert doa.allows_onset() == (False, {"reason": "expired"})

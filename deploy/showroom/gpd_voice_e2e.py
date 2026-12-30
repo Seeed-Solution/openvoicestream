@@ -250,8 +250,8 @@ class Suite:
         self.errors = []
         self.current = "preflight"
         self.changed = asyncio.Event()
-        self.observe = args.arm_mode == "observe"
-        self.mock = args.arm_mode == "mock"
+        self.observe = args.arm_mode == "observe" or args.scenario == "dialogue"
+        self.mock = args.arm_mode == "mock" and not self.observe
 
     async def api(self, path, method="GET", **body):
         async with self.http.request(
@@ -502,6 +502,15 @@ class Suite:
 
     async def scenarios(self):
         await self.api(SLEEP, "POST")
+        if self.args.scenario == "actions":
+            await self.api(DIALOGUE, "PATCH", enabled=False)
+            await self.wake("zh")
+        else:
+            await self.dialogue()
+        if self.args.scenario != "dialogue":
+            await self.actions()
+
+    async def dialogue(self):
         await self.api(DIALOGUE, "PATCH", enabled=True)
         await self.play("background")
         self.passed()
@@ -528,6 +537,8 @@ class Suite:
                 self.passed()
         await self.api(DIALOGUE, "PATCH", enabled=False)
         await self.chat("question_zh", disabled=True)
+
+    async def actions(self):
         await self.stop("stop_zh")
         if not self.observe:
             await self.action("wave_zh")
@@ -552,7 +563,7 @@ class Suite:
         check(
             saved[CAPS]["wakeword"]["running"]
             and saved[WAKE]["phrases"]
-            and saved[DIALOGUE]["configured"]
+            and (args.scenario == "actions" or saved[DIALOGUE]["configured"])
             and self.timeout > 0
             and status["barge_in_enabled"] is False,
             "Requires wake mode and configured dialogue",
@@ -574,11 +585,15 @@ class Suite:
                 and status["paired"],
                 "Catalog not synchronized",
             )
-        keys = [
-            k
-            for k in CLIPS
-            if not self.observe or k not in ("wave_zh", "dance", "inline", "stop")
-        ]
+        motion = {"wave_zh", "dance", "inline", "stop"}
+        keys = set(CLIPS)
+        if args.scenario == "actions":
+            keys = motion | {"wake_zh", "stop_zh"}
+        elif args.scenario == "dialogue":
+            keys.remove("stop_zh")
+        if self.observe:
+            keys -= motion
+        keys = [key for key in CLIPS if key in keys]
         await self.player.prepare(args.dry_run, keys)
         headers = {"X-OVS-Observe": "1"} if self.observe and not args.dry_run else {}
         async with self.http.ws_connect(
@@ -719,6 +734,12 @@ def parse_bind(value):
 def parse(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--director-url", required=True)
+    parser.add_argument(
+        "--scenario",
+        choices=["all", "dialogue", "actions"],
+        default="all",
+        help="Dialogue always uses observe protection. Actions in observe only checks wake and STOP.",
+    )
     parser.add_argument("--clips-dir", type=Path, default=Path("gpd-clips"))
     parser.add_argument(
         "--arm-mode", choices=["observe", "mock", "live"], default="observe"
