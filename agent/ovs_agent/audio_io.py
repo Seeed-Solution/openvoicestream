@@ -387,6 +387,10 @@ class AudioIO:
         if sd is None:
             return self.input_sr
 
+        from .audio.devices import resolve_portaudio_device
+
+        device = resolve_portaudio_device(device, kind="input", sd_module=sd)
+
         # 1. Check if requested rate is supported
         try:
             sd.check_input_settings(
@@ -447,17 +451,25 @@ class AudioIO:
         return self.input_sr
 
     def _resolve_input_device(self):
-        if not self._input_device_auto:
-            return self.input_device
-        from .audio.devices import resolve_input_index
+        from .audio.devices import resolve_input_index, resolve_portaudio_device
 
-        resolved = resolve_input_index(
+        if not self._input_device_auto:
+            resolved = resolve_portaudio_device(
+                self.input_device, kind="input", sd_module=sd
+            )
+            self._resolved_input_device = resolved
+            return resolved
+
+        selector = resolve_input_index(
             "auto", wait_s=0.0, require_device=True
         )
-        if resolved is None or str(resolved).strip() == "":
+        if selector is None or (
+            isinstance(selector, str) and selector.strip() == ""
+        ):
             raise AudioDeviceUnavailable(
                 "no suitable physical input device is connected"
             )
+        resolved = resolve_portaudio_device(selector, kind="input", sd_module=sd)
         self._resolved_input_device = resolved
         return resolved
 
@@ -727,8 +739,7 @@ class AudioIO:
                 pass
             self._input_stream = None
         self._active_input_name = None
-        if self._input_device_auto:
-            self._resolved_input_device = None
+        self._resolved_input_device = None
 
     # ── playback ────────────────────────────────────────────────────
 

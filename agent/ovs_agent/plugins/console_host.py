@@ -185,11 +185,11 @@ class ConsoleHost:
                 else bool(getattr(cfg, "llm_base_url", None) or getattr(cfg, "system_prompt", None) or getattr(app, "modes", None) is not None)
             )
 
-        modes_mgr = getattr(app, "modes", None)
-        has_modes = False
-        if modes_mgr is not None and callable(getattr(modes_mgr, "list_all", None)):
+        has_modes = getattr(app, "has_modes", None)
+        if not isinstance(has_modes, bool):
+            modes_mgr = getattr(app, "modes", None)
             try:
-                has_modes = len(modes_mgr.list_all()) > 0
+                has_modes = bool(modes_mgr is not None and callable(getattr(modes_mgr, "list_all", None)) and len(modes_mgr.list_all()) > 0)
             except Exception:
                 has_modes = False
 

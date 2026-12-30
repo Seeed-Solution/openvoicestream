@@ -61,6 +61,121 @@ def test_phrase_compiler_bounds_runtime_input():
         PhraseCompiler.normalise([f"wake {index}" for index in range(9)])
 
 
+def test_phrase_compiler_uppercases_english_and_rejects_partial_failure(monkeypatch):
+    seen_inputs = []
+
+    def fake_run(argv, **kwargs):
+        raw, output = argv[-2:]
+        text = open(raw, encoding="utf-8").read().strip()
+        seen_inputs.append(text)
+        phrase_part, label_part = text.split(" @", 1)
+        if phrase_part == "HEY REACHY":
+            open(output, "w", encoding="utf-8").write("")
+        else:
+            open(output, "w", encoding="utf-8").write(f"TOK_{phrase_part} @{label_part}\n")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    compiler = PhraseCompiler(tokens="t", lexicon="l")
+
+    # Mixed-case English compiles via uppercase lookup while preserving display label.
+    ok = compiler.compile(["Hello Robot", "你好小智"])
+    assert seen_inputs == ["HELLO ROBOT @Hello_Robot", "你好小智 @你好小智"]
+    assert ok.keywords == "TOK_HELLO ROBOT @Hello_Robot\nTOK_你好小智 @你好小智\n"
+
+    # Partial failure raises ValueError naming the exact offending phrase (no silent drop / label shift).
+    with pytest.raises(ValueError, match="HEY REACHY"):
+        compiler.compile(["HELLO ROBOT", "HEY REACHY"])
+
+
+def test_phrase_compiler_bpe_mode_argv_and_uppercase_label(monkeypatch):
+    seen_argvs = []
+    seen_inputs = []
+
+    def fake_run(argv, **kwargs):
+        seen_argvs.append(list(argv))
+        raw, output = argv[-2:]
+        text = open(raw, encoding="utf-8").read().strip()
+        seen_inputs.append(text)
+        phrase_part, label_part = text.split(" @", 1)
+        open(output, "w", encoding="utf-8").write(f"▁{phrase_part} @{label_part}\n")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # Pure BPE mode: passes --bpe-model, omits --lexicon even when lexicon is provided,
+    # uppercases ASCII for lookup while preserving original @label.
+    compiler = PhraseCompiler(
+        tokens="/m/tokens.txt",
+        lexicon="/m/en.phone",
+        bpe_model="/m/bpe.model",
+        tokens_type="bpe",
+    )
+    compiled = compiler.compile(["Hey Reachy", "Hello Seeed"])
+    assert compiled.phrases == ("Hey Reachy", "Hello Seeed")
+    assert seen_inputs == ["HEY REACHY @Hey_Reachy", "HELLO SEEED @Hello_Seeed"]
+    assert compiled.keywords == "▁HEY REACHY @Hey_Reachy\n▁HELLO SEEED @Hello_Seeed\n"
+    for argv in seen_argvs:
+        assert "--tokens" in argv and argv[argv.index("--tokens") + 1] == "/m/tokens.txt"
+        assert "--tokens-type" in argv and argv[argv.index("--tokens-type") + 1] == "bpe"
+        assert "--bpe-model" in argv and argv[argv.index("--bpe-model") + 1] == "/m/bpe.model"
+        assert "--lexicon" not in argv
+
+    # Case-insensitive BPE also omits --lexicon.
+    seen_argvs.clear()
+    PhraseCompiler(
+        tokens="/m/tokens.txt",
+        lexicon="/m/en.phone",
+        bpe_model="/m/bpe.model",
+        tokens_type="BPE",
+    ).compile(["Hey Jarvis"])
+    assert "--bpe-model" in seen_argvs[0]
+    assert "--lexicon" not in seen_argvs[0]
+
+    # Hybrid bpe+phone passes both --bpe-model and --lexicon when lexicon is non-empty.
+    seen_argvs.clear()
+    PhraseCompiler(
+        tokens="/m/tokens.txt",
+        lexicon="/m/en.phone",
+        bpe_model="/m/bpe.model",
+        tokens_type="bpe+phone",
+    ).compile(["Hey Jarvis"])
+    assert "--bpe-model" in seen_argvs[0] and seen_argvs[0][seen_argvs[0].index("--bpe-model") + 1] == "/m/bpe.model"
+    assert "--lexicon" in seen_argvs[0] and seen_argvs[0][seen_argvs[0].index("--lexicon") + 1] == "/m/en.phone"
+
+
+def test_phrase_compiler_bpe_mode_requires_bpe_model():
+    with pytest.raises(ValueError, match="bpe_model"):
+        PhraseCompiler(tokens="/m/tokens.txt", tokens_type="bpe").compile(["HELLO ROBOT"])
+    with pytest.raises(ValueError, match="bpe_model"):
+        PhraseCompiler(
+            tokens="/m/tokens.txt",
+            lexicon="/m/en.phone",
+            bpe_model="   ",
+            tokens_type="BPE+phone",
+        ).compile(["HELLO ROBOT"])
+
+
+def test_runtime_kws_source_forwards_bpe_model_to_compiler():
+    app = FakeApp()
+    backend = FakeBackend()
+    source = RuntimeKwsSource(
+        app,
+        phrases=["HEY REACHY"],
+        model_config={"tokens": "/models/en/tokens.txt"},
+        compiler_config={
+            "bpe_model": "/models/en/bpe.model",
+            "tokens_type": "bpe",
+        },
+        backend=backend,
+    )
+    assert isinstance(source._compiler, PhraseCompiler)
+    assert source._compiler.tokens == "/models/en/tokens.txt"
+    assert source._compiler.bpe_model == "/models/en/bpe.model"
+    assert source._compiler.tokens_type == "bpe"
+    assert source._compiler.lexicon == ""
+
+
 class FakeSpotter:
     loads = 0
 

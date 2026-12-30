@@ -55,8 +55,9 @@ class RuntimeKwsSource(WakeSource):
         self._compiler = compiler or PhraseCompiler(
             tokens=str(compiler_config.get("tokens") or model_config.get("tokens") or ""),
             lexicon=str(compiler_config.get("lexicon") or ""),
+            bpe_model=str(compiler_config.get("bpe_model") or ""),
             cli=str(compiler_config.get("cli", "sherpa-onnx-cli")),
-            tokens_type=str(compiler_config.get("tokens_type", "phone+ppinyin")),
+            tokens_type=str(compiler_config.get("tokens_type") or "phone+ppinyin"),
             timeout_s=float(compiler_config.get("timeout_s", 10.0)),
         )
         self._compiled = None
