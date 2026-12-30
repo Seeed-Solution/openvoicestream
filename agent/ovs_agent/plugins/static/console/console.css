@@ -181,7 +181,7 @@ html, body {
   -webkit-font-smoothing: antialiased;
 }
 
-.hidden { display: none !important; }
+.hidden, [hidden] { display: none !important; }
 .mono, .sc-mono { font-family: var(--mono); font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .sc-tabular { font-variant-numeric: tabular-nums; }
 .muted { color: var(--text-muted); }
