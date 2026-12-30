@@ -47,10 +47,16 @@ Source of truth: `agent/ovs_agent/apps/voice_rebot_arm/RUNBOOK.md`.
     --ignore=tests/test_promote_edgellm_v010_release_lock.py \
     --ignore=tests/test_spark_llm_cache_patch.py \
     --ignore=tests/test_v010_candidate_release_contract.py
-  (cd agent && uv run --extra rebot --extra mcp pytest tests \
-    --ignore=tests/e2e --ignore=tests/test_e2e_orin.py)
+  (cd agent && uv sync --extra rebot --extra mcp --extra e2e \
+    && uv pip install --no-deps silero-vad==6.2.1 \
+    && REQUIRE_CHROMIUM=1 REQUIRE_SILERO=1 uv run --no-sync pytest tests \
+       --ignore=tests/e2e --ignore=tests/test_e2e_orin.py)
   (cd bench/asr_bench && uv run --with pytest pytest test_bench_collection.py -q)
   ```
+- **Test layering**:
+  - **L1 Behavior & safety invariants** (hard-locked in CI): state machines, auth/CSRF, safety guards, language locking.
+  - **L2 Black-box golden voice eval**: run before field rollouts or model/engine swaps.
+  - **L3 Config sanity bounds**: assert valid ranges rather than pinning live tuning numbers.
 
 ## 4. On-Demand References
 

@@ -121,4 +121,11 @@ jobs:
       # Install the rebot and mcp extras so all agent suites run.
       - name: Agent unit tests
         working-directory: agent
-        run: uv run --extra rebot --extra mcp pytest tests --ignore=tests/e2e --ignore=tests/test_e2e_orin.py
+        env:
+          REQUIRE_CHROMIUM: "1"
+          REQUIRE_SILERO: "1"
+        run: |
+          uv sync --extra rebot --extra mcp --extra e2e
+          uv pip install --no-deps silero-vad==6.2.1
+          uv run --no-sync python -m playwright install --with-deps chromium
+          uv run --no-sync pytest tests --ignore=tests/e2e --ignore=tests/test_e2e_orin.py

@@ -765,7 +765,7 @@ class AudioIO:
         # Query the device's preferred sample rate. macOS Bluetooth in HFP
         # profile is mono 16k; pushing 24k into it produces silent playback.
         # Use whatever the device wants, and let play() resample to it.
-        device_sr = self._resolve_output_sample_rate()
+        device_sr = self._resolve_output_sample_rate(device)
         if device_sr != self.output_sr:
             logger.info(
                 "output stream sample rate %d -> %d (device-preferred)",
@@ -792,18 +792,29 @@ class AudioIO:
             pass
 
     def _resolve_output_device(self):
+        from .audio.devices import resolve_output_index, resolve_portaudio_device
+
         if not self._output_device_auto:
-            return self.output_device
-        from .audio.devices import resolve_output_index
+            resolved = resolve_portaudio_device(
+                self.output_device, kind="output", sd_module=sd
+            )
+            self._resolved_output_device = resolved
+            return resolved
 
         # Output may safely use the host default when no USB speaker exists;
         # the input selector is the one that must fail closed instead of
         # landing on a HDMI/APE capture alias.
-        resolved = resolve_output_index("auto", wait_s=0.0)
-        self._resolved_output_device = resolved or None
-        return self._resolved_output_device
+        selector = resolve_output_index("auto", wait_s=0.0)
+        if selector is None or (
+            isinstance(selector, str) and selector.strip() == ""
+        ):
+            self._resolved_output_device = None
+            return None
+        resolved = resolve_portaudio_device(selector, kind="output", sd_module=sd)
+        self._resolved_output_device = resolved
+        return resolved
 
-    def _resolve_output_sample_rate(self) -> int:
+    def _resolve_output_sample_rate(self, device=None) -> int:
         """Pick a sample rate the current default output device accepts.
 
         macOS Bluetooth in HFP/SCO profile only supports its native rate
@@ -813,12 +824,18 @@ class AudioIO:
         the query fails.
         """
         try:
-            device = (
-                self._resolved_output_device
-                if self._output_device_auto
-                else self.output_device
-            )
+            from .audio.devices import resolve_portaudio_device
+
+            if device is None:
+                device = (
+                    self._resolved_output_device
+                    if self._resolved_output_device is not None
+                    else (None if self._output_device_auto else self.output_device)
+                )
             if device is not None:
+                device = resolve_portaudio_device(
+                    device, kind="output", sd_module=sd
+                )
                 info = sd.query_devices(device, kind="output")
             else:
                 info = sd.query_devices(kind="output")
@@ -947,21 +964,48 @@ class AudioIO:
     async def set_output_device(self, device: str | None) -> dict:
         """Hot-switch output device without touching active input capture."""
         raw = "" if device is None else str(device).strip()
-        if _is_auto_selector(raw):
-            self._output_device_auto = True
-            self.output_device = "auto"
-        else:
-            self._output_device_auto = False
-            self.output_device = raw
-        if self._output_stream is not None:
-            try:
-                self._output_stream.stop()
+        auto = _is_auto_selector(raw)
+        target = "auto" if auto else raw
+        if self._output_stream is None:
+            # Idle streams are opened lazily on first play, including startup restore.
+            self.output_device, self._output_device_auto = target, auto
+            self._resolved_output_device = self._active_output_name = None
+            return self.device_status()["output"]
+        if target == self.output_device:
+            return self.device_status()["output"]
+
+        old_stream = self._output_stream
+        previous = (
+            self.output_device, self._output_device_auto, self._resolved_output_device,
+            self._active_output_name, self.output_sr,
+        )
+        old_rate = self.output_sr
+        old_stream.stop()
+        self._ensure_playback_buffer()
+        with self._playback_lock:
+            pending = bytes(self._playback_buffer)
+            self._playback_buffer.clear()
+        self.output_device, self._output_device_auto = target, auto
+        self._resolved_output_device = self._active_output_name = None
+        self._output_stream = None
+        try:
+            self._ensure_output()
+            with self._playback_lock:
+                self._playback_buffer.extend(self._resample_int16(pending, old_rate, self.output_sr))
+        except Exception:
+            if self._output_stream is not None:
                 self._output_stream.close()
-            except Exception:  # pragma: no cover
-                pass
-            self._output_stream = None
-        self._resolved_output_device = None
-        self._active_output_name = None
+            (self.output_device, self._output_device_auto, self._resolved_output_device,
+             self._active_output_name, self.output_sr) = previous
+            self._output_stream = old_stream
+            with self._playback_lock:
+                self._playback_buffer[:] = pending
+            old_stream.start()
+            raise
+        try:
+            old_stream.close()
+        except Exception:
+            logger.warning("failed to release old output device", exc_info=True)
         return self.device_status()["output"]
 
     @staticmethod

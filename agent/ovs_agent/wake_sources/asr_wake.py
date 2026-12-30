@@ -92,7 +92,7 @@ def match_wake_phrase(
     *,
     fuzzy: bool = True,
 ) -> tuple[str, str] | None:
-    """Match any wake phrase inside ``text`` and return ``(phrase, remainder)``.
+    """Match a wake phrase at the start of ``text`` and return ``(phrase, remainder)``.
 
     ``remainder`` strips the matched wake phrase prefix and any repeated
     occurrences of that phrase (e.g. ``"Hey Jarvis. Hey Jarvis."`` -> ``""``).
@@ -103,15 +103,18 @@ def match_wake_phrase(
     for phrase in phrases:
         norm_phrase = _normalise_text(phrase)
         span = _match_once(norm_text, norm_phrase, fuzzy=fuzzy)
-        if span is None:
+        if span is None or span[0] != 0:
             continue
         remainder = norm_text[span[1]:].strip()
         # Strip repeated wake phrases from the start of the remainder.
         while remainder:
-            rep = _match_once(remainder, norm_phrase, fuzzy=fuzzy)
+            rep = _match_once(remainder, norm_phrase, fuzzy=False)
             if rep is None or rep[0] != 0:
                 break
             remainder = remainder[rep[1]:].strip()
+        # Require exact recognition for commands. Fuzzy matches can still wake alone.
+        if remainder and _match_once(norm_text, norm_phrase, fuzzy=False) != span:
+            continue
         return (str(phrase), remainder)
     return None
 
@@ -157,6 +160,7 @@ class AsrWakeSource(WakeSource):
         self._one_shot_command = bool(one_shot_command)
 
         self._ready = False
+        self._vad_ok = False
         self._last_chunk_ts: float | None = None
         self._last_wake_ts = 0.0
         # Sleep VAD FSM state
@@ -166,6 +170,13 @@ class AsrWakeSource(WakeSource):
         self._silence_acc_ms = 0
         self._peak_rms = 0.0
         self._awaiting_final_until = 0.0
+        self.speech_window: tuple[float, float] | None = None
+        self._speech_start = 0.0
+        self._last_voiced = 0.0
+
+    @property
+    def min_rms(self) -> float:
+        return self._min_rms
 
     @property
     def phrases(self) -> tuple[str, ...]:
@@ -187,6 +198,49 @@ class AsrWakeSource(WakeSource):
         ]
         cfg.wake_phrases = list(dict.fromkeys([*self._phrases, *existing]))
 
+    @property
+    def requested_language(self) -> str:
+        cfg = getattr(getattr(self.app, "config", None), "slv_config", {}) or {}
+        return str(cfg.get("asr_language") or "auto").strip().lower()
+
+    def language_status(self) -> dict[str, Any]:
+        requested = self.requested_language
+        conflict = (
+            (requested == "en" and any(_CJK_RE.search(p) for p in self._phrases))
+            or (requested == "zh" and any(re.search("[a-zA-Z]", p) for p in self._phrases))
+        )
+        return {
+            "effective_asr_language": "auto" if conflict else requested,
+            "asr_language_conflict": conflict,
+        }
+
+    def recognition_config(self) -> dict[str, str]:
+        """Choose one language for the shared wake/command connection."""
+        config = getattr(getattr(self.app, "config", None), "slv_config", {}) or {}
+        hints = list(self._phrases)
+        commands = getattr(self.app, "asr_command_phrases", None)
+        if callable(commands):
+            hints.extend(commands())
+        # Preserve explicit operator hints and never split a phrase at the limit.
+        context = str(config.get("asr_context") or "").strip()
+        for phrase in dict.fromkeys(hints):
+            term = " ".join(phrase.split())
+            if term and len(context) + len(term) + 2 <= 4096:
+                context = f"{context}, {term}" if context else term
+        return {
+            "asr_language": self.language_status()["effective_asr_language"],
+            "asr_context": context,
+        }
+
+    def sync_recognition(self) -> None:
+        config = self.recognition_config()
+        requested = self.requested_language
+        if requested != config["asr_language"]:
+            logger.warning("ASR language conflict requested=%s effective=auto for wake and commands", requested)
+        slv = getattr(self.app, "slv", None)
+        if isinstance(getattr(slv, "config", None), dict):
+            slv.config.update(config)
+
     def setup(self) -> bool:
         try:
             self._phrases = normalise_wake_phrases(self._phrases)
@@ -195,6 +249,13 @@ class AsrWakeSource(WakeSource):
             self._ready = False
             return False
         self._sync_app_phrases()
+        self.sync_recognition()
+        self._vad_ok = getattr(self.app, "_client_vad", True) is not None
+        if not self._vad_ok:
+            logger.error("ASR wake requires client VAD. Check client_vad_backend and model installation.")
+        slv = getattr(self.app, "slv", None)
+        if hasattr(slv, "asr_config_provider"):
+            slv.asr_config_provider = self.recognition_config
         self._ready = True
         logger.info("AsrWakeSource ready: %d phrase(s) model=%s", len(self._phrases), self._model_name)
         return True
@@ -202,8 +263,11 @@ class AsrWakeSource(WakeSource):
     def status(self) -> dict[str, Any]:
         return {
             "available": self._ready,
-            "running": self._ready,
+            "running": self._ready and self._vad_ok,
             "backend": "asr",
+            "vad_backend": str(getattr(getattr(self.app, "_client_vad", None), "name", "") or ""),
+            "min_rms": self._min_rms,
+            **self.language_status(),
             "phrases": list(self._phrases),
             "last_audio_chunk_ts": self._last_chunk_ts,
             "last_wake_ts": self._last_wake_ts or None,
@@ -217,12 +281,26 @@ class AsrWakeSource(WakeSource):
 
     async def update_phrases(self, phrases: Sequence[str]) -> tuple[str, ...]:
         normalised = normalise_wake_phrases(phrases)
-        old_phrases = set(self._phrases)
+        previous = self._phrases
+        if normalised == previous:
+            return previous
+        old_phrases = set(previous)
         self._phrases = normalised
         self._sync_app_phrases(old_phrases)
+        self.sync_recognition()
+        reconnect = getattr(getattr(self.app, "slv", None), "reconnect", None)
+        if callable(reconnect):
+            try:
+                await reconnect()
+            except Exception:
+                self._phrases = previous
+                self._sync_app_phrases(set(normalised))
+                self.sync_recognition()
+                raise
         return self._phrases
 
     def reset_sleep_vad_state(self) -> None:
+        self.speech_window = None
         self._active = False
         self._candidate_ms = 0
         self._speech_ms = 0
@@ -239,7 +317,7 @@ class AsrWakeSource(WakeSource):
         rms: float,
         now: float | None = None,
     ) -> str:
-        """Pure sync FSM returning ``idle|start|stream|eos|abort_quiet``."""
+        """Return idle, start, stream, eos, abort_quiet, waiting or timeout."""
         ts = time.monotonic() if now is None else float(now)
         self._last_chunk_ts = ts
         dt = max(1, int(chunk_ms))
@@ -247,8 +325,10 @@ class AsrWakeSource(WakeSource):
 
         if self._awaiting_final_until > 0.0:
             if ts < self._awaiting_final_until:
-                return "idle"
-            self._awaiting_final_until = 0.0
+                return "waiting"
+            logger.warning("sleep ASR final timeout")
+            self.reset_sleep_vad_state()
+            return "timeout"
 
         if not self._active:
             if is_speech:
@@ -256,9 +336,13 @@ class AsrWakeSource(WakeSource):
                 self._peak_rms = max(self._peak_rms, rms_val)
                 if self._candidate_ms >= self._speech_min_ms:
                     if self._peak_rms < self._min_rms:
+                        logger.info("sleep VAD quiet peak_rms=%.4f min_rms=%.4f", self._peak_rms, self._min_rms)
                         self._candidate_ms = 0
                         self._peak_rms = 0.0
                         return "abort_quiet"
+                    self._speech_start = ts - self._candidate_ms / 1000.0
+                    self._last_voiced = ts
+                    self.speech_window = None
                     self._active = True
                     self._speech_ms = self._candidate_ms
                     self._candidate_ms = 0
@@ -273,11 +357,15 @@ class AsrWakeSource(WakeSource):
         self._speech_ms += dt
         self._peak_rms = max(self._peak_rms, rms_val)
         if is_speech:
+            self._last_voiced = ts
             self._silence_acc_ms = 0
         else:
             self._silence_acc_ms += dt
 
         if self._silence_acc_ms >= self._silence_ms or self._speech_ms >= self._max_speech_ms:
+            self.speech_window = (self._speech_start, self._last_voiced)
+            logger.info("sleep VAD eos duration_ms=%d tail_ms=%d peak_rms=%.4f min_rms=%.4f",
+                        self._speech_ms, self._silence_acc_ms, self._peak_rms, self._min_rms)
             self._active = False
             self._candidate_ms = 0
             self._speech_ms = 0
@@ -289,16 +377,24 @@ class AsrWakeSource(WakeSource):
 
     async def handle_sleep_asr_final(self, text: str) -> tuple[bool, str]:
         """Match an ASRFinal received while SLEEPING; returns ``(matched, remainder)``."""
+        now = time.monotonic()
+        if not self._awaiting_final_until or now >= self._awaiting_final_until:
+            logger.info("sleep ASR ignored unsolicited or late final")
+            return (False, "")
+        window = self.speech_window
         self.reset_sleep_vad_state()
+        logger.info("sleep ASR final text=%r", text[:256])
         match = match_wake_phrase(text, self._phrases, fuzzy=self._fuzzy)
         if match is None:
+            logger.info("sleep ASR no wake match")
             return (False, "")
         phrase, remainder = match
-        now = time.monotonic()
         if self._last_wake_ts > 0.0 and (now - self._last_wake_ts) <= self._cooldown_s:
+            logger.info("sleep ASR wake suppressed by cooldown")
             return (False, "")
+        self.speech_window = window
         self._last_wake_ts = now
-        logger.info("WAKE detected (asr): phrase=%r text=%r", phrase, text)
+        logger.info("WAKE detected (asr): phrase=%r", phrase)
         return (True, remainder if self._one_shot_command else "")
 
 

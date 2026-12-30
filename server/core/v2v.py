@@ -176,6 +176,7 @@ def session_update_to_legacy_config(payload: dict[str, Any]) -> dict[str, Any]:
         "type": CLIENT_CONFIG,
         "sample_rate": sample_rate,
         "asr_language": transcription.get("language"),
+        "asr_context": transcription.get("context"),
         "tts_language": audio_out.get("language"),
         "tts_voice": audio_out.get("voice"),
         "tts_speaker_id": audio_out.get("speaker_id"),

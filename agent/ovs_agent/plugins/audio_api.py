@@ -283,18 +283,22 @@ class AudioOutputApi:
                 )
             updates["device"] = raw_dev.strip()
 
+        if "device" in updates:
+            dev_set = getattr(audio, "set_output_device", None)
+            if not callable(dev_set):
+                return web.json_response({"ok": False, "error": "output device switching unsupported"}, status=501)
+            try:
+                await dev_set(updates["device"])
+            except Exception:
+                logger.exception("audio output switch failed")
+                return web.json_response({"ok": False, "error": "could not open output device"}, status=503)
+
         if "volume" in updates or "muted" in updates:
             vol_fn = getattr(audio, "set_output_volume", None)
             if not callable(vol_fn):
                 return web.json_response({"ok": False, "error": "output volume unsupported"}, status=501)
             cur_vol = int(round(getattr(audio, "output_volume", 1.0) * 100))
             vol_fn(updates.get("volume", cur_vol), updates.get("muted"))
-
-        if "device" in updates:
-            dev_set = getattr(audio, "set_output_device", None)
-            if not callable(dev_set):
-                return web.json_response({"ok": False, "error": "output device switching unsupported"}, status=501)
-            await dev_set(updates["device"])
 
         persisted, persist_error = self._persist_updates(updates) if updates else (False, None)
         dev_fn = getattr(audio, "device_status", None)

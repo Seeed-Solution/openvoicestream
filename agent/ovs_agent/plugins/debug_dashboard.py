@@ -95,10 +95,16 @@ def _agent_settings_state_path(cfg: Any) -> Path:
     return Path(str(raw)) if raw else _DEFAULT_AGENT_SETTINGS_STATE_PATH
 
 
-def load_agent_settings_overrides(cfg: Any, path: Path | str | None = None) -> list[str]:
+def load_agent_settings_overrides(
+    cfg: Any,
+    path: Path | str | None = None,
+    *,
+    skip_keys: Any = (),
+) -> list[str]:
     """Load persisted agent setting overrides (e.g. ``asr_language``) into ``cfg``."""
     if cfg is None:
         return []
+    skipped = set(skip_keys or ())
     state_path = Path(path) if path is not None else _agent_settings_state_path(cfg)
     if not state_path.is_file():
         return []
@@ -110,7 +116,7 @@ def load_agent_settings_overrides(cfg: Any, path: Path | str | None = None) -> l
     if not isinstance(raw, dict):
         return []
     applied: list[str] = []
-    if "asr_language" in raw:
+    if "asr_language" in raw and "asr_language" not in skipped:
         val = raw["asr_language"]
         if isinstance(val, str) and val in _ASR_LANGUAGES:
             slv_cfg = getattr(cfg, "slv_config", None)
@@ -283,10 +289,11 @@ class DebugDashboardPlugin(Plugin):
                 if origin:
                     req_host = request.headers.get("Host", "").strip()
                     try:
-                        origin_host = urlsplit(origin).netloc
+                        parsed_origin = urlsplit(origin)
+                        origin_host = parsed_origin.netloc.lower() if parsed_origin.scheme == request.scheme else ""
                     except Exception:
                         origin_host = ""
-                    if not origin_host or not req_host or origin_host.lower() != req_host.lower():
+                    if not origin_host or not req_host or origin_host != req_host.lower():
                         return web.json_response(
                             {"ok": False, "code": "FORBIDDEN", "error": "cross-origin request blocked", "request_id": uuid.uuid4().hex},
                             status=403,
@@ -619,9 +626,13 @@ class DebugDashboardPlugin(Plugin):
             token = self._extract_bearer_token(auth_header)
             if token:
                 candidates.append(token)
-        alt_header = request.headers.get("X-OVS-Control-Token")
-        if alt_header and alt_header.strip():
-            candidates.append(alt_header.strip())
+        headers = ("X-OVS-Control-Token",)
+        if not request.path.startswith("/api/control/"):
+            headers += ("X-API-Key",)
+        for hdr_name in headers:
+            alt_header = request.headers.get(hdr_name)
+            if alt_header and alt_header.strip():
+                candidates.append(alt_header.strip())
         if not candidates:
             return False
 
@@ -1564,6 +1575,7 @@ class DebugDashboardPlugin(Plugin):
             "exit_words": exit_words,
             "exit_reply_text": exit_reply_text,
             "asr_language": asr_language,
+            **self._recognition_status(),
         }
 
     @staticmethod
@@ -1573,6 +1585,12 @@ class DebugDashboardPlugin(Plugin):
         if isinstance(raw, (list, tuple)):
             return ", ".join(str(x).strip() for x in raw if str(x).strip())
         return str(raw or "")
+
+    def _recognition_status(self) -> dict[str, Any]:
+        source = self._runtime_kws()
+        if getattr(source, "asr_sleep_wake", False) is True:
+            return source.language_status()
+        return {}
 
     def _runtime_kws(self):  # noqa: ANN001
         for plugin in getattr(self.app, "plugins", []) or []:
@@ -1837,6 +1855,9 @@ class DebugDashboardPlugin(Plugin):
                 slv_obj = getattr(self.app, "slv", None)
                 if slv_obj is not None and isinstance(getattr(slv_obj, "config", None), dict):
                     slv_obj.config["asr_language"] = val
+                    source = self._runtime_kws()
+                    if getattr(source, "asr_sleep_wake", False) is True:
+                        source.sync_recognition()
                 continue
             if k in ("wake_reply_text", "exit_reply_text") and isinstance(val, str) and "," in val:
                 items = [x.strip() for x in val.split(",") if x.strip()]
@@ -1894,7 +1915,7 @@ class DebugDashboardPlugin(Plugin):
                 persist_error = f"config directory does not exist: {src_path.parent}"
                 persisted = False
                 self._unsaved_agent_settings_fields.update(changed)
-        elif changed and "asr_language" in changed:
+        elif changed:
             meta = getattr(cfg, "metadata", None) or {}
             if (isinstance(meta, dict) and meta.get("agent_settings_state_path")) or os.environ.get("OVS_AGENT_SETTINGS_STATE_PATH"):
                 try:
@@ -1903,6 +1924,7 @@ class DebugDashboardPlugin(Plugin):
                     self._unsaved_agent_settings_fields.difference_update(changed)
                 except Exception as e:
                     persist_error = str(e)
+                    self._unsaved_agent_settings_fields.update(changed)
                     logger.warning("agent_settings state persist failed: %s", e)
 
         slv_reconnected: bool | None = None
@@ -1916,6 +1938,7 @@ class DebugDashboardPlugin(Plugin):
                 except Exception as e:
                     logger.warning("SLV reconnect after asr_language=%s failed: %s", normalized["asr_language"], e)
                     slv_reconnected = False
+                    self._unsaved_agent_settings_fields.add("asr_language")
 
         payload = self._build_agent_settings_payload()
         payload["ok"] = True

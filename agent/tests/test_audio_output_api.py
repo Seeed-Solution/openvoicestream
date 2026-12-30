@@ -145,9 +145,11 @@ async def test_audio_output_rest_api_validation_auth_broadcast_and_ro_fallback(u
     monkeypatch.setattr(
         audio_io_mod,
         "sd",
-        SimpleNamespace(default=SimpleNamespace(device=(0, 1)), query_devices=lambda: fake_devs),
+        SimpleNamespace(default=SimpleNamespace(device=(0, 1)), query_devices=lambda i=None, **kwargs: fake_devs if i is None else fake_devs[i]),
     )
 
+    replacement = MagicMock(device=2)
+    monkeypatch.setattr(audio_io_mod.sd, "RawOutputStream", lambda **kwargs: replacement, raising=False)
     app = _mk_app(unused_tcp_port, state_path=state_json, source_path=ro_yaml)
     plugin = DebugDashboardPlugin(app)
     assert plugin.setup() is True
@@ -160,6 +162,7 @@ async def test_audio_output_rest_api_validation_auth_broadcast_and_ro_fallback(u
         fake_out_stream = MagicMock()
         app.audio._input_stream = fake_in_stream
         app.audio._output_stream = fake_out_stream
+        await app.audio.play(np.arange(240, dtype=np.int16).tobytes())
 
         base = f"http://127.0.0.1:{unused_tcp_port}"
         async with aiohttp.ClientSession() as s:
@@ -208,7 +211,7 @@ async def test_audio_output_rest_api_validation_auth_broadcast_and_ro_fallback(u
                     base + "/api/audio/output",
                     json={"volume": 42, "muted": True, "device": "Spk-B"},
                 )
-                assert r_ok.status == 200
+                assert r_ok.status == 200, await r_ok.text()
                 body = await r_ok.json()
                 assert body["ok"] is True
                 assert body["volume"] == 42
@@ -216,9 +219,14 @@ async def test_audio_output_rest_api_validation_auth_broadcast_and_ro_fallback(u
                 assert body["resolved_name"] == "Spk-B"
                 assert body["persisted"] is True
                 assert state_json.is_file()
+                saved = state_json.read_bytes()
 
                 # Output stream closed; input stream untouched!
                 fake_out_stream.close.assert_called_once()
+                replacement.start.assert_called_once()
+                assert app.audio.output_sr == 48000
+                assert len(app.audio._playback_buffer) == 480 * 2
+                assert np.frombuffer(app.audio._playback_buffer, dtype=np.int16)[-1] == 239
                 fake_in_stream.close.assert_not_called()
 
                 got = None
@@ -234,6 +242,20 @@ async def test_audio_output_rest_api_validation_auth_broadcast_and_ro_fallback(u
                 assert got["volume"] == 42
                 assert got["muted"] is True
                 assert got["resolved_name"] == "Spk-B"
+
+                def broken_stream(**kwargs):
+                    raise OSError("output unplugged")
+
+                monkeypatch.setattr(audio_io_mod.sd, "RawOutputStream", broken_stream)
+                before = bytes(app.audio._playback_buffer)
+                failed = await s.patch(base + "/api/audio/output", json={"device": "Spk-A", "volume": 5})
+                assert failed.status == 503
+                assert app.audio._output_stream is replacement
+                assert bytes(app.audio._playback_buffer) == before
+                assert app.audio.output_volume == 0.42
+                assert app.audio.output_device == "Spk-B"
+                assert state_json.read_bytes() == saved
+                assert replacement.start.call_count == 2
 
             # Optional OVS_CONTROL_API_KEY gates PATCH when configured.
             monkeypatch.setenv("OVS_CONTROL_API_KEY", "test-secret-key")

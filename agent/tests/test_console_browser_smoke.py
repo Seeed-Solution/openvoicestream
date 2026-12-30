@@ -1,6 +1,7 @@
 """Real Headless Chromium smoke tests for the generic `/console` view."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -293,7 +294,14 @@ async def test_console_asr_language_segmented_control(unused_tcp_port, tmp_path:
     app = _mk_app(unused_tcp_port, with_kws=False)
     app.config.slv_config = {"asr_language": "auto"}
     app.config.metadata["agent_settings_state_path"] = str(tmp_path / "agent_settings.json")
+    from ovs_agent.wake_sources.asr_wake import AsrWakeSource
+
     app.slv.config = {"asr_language": "auto"}
+    app.config.pipeline_mode = "wake_word"
+    app.config.wake_phrases = []
+    source = AsrWakeSource(app, phrases=["你好小哥", "Hey Jarvis"])
+    assert source.setup()
+    app.plugins = [source]
     plugin = DebugDashboardPlugin(app)
     assert plugin.setup() is True
     await plugin.start()
@@ -309,12 +317,19 @@ async def test_console_asr_language_segmented_control(unused_tcp_port, tmp_path:
                 await page.click("#btnSettings")
                 await page.wait_for_selector("#asrLangGroupBtns")
                 await page.click('.seg-btn[data-asr-lang="en"]')
-                await page.wait_for_function(
-                    "() => document.querySelector('.seg-btn[data-asr-lang=\"en\"]').getAttribute('aria-checked') === 'true' && document.getElementById('scAsrLang').textContent.trim() === 'English'",
-                    timeout=5000,
-                )
+                await page.wait_for_selector("#asrConflict:visible", timeout=5000)
                 assert app.config.slv_config["asr_language"] == "en"
+                assert app.slv.config["asr_language"] == "auto"
+                assert "你好小哥" in app.slv.config["asr_context"]
                 app.slv.reconnect.assert_awaited_once()
+                assert "自动" in await page.inner_text("#asrConflict")
+                await page.reload(wait_until="networkidle")
+                await page.click("#btnSettings")
+                await page.wait_for_selector("#asrConflict:visible")
+                assert await page.get_attribute('.seg-btn[data-asr-lang="en"]', "aria-checked") == "true"
+                await page.click('.seg-btn[data-asr-lang="auto"]')
+                await page.wait_for_selector("#asrConflict", state="hidden")
+                assert app.config.slv_config["asr_language"] == "auto"
                 assert page_errors == []
                 assert console_errors == []
             finally:
@@ -331,7 +346,12 @@ async def test_console_wake_phrase_tag_chips_crud(unused_tcp_port, tmp_path: Pat
 
     app = _mk_app(unused_tcp_port, with_kws=False)
     app.config.pipeline_mode = "wake_word"
+    app.broadcast = AsyncMock()
+    app.config.metadata["agent_settings_state_path"] = str(tmp_path / "agent_settings.json")
     app.config.metadata["wakeword"] = {"state_path": str(tmp_path / "wakeword.json")}
+    app.config.slv_config = {"asr_language": "en"}
+    app.slv.config = {}
+    app.config.wake_phrases = []
     asr_wake = AsrWakeSource(app, phrases=["Hey Jarvis"])
     assert asr_wake.setup() is True
     app.plugins = [asr_wake]
@@ -367,7 +387,7 @@ async def test_console_wake_phrase_tag_chips_crud(unused_tcp_port, tmp_path: Pat
                 assert (await page.inner_text("#wakePhraseCount")).strip() == "2/8"
                 assert await page.locator("#btnSaveVoiceSettings").is_enabled()
 
-                # Uncommitted wake phrase + voice settings are saved atomically via Save Settings.
+                # Require both backend writes, including on-disk restart state.
                 await page.fill("#wakePhraseInput", "你好小智")
                 await page.fill("#wakeReplyInput", "我在听")
                 await page.click("#btnSaveVoiceSettings")
@@ -377,6 +397,11 @@ async def test_console_wake_phrase_tag_chips_crud(unused_tcp_port, tmp_path: Pat
                 )
                 assert asr_wake.phrases == ("Hey Jarvis", "Hello Robot", "你好小智")
                 assert app.config.wake_reply_text == "我在听"
+                assert json.loads((tmp_path / "agent_settings.json").read_text())["wake_reply_text"] == "我在听"
+                assert json.loads((tmp_path / "wakeword.json").read_text())["phrases"] == list(asr_wake.phrases)
+                assert app.slv.config["asr_language"] == "auto"
+                assert "你好小智" in app.slv.config["asr_context"]
+                assert await page.is_visible("#asrConflict")
                 assert (await page.inner_text("#wakePhraseCount")).strip() == "3/8"
 
                 # Clicking × removes the chip, updates count, and re-enables Save Settings.

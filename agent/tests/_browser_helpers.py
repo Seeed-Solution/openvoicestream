@@ -1,10 +1,15 @@
 """Shared Playwright / Chromium launch helpers for browser smoke tests."""
 from __future__ import annotations
 
+import os
 import shutil
 from typing import Any
 
 import pytest
+
+if os.environ.get("REQUIRE_CHROMIUM") == "1":
+    import playwright.async_api  # noqa: F401
+    import playwright.sync_api  # noqa: F401
 
 
 def find_chromium_executable() -> str | None:
@@ -31,6 +36,8 @@ async def async_launch_chromium(playwright_obj, **overrides: Any):  # noqa: ANN0
     try:
         return await playwright_obj.chromium.launch(**chromium_launch_kwargs(**overrides))
     except Exception as exc:
+        if os.environ.get("REQUIRE_CHROMIUM") == "1":
+            raise
         pytest.skip(f"Chromium not installed or failed to launch: {exc}")
 
 
@@ -39,6 +46,8 @@ def sync_launch_chromium(playwright_obj, **overrides: Any):  # noqa: ANN001
     try:
         return playwright_obj.chromium.launch(**chromium_launch_kwargs(**overrides))
     except Exception as exc:
+        if os.environ.get("REQUIRE_CHROMIUM") == "1":
+            raise
         pytest.skip(f"Chromium not installed or failed to launch: {exc}")
 
 
