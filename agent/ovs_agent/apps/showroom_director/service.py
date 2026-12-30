@@ -132,6 +132,7 @@ class ShowroomService:
         self.last_asr: dict[str, Any] | None = None
         self.last_route: dict[str, Any] | None = None
         self.last_route_kind: str | None = None
+        self.last_stop_result: dict[str, Any] | None = None
         self.last_arm_result: dict[str, Any] | None = None
         self._arm_auth_required: bool = False
 
@@ -1215,6 +1216,10 @@ class ShowroomService:
         #    If outer caller is cancelled, arm_stop_task keeps running to completion
         #    and outer CancelledError propagates cleanly (never swallowed).
         arm_res = await asyncio.shield(arm_stop_task)
+        self.last_stop_result = {
+            "ok": arm_res.ok, "http_status": arm_res.http_status,
+            "source": source, "ts": time.time(),
+        }
 
         if arm_res.ok:
             if arm_res.error_kind != "unpaired":

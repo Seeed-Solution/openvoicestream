@@ -480,7 +480,8 @@ class DebugDashboardPlugin(Plugin):
                 protected = not is_exempt
             else:
                 protected = (
-                    request.path.startswith("/api/control/")
+                    (request.path == "/ws" and "X-OVS-Observe" in request.headers)
+                    or request.path.startswith("/api/control/")
                     or request.path.startswith("/api/dialogue/")
                     or request.path in ("/api/llm/config", "/api/llm/test")
                     or (request.method != "GET" and request.path in ("/api/audio/output", "/api/audio/acoustic-profile"))
@@ -721,6 +722,10 @@ class DebugDashboardPlugin(Plugin):
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         self._browser_clients.add(ws)
+        observers = getattr(getattr(self.app, "arm_client", None), "observers", None)
+        observe = request.headers.get("X-OVS-Observe") == "1" and isinstance(observers, set)
+        if observe:
+            observers.add(ws)
         # Send initial snapshot so late-connecting browsers don't see
         # stale "–" placeholders until the next event happens to fire.
         try:
@@ -755,6 +760,7 @@ class DebugDashboardPlugin(Plugin):
                 "event": "snapshot",
                 "ts": int(time.time() * 1000),
                 "data": {
+                    "observe": observe,
                     "state": state_val,
                     "last_route_kind": route if route in ("action", "chat") else None,
                     "dialogue_enabled": getattr(getattr(service, "config", None), "dialogue_enabled", None) is True,
@@ -777,6 +783,11 @@ class DebugDashboardPlugin(Plugin):
                 pass  # ignore inbound
         finally:
             self._browser_clients.discard(ws)
+            if observe:
+                try:
+                    await self.app.sleep()
+                finally:
+                    observers.discard(ws)
         return ws
 
     # ── control auth ──────────────────────────────────────────────
@@ -2076,6 +2087,10 @@ class DebugDashboardPlugin(Plugin):
                 if len(items) > 1:
                     val = items
             setattr(cfg, k, val)
+            if k == "sleep_timeout_s":
+                for plugin in getattr(self.app, "plugins", ()):
+                    if getattr(plugin, "is_doa_lock", False) is True:
+                        plugin.cover_sleep_timeout(val)
 
         # If spoken reply texts are explicitly disabled (cleared to empty),
         # clear any fallback in metadata so it cannot resurrect the reply.
@@ -3177,6 +3192,9 @@ class DebugDashboardPlugin(Plugin):
         except Exception:
             self._last_speech_end_ts_ms = int(time.time() * 1000)
         await self._broadcast("on_user_speech_end_client", data)
+
+    async def on_asr_final(self, text: str) -> None:
+        await self._broadcast("on_asr_final", text)
 
     async def on_user_utterance(self, text: str) -> None:
         now_ms = int(time.time() * 1000)

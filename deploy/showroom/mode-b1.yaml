@@ -16,6 +16,7 @@ client_vad_threshold: null
 client_vad_speech_min_ms: 200
 client_vad_silence_ms: 600
 client_vad_drive_eos: true
+asr_final_timeout_s: "${ASR_FINAL_TIMEOUT_S:-10.0}"
 
 barge_in_enabled: false
 barge_in_min_chars: 2
@@ -34,7 +35,7 @@ llm_model: "${LLM_MODEL:-Qwen/Qwen3.5-4B}"
 llm_enable_thinking: false
 llm_availability_enabled: false
 
-system_prompt: "${SYSTEM_PROMPT:-你是展厅语音助手。回答简短自然，一两句话即可，不要使用列表或Markdown。不要宣称你已经触发了机械臂动作。}"
+system_prompt: "${SYSTEM_PROMPT:-你是展厅语音助手。始终使用与访客相同的语言（英文问用英文答，中文问用中文答）。回答简短自然，一两句话即可，不要使用列表或Markdown。不要宣称你已经触发了机械臂动作。}"
 
 audio_input_device: "${AUDIO_INPUT_DEVICE:-auto}"
 audio_output_device: "${AUDIO_OUTPUT_DEVICE:-auto}"
@@ -57,18 +58,20 @@ realtime_protocol_version: 1
 log_level: INFO
 
 metadata:
+  max_history_turns: 5
   dashboard_port: 18000
   client_vad_max_speech_s: "${CLIENT_VAD_MAX_SPEECH_S:-8.0}"
   doa_lock:
     enabled: "${DOA_LOCK_ENABLED:-true}"
     tolerance_deg: "${DOA_LOCK_TOLERANCE_DEG:-25}"
-    lock_duration_s: "${DOA_LOCK_DURATION_S:-15}"
+    lock_duration_s: "${DOA_LOCK_DURATION_S:-22}"
     agc_max_gain: "${XVF3800_AGC_MAX_GAIN:-12.0}"
   wake_tone:
     hz: 880
     ms: 130
     mic_suppress_tail_ms: 120
   wakeword:
+    awaiting_final_timeout_s: "${WAKEWORD_AWAITING_FINAL_TIMEOUT_S:-12.0}"
     backend: "${WAKEWORD_BACKEND:-asr}"
     model_name: "${WAKEWORD_MODEL_NAME:-Qwen3-ASR-0.6B}"
     state_path: "${WAKEWORD_STATE_PATH:-/var/lib/ovs-agent/wakeword.json}"

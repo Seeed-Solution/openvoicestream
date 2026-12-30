@@ -62,7 +62,8 @@ class DoaLockPlugin(Plugin):
 
     def __init__(
         self, app=None, *, enabled: bool | str = True, tolerance_deg: float | str = 25.0,  # noqa: ANN001
-        lock_duration_s: float | str = 15.0, wake_window_s: float | str = 2.0,
+        strict_until_sleep: bool = False,
+        lock_duration_s: float | str | None = None, wake_window_s: float | str = 2.0,
         poll_interval_s: float | str = 0.1, stale_sample_s: float | str = 0.8,
         agc_max_gain: float | str | None = None, client: Xvf3800Client | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -70,7 +71,11 @@ class DoaLockPlugin(Plugin):
         super().__init__(app)
         self.enabled = _parse_bool(enabled, True)
         self.tolerance_deg = float(_parse_float(tolerance_deg, 25.0) or 25.0)
-        self.lock_duration_s = float(_parse_float(lock_duration_s, 15.0) or 15.0)
+        # Strict expiry only applies after a successful lock. Missing direction
+        # or a polling gap permits speech without a directional match or renewal.
+        self.strict_until_sleep = strict_until_sleep
+        default_duration = 22.0 if strict_until_sleep else 15.0
+        self.lock_duration_s = float(_parse_float(lock_duration_s, default_duration) or default_duration)
         self.wake_window_s = float(_parse_float(wake_window_s, 2.0) or 2.0)
         self.poll_interval_s = max(0.02, float(_parse_float(poll_interval_s, 0.1) or 0.1))
         self.stale_sample_s = float(_parse_float(stale_sample_s, 0.8) or 0.8)
@@ -154,7 +159,8 @@ class DoaLockPlugin(Plugin):
         await super().stop()
 
     def record_sample(self, sample: DoaSample) -> None:
-        cutoff = sample.ts - max(10.0, self.wake_window_s)
+        # Keep the original 3 s utterance through a 12 s cold ASR wait.
+        cutoff = sample.ts - max(15.0, self.wake_window_s)
         with self._lock:
             self._samples.append(sample)
             while self._samples and self._samples[0].ts < cutoff:
@@ -188,6 +194,14 @@ class DoaLockPlugin(Plugin):
                         len(chosen), ts - end, self.lock_duration_s)
             return deg
 
+    def cover_sleep_timeout(self, seconds: float) -> None:
+        """Extend a live deadline by the difference, never revive an expired lock."""
+        with self._lock:
+            delta = max(0.0, float(seconds) + 2.0 - self.lock_duration_s)
+            if self._locked_deg is not None and self._clock() < self._expires_at:
+                self._expires_at += delta
+            self.lock_duration_s += delta
+
     def renew_lock(self, now: float | None = None) -> None:
         ts = self._clock() if now is None else float(now)
         with self._lock:
@@ -208,6 +222,8 @@ class DoaLockPlugin(Plugin):
             if self._locked_deg is None:
                 return (True, {"reason": "unlocked"})
             if ts >= self._expires_at:
+                if self.strict_until_sleep:
+                    return (False, {"reason": "expired"})
                 self._locked_deg, self._expires_at = None, 0.0
                 return (True, {"reason": "expired"})
             latest = self._samples[-1] if self._samples else None
@@ -256,6 +272,7 @@ class DoaLockPlugin(Plugin):
                 "enabled": self.enabled, "available": self.available, "device": self._device_label,
                 "firmware": self._firmware, "agc_max_gain": self._applied_agc_max_gain,
                 "sample_age_s": round(ts - latest.ts, 3) if latest is not None else None,
+                "lock_duration_s": self.lock_duration_s,
                 "locked": locked, "locked_deg": round(self._locked_deg, 1) if locked and self._locked_deg is not None else None,
                 "current_deg": round(latest.azimuth_deg, 1) if latest is not None else None,
                 "speech_detected": bool(latest.speech_detected) if latest is not None else False,

@@ -142,7 +142,8 @@ class AsrWakeSource(WakeSource):
         speech_min_ms: int = 200,
         silence_ms: int = 450,
         max_speech_ms: int = 3000,
-        awaiting_final_timeout_s: float = 4.0,
+        # Allow a cold TRT worker to load and finish its first inference before WS recovery.
+        awaiting_final_timeout_s: float = 12.0,
         cooldown_s: float = 2.0,
         fuzzy: bool = True,
         one_shot_command: bool = True,

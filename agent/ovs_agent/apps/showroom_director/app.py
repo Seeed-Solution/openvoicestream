@@ -46,6 +46,7 @@ from .config import (
     ShowroomConfig,
     _is_placeholder_secret,
     _validate_http_url,
+    locked_reply_language,
     parse_showroom_config,
     validate_dashboard_bind_security,
     validate_runtime_guards,
@@ -390,6 +391,7 @@ class ShowroomDirectorApp(MultiModeApp):
                     min_rms=float(wake.get("min_rms", 0.035)),
                     silence_ms=int(float(wake.get("silence_ms", 450))),
                     max_speech_ms=int(float(wake.get("max_speech_ms", 3000))),
+                    awaiting_final_timeout_s=float(wake.get("awaiting_final_timeout_s", 12.0)),
                     cooldown_s=float(wake.get("cooldown_s", 2.0)),
                 )
             )
@@ -400,11 +402,13 @@ class ShowroomDirectorApp(MultiModeApp):
                 self,
                 enabled=doa_cfg.get("enabled", True),
                 tolerance_deg=doa_cfg.get("tolerance_deg", 25.0),
-                lock_duration_s=doa_cfg.get("lock_duration_s", 15.0),
+                strict_until_sleep=config.pipeline_mode == "wake_word",
+                lock_duration_s=doa_cfg.get("lock_duration_s", 22.0),
                 agc_max_gain=doa_cfg.get("agc_max_gain", 12.0),
             )
         )
 
+        self._doa_lock().cover_sleep_timeout(config.sleep_timeout_s)
         restore_acoustic_profile(self)
         restore_dialogue_config(self)
 
@@ -520,8 +524,11 @@ class ShowroomDirectorApp(MultiModeApp):
             return False
         return service.is_stop_failed_alert_playing()
 
-    def _suppress_speaking_head_echo_eos(self) -> bool:
-        """M3 #9: Keep head-500ms speaker leak from flipping SPEAKING -> THINKING."""
+    async def sleep(self, *, already_aborted: bool = False) -> None:
+        await super().sleep(already_aborted=already_aborted)
+        self.session.reset()
+
+    def _turn_based_audio(self) -> bool:
         return True
 
     def _speaking_echo_tail_window_s(self) -> float:
@@ -690,6 +697,12 @@ class ShowroomDirectorApp(MultiModeApp):
         return {
             "ok": True,
             "conv_state": conv_state,
+            "doa": self._doa_lock().status(),
+            "barge_in_enabled": self._barge_in_enabled(),
+            "history_messages": len(self.session.history),
+            "action_only_hint": self.showroom_config.reply_text(
+                "action_only_hint", utterance="", locked_language=locked_reply_language(self.config)
+            ),
             "dialogue_enabled": bool(self.showroom_config.dialogue_enabled),
             "paired": self.arm_client.is_paired,
             "base_url": self.arm_client.base_url,
@@ -701,6 +714,7 @@ class ShowroomDirectorApp(MultiModeApp):
             "last_route": self.showroom_service.last_route,
             "last_route_kind": self.showroom_service.last_route_kind,
             "last_arm_result": self.showroom_service.last_arm_result,
+            "last_stop_result": self.showroom_service.last_stop_result,
         }
 
     async def _api_showroom_status(self, request: Any) -> Any:  # noqa: ARG002
