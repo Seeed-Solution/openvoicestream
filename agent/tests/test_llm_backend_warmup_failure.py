@@ -35,7 +35,7 @@ class _ExplodingClient:
 async def test_warmup_transport_failure_is_fail_open(monkeypatch, caplog):
     """Layer 1: EdgeLLMBackend.warmup must NOT raise on transport failure."""
     monkeypatch.setattr(
-        "ovs_agent.llm.edge_llm.httpx.AsyncClient",
+        "ovs_agent.llm.edge_llm.AsyncClient",
         _ExplodingClient,
     )
     caplog.set_level(logging.WARNING, logger="ovs_agent.llm.edge_llm")

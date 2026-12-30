@@ -167,7 +167,7 @@ def _make_mode_ctx(app: ShowroomDirectorApp, spoken: list[str]) -> Any:
 
 
 async def test_dialogue_hot_config_lifecycle_dual_track_and_degradation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
     monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
     monkeypatch.delenv("OVS_CONTROL_API_KEY", raising=False)
@@ -194,6 +194,8 @@ async def test_dialogue_hot_config_lifecycle_dual_track_and_degradation(
             assert initial["has_api_key"] is False
             assert initial["supported"] is True
 
+            routes = []
+            app.events.subscribe("on_showroom_route", lambda data: routes.append(data["route_kind"]))
             spoken: list[str] = []
             await app.showroom_mode.on_user_utterance(_make_mode_ctx(app, spoken), "你好世界")
             assert spoken == ["现在是纯动作模式，请看提示牌。"]
@@ -293,6 +295,18 @@ async def test_dialogue_hot_config_lifecycle_dual_track_and_degradation(
             await app.showroom_mode.on_user_utterance(_make_mode_ctx(app, spoken), "跳舞")
             assert app.showroom_service.last_route_kind == "action"
 
+            assert routes == ["action", "action", "chat", "action", "chat", "action"]
+            ctx = _make_mode_ctx(app, spoken)
+
+            async def timed_out(_text):
+                raise asyncio.TimeoutError(secret)
+
+            ctx.run_default_dialogue_turn = timed_out
+            await app.showroom_mode.on_user_utterance(ctx, "Tell me something interesting")
+            assert routes[-1] == app.showroom_service.last_route_kind == "chat"
+            assert spoken[-1] == "Chat is temporarily unavailable."
+            assert secret not in caplog.text
+
             # 8. Blank api_key preserves saved key; clear_api_key clears it.
             r_keep = await session.patch(f"{base}/api/dialogue/config", json={"api_key": "", "model": "mock-gpt-2"})
             assert (await r_keep.json())["has_api_key"] is True
@@ -302,9 +316,12 @@ async def test_dialogue_hot_config_lifecycle_dual_track_and_degradation(
             # 9. Re-save with key and verify fresh plugin setup() restores from 0600 JSON.
             await session.patch(f"{base}/api/dialogue/config", json={"enabled": True, "api_key": secret})
             app2 = ShowroomDirectorApp(_make_config(tmp_path, _free_port(), state_path=state_path))
+            # No second dashboard.setup() should be necessary after construction.
+            assert isinstance(app2.llm, OpenAICompatBackend)
+            assert app2.showroom_mode.config.dialogue_enabled
+            assert app2.showroom_service.config.dialogue_enabled
             dash2 = DebugDashboardPlugin(app2)
             assert dash2.setup() is True
-            assert isinstance(app2.llm, OpenAICompatBackend)
             assert app2.showroom_config.dialogue_enabled is True
             assert app2.config.llm_api_key == secret
     finally:
@@ -331,6 +348,7 @@ def test_dialogue_config_browser_console_e2e(tmp_path: Path) -> None:
             dash = DebugDashboardPlugin(app)
             dash.setup()
             await dash.start()
+            state["service"] = app.showroom_service
             state.update({"url": f"http://127.0.0.1:{port}", "llm_url": llm_srv.base_url, "stop": asyncio.Event()})
             ready.set()
             try:
@@ -391,6 +409,20 @@ def test_dialogue_config_browser_console_e2e(tmp_path: Path) -> None:
                 page.wait_for_function("() => document.documentElement.lang === 'en'", timeout=3000)
                 assert "Action + AI Chat" in page.locator('[data-testid="dialogue-mode-badge"]').inner_text()
 
+                badge = page.locator("#routeSourceBadge")
+                for kind, label in (("action", "Action"), ("chat", "AI Chat")):
+                    state["loop"].call_soon_threadsafe(state["service"].record_route_kind, kind)
+                    page.wait_for_function(
+                        "(label) => document.getElementById('routeSourceBadge').textContent === label",
+                        arg=label, timeout=5000,
+                    )
+                    page.reload(wait_until="networkidle")
+                    badge.wait_for(state="visible", timeout=5000)
+                    assert badge.inner_text() == label
+                page.click("#btnLang")
+                assert badge.inner_text() == "AI 对话"
+                assert secret not in page.content()
+
                 assert page_errors == [], f"pageerrors: {page_errors}"
                 assert console_errors == [], f"console.errors: {console_errors}"
             finally:
@@ -398,3 +430,133 @@ def test_dialogue_config_browser_console_e2e(tmp_path: Path) -> None:
     finally:
         state["loop"].call_soon_threadsafe(state["stop"].set)
         thread.join(timeout=10)
+
+@pytest.mark.parametrize("key", ["", "  ", "EMPTY", " empty ", "${LLM_API_KEY:-EMPTY}"])
+async def test_local_dialogue_without_authentication(tmp_path, monkeypatch, key):
+    monkeypatch.delenv("OVS_CONTROL_API_KEY", raising=False)
+    monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
+    server = _StubOpenAIServer()
+    await server.start()
+    cfg = _make_config(tmp_path, _free_port())
+    cfg.metadata["showroom"]["dialogue_enabled"] = True
+    cfg.llm_backend = "openai"
+    cfg.llm_base_url = server.base_url.removesuffix("/v1") + "/"
+    cfg.llm_model = "Qwen/Qwen3.5-4B"
+    cfg.llm_api_key = key
+    app = ShowroomDirectorApp(cfg)
+    dash = DebugDashboardPlugin(app)
+    dash.setup()
+    await dash.start()
+    try:
+        assert isinstance(app.llm, OpenAICompatBackend)
+        assert app.llm.api_key == ""
+        async with aiohttp.ClientSession(f"http://127.0.0.1:{cfg.metadata['dashboard_port']}") as client:
+            view = await (await client.get("/api/dialogue/config")).json()
+            caps = await (await client.get("/api/console/capabilities")).json()
+            assert view["enabled"] and view["configured"]
+            assert view["has_api_key"] is False
+            assert all(caps["dialogue"][k] == view[k] for k in caps["dialogue"])
+            legacy = await (await client.get("/api/llm/config")).json()
+            assert legacy["has_api_key"] is False
+            probe = await client.post("/api/dialogue/test", json={"base_url": server.base_url + "/"})
+            assert (await probe.json())["ok"]
+            spoken = []
+            await app.showroom_mode.on_user_utterance(_make_mode_ctx(app, spoken), "How are you?")
+            assert spoken == [server.reply_text]
+            assert server.seen_auth == [None, None]
+            assert not (tmp_path / "dialogue_config.json").exists()
+    finally:
+        await dash.stop()
+        await app.llm.aclose()
+        await server.stop()
+
+
+async def test_dialogue_probe_isolation_and_readonly_state(tmp_path, monkeypatch, caplog):
+    from ovs_agent.plugins import dialogue_config_api as api
+
+    monkeypatch.delenv("OVS_CONTROL_API_KEY", raising=False)
+    monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
+    upstream = _StubOpenAIServer()
+    await upstream.start()
+    path = tmp_path / "dialogue_config.json"
+    path.write_text('{"enabled": false}')
+    cfg = _make_config(tmp_path, _free_port(), state_path=path)
+    cfg.llm_backend = "openai"
+    cfg.llm_base_url = "http://127.0.0.1:8622/v1"
+    cfg.metadata["showroom"]["dialogue_enabled"] = True
+    secret = "sk-dialogue-secret-test"
+    cfg.llm_api_key = secret
+    app = ShowroomDirectorApp(cfg)
+    assert isinstance(app.llm, OpenAICompatBackend)
+    dash = DebugDashboardPlugin(app)
+    dash.setup()
+    await dash.start()
+
+    def readonly(*args):
+        raise PermissionError(secret)
+
+    monkeypatch.setattr(api, "_write_state_0600", readonly)
+    try:
+        async with aiohttp.ClientSession(f"http://127.0.0.1:{cfg.metadata['dashboard_port']}") as client:
+            for url in ("ftp://host", "file:///secret", "http://bad:99999", "http://user@host",
+                        "http://[", "http://host/?key=" + secret, "https://host/#fragment"):
+                resp = await client.post("/api/dialogue/test", json={"base_url": url})
+                assert resp.status == 400
+                assert secret not in await resp.text()
+            for suffix in ("", "/", "/v1", "/v1/"):
+                url = upstream.base_url.removesuffix("/v1") + suffix
+                resp = await client.post("/api/dialogue/test", json={"base_url": url})
+                assert (await resp.json())["ok"]
+            assert upstream.seen_auth == [None] * 4
+
+            async def stalled(*args, **kwargs):
+                await asyncio.Event().wait()
+
+            assert api._PROBE_TIMEOUT_S == 5
+            with monkeypatch.context() as mp:
+                mp.setattr(api, "_PROBE_TIMEOUT_S", 0.05)
+                mp.setattr(api.httpx.AsyncClient, "send", stalled)
+                response = await client.post("/api/dialogue/test", json={"api_key": secret})
+                assert (await response.json())["error"] == "timeout"
+            resp = await client.patch("/api/dialogue/config", json={"base_url": upstream.base_url})
+            data = await resp.json()
+            assert data["ok"] and not data["persisted"] and not data["has_api_key"]
+            assert (await (await client.get("/api/dialogue/config")).json())["base_url"] == upstream.base_url
+
+            def fail(*args, **kwargs):
+                raise RuntimeError(secret)
+
+            monkeypatch.setattr(api.httpx.AsyncClient, "stream", fail)
+            resp = await client.post("/api/dialogue/test", json={"api_key": secret})
+            assert not (await resp.json())["ok"]
+            assert secret not in await resp.text()
+            assert secret not in caplog.text
+    finally:
+        await dash.stop()
+        await app.llm.aclose()
+        await upstream.stop()
+
+
+async def test_retired_client_waits_for_cancelled_turn(tmp_path):
+    app = ShowroomDirectorApp(_make_config(tmp_path, _free_port()))
+    app.apply_dialogue_runtime_config(enabled=True, base_url="http://localhost:8622")
+    old = app.llm
+    started = asyncio.Event()
+    ctx = _make_mode_ctx(app, [])
+
+    async def blocked(text):
+        started.set()
+        await asyncio.Event().wait()
+
+    ctx.run_default_dialogue_turn = blocked
+    task = asyncio.create_task(app.showroom_mode.on_user_utterance(ctx, "How are you?"))
+    await asyncio.wait_for(started.wait(), 2)
+    app.apply_dialogue_runtime_config(enabled=False)
+    await asyncio.sleep(0)
+    assert isinstance(app.llm, NoopLLM)
+    assert not old.client.is_closed()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.gather(*app._llm_closers)
+    assert old.client.is_closed()

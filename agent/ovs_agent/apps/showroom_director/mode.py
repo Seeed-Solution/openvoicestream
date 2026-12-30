@@ -6,9 +6,8 @@ import logging
 from types import MappingProxyType
 from typing import Any
 
-from ovs_agent.app_mode import AppMode, LLMTimeoutError, ModeContext
+from ovs_agent.app_mode import AppMode, ModeContext
 from ovs_agent.llm.noop import NoopLLM
-from ovs_agent.plugins.llm_availability import LLMUnavailable
 
 from .catalog import ActionSnapshot
 from .config import ShowroomConfig, locked_reply_language
@@ -101,22 +100,17 @@ class ShowroomMode(AppMode):
             return
 
         try:
-            await ctx.run_default_dialogue_turn(text)
+            lease = getattr(getattr(self.service, "app", None), "dialogue_client", None)
+            if callable(lease):
+                async with lease(ctx.llm):
+                    await ctx.run_default_dialogue_turn(text)
+            else:
+                await ctx.run_default_dialogue_turn(text)
         except asyncio.CancelledError:
             raise
-        except (LLMUnavailable, LLMTimeoutError) as exc:
-            logger.warning("LLM unavailable during showroom chat (%s); speaking fallback", exc)
-            fallback_text = self.config.reply_text("llm_unavailable", utterance=text, locked_language=locked)
-            self.service.record_spoken_text(fallback_text)
-            await ctx.speak(fallback_text)
         except Exception as exc:
-            # Any network/API/client error from the LLM backend degrades cleanly
-            # to the fixed fallback line without breaking arm control.
-            logger.warning(
-                "LLM dialogue turn failed (%s: %s); speaking fallback",
-                type(exc).__name__,
-                exc,
-            )
+            # Provider errors can include echoed Authorization headers.
+            logger.warning("LLM dialogue failed (%s); speaking fallback", type(exc).__name__)
             fallback_text = self.config.reply_text("llm_unavailable", utterance=text, locked_language=locked)
             self.service.record_spoken_text(fallback_text)
             await ctx.speak(fallback_text)

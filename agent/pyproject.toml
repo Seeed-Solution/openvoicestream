@@ -5,17 +5,17 @@ description = "Agent-layer client that wires OpenVoiceStream (SLV /v2v/stream) t
 requires-python = ">=3.10"
 readme = "README.md"
 dependencies = [
-    "websockets>=12",
+    "websockets>=13",
     "sounddevice>=0.4",
     "numpy>=1.24",
-    "openai>=1.40",
+    "openai>=1.40,<3",
     "pyyaml>=6.0",
     "aiohttp>=3.9",
     "voxedge>=0.0.1a0",
     # Declared explicitly rather than leaned on as an openai transitive: the
     # home_assistant app calls Home Assistant's REST API through httpx, and a
     # transitive dep can be dropped by an upstream release without warning.
-    "httpx>=0.27",
+    "httpx>=0.27,<1",
 ]
 
 [project.optional-dependencies]

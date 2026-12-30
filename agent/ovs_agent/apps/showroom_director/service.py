@@ -186,7 +186,7 @@ class ShowroomService:
             "text": cleaned,
             "ts": ts,
         }
-        if kind in ("ACTION", "STOP"):
+        if kind in ("ACTION", "STOP", "AMBIGUOUS") or not self.config.dialogue_enabled:
             self.last_route_kind = "action"
             self._emit_route_event({
                 "route_kind": "action",

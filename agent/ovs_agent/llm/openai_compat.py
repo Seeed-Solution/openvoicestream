@@ -8,13 +8,41 @@ import math
 import os
 import sys
 import time
+from urllib.parse import urlsplit
 from typing import Any, AsyncIterator
 
-from openai import APIConnectionError, APIError, APITimeoutError, AsyncOpenAI
+import httpx
+from openai import APIConnectionError, APIError, APITimeoutError, AsyncOpenAI, Omit
 
 from .base import LLMBackend, LLMEvent
 
 logger = logging.getLogger(__name__)
+
+
+def normalize_api_key(value: str | None) -> str:
+    key = (value or "").strip()
+    if key.upper() == "EMPTY" or key.startswith("${"):
+        return ""
+    return key
+
+
+def normalize_base_url(value: str) -> str:
+    """Bare origins use /v1. Preserve custom provider paths."""
+    url = value.strip().rstrip("/")
+    try:
+        parts = urlsplit(url)
+        valid = (
+            parts.scheme in ("http", "https") and parts.hostname
+            and parts.port != 0 and "@" not in parts.netloc
+            and not any(c.isspace() or ord(c) < 32 or 0xD800 <= ord(c) <= 0xDFFF or c in "\\?#" for c in url)
+        )
+        if valid:
+            httpx.URL(url)
+    except (ValueError, httpx.InvalidURL):
+        valid = False
+    if not valid:
+        raise ValueError("base_url must be an HTTP(S) endpoint without credentials, query or fragment")
+    return url if parts.path else url + "/v1"
 
 
 class LLMStreamError(Exception):
@@ -111,11 +139,17 @@ class OpenAICompatBackend(LLMBackend):
         retry_on_transient: int = 1,
         retry_backoff_s: float = 0.5,
     ) -> None:
-        self.base_url = base_url
-        self.api_key = api_key
+        self.base_url = normalize_base_url(base_url)
+        self.api_key = normalize_api_key(api_key)
         self.model = model
         self.default_params = dict(default_params or {})
-        self.client = AsyncOpenAI(base_url=base_url, api_key=api_key)
+        # Supply a non-secret placeholder to prevent SDK environment fallback.
+        # Omit the header entirely for local endpoints with no authentication.
+        self.client = AsyncOpenAI(
+            base_url=self.base_url,
+            api_key=self.api_key or "EMPTY",
+            http_client=httpx.AsyncClient(follow_redirects=False),
+        )
         # Number of *additional* attempts after the first failure. The
         # default of 1 means: 1 initial try + 1 retry = up to 2 attempts.
         self._retry_on_transient = max(0, int(retry_on_transient))
@@ -149,6 +183,11 @@ class OpenAICompatBackend(LLMBackend):
             request_kwargs["tools"] = tools
         # Forward any remaining caller params (temperature, max_tokens...).
         request_kwargs.update(params)
+        if not self.api_key:
+            # The SDK checks omission on per-request headers, not default_headers.
+            headers = dict(request_kwargs.get("extra_headers") or {})
+            headers["Authorization"] = Omit()
+            request_kwargs["extra_headers"] = headers
 
         # Reset per-call cache metrics; EdgeLLMBackend overrides stream and
         # checks this attribute after the iterator drains.
@@ -272,7 +311,7 @@ class OpenAICompatBackend(LLMBackend):
                                 " — retrying in %.2fs",
                                 attempt + 1,
                                 attempts,
-                                e,
+                                type(e).__name__,
                                 self._retry_backoff_s,
                             )
                             retry_now = True
@@ -358,7 +397,7 @@ class OpenAICompatBackend(LLMBackend):
             logger.warning(
                 "OpenAI-compatible LLM warmup failed: %s "
                 "(first turn may pay cloud cold-start latency)",
-                exc,
+                type(exc).__name__,
             )
         result["graph_warmup_ms"] = int((time.perf_counter() - started) * 1000)
         return result

@@ -361,6 +361,22 @@ def test_action_bridge_full_browser_e2e(
                     lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
                 )
 
+                # Slow responses must not allow bursty WS refreshes to overlap.
+                page.add_init_script("""
+                  const nativeFetch = window.fetch;
+                  window.statusPeak = 0;
+                  let active = 0;
+                  window.fetch = async (...args) => {
+                    if (args[0] !== "/api/showroom/status") return nativeFetch(...args);
+                    window.statusPeak = Math.max(++active, window.statusPeak);
+                    try {
+                      await new Promise(resolve => setTimeout(resolve, 300));
+                      return await nativeFetch(...args);
+                    } finally {
+                      active--;
+                    }
+                  };
+                """)
                 # 1. Open `/` — defaults to /console with unpaired header badge & 3-step onboarding.
                 page.goto(base_url + "/", wait_until="networkidle")
                 page.wait_for_selector('[data-testid="ab-header-badge"]', timeout=5000)
@@ -415,6 +431,12 @@ def test_action_bridge_full_browser_e2e(
                     arg=expected, timeout=5000,
                 )
                 assert [t["action"] for t in state["triggers"]] == [expected]
+
+                page.wait_for_selector("#routeSourceBadge.route-action", timeout=5000)
+                assert page.evaluate("window.statusPeak") == 1
+                page.reload(wait_until="networkidle")
+                page.wait_for_selector("#routeSourceBadge.route-action", timeout=5000)
+                assert len(state["triggers"]) == 1
 
                 # 4. Click red stop button -> mock receives POST /api/actions/stop.
                 with page.expect_response(

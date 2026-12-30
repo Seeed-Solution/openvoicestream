@@ -2084,7 +2084,9 @@ def test_iter_spoken_fragments_is_generator_and_router_compat_helper() -> None:
     assert catalog_module._task_is_cancelling(_LegacyTask()) is True
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("depth", [129, 5000])
 async def test_catalog_deep_json_recursion_classified_invalid_json(
+    depth: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async with FakeCatalogArmServer() as arm:
@@ -2103,7 +2105,7 @@ async def test_catalog_deep_json_recursion_classified_invalid_json(
         try:
             arm.catalog_handler = lambda r: web.Response(
                 status=200,
-                text="[" * 5000 + "]" * 5000,
+                text="[" * depth + "]" * depth,
                 content_type="application/json",
             )
             records.clear()
@@ -2114,9 +2116,10 @@ async def test_catalog_deep_json_recursion_classified_invalid_json(
             assert app.catalog_sync.status()["source"] == "yaml"
             assert app.catalog_sync.status()["revision"] is None
 
+            # Brackets in quoted strings are data, not structural nesting.
             arm.catalog_handler = None
             arm.catalog_payload = _catalog(
-                "after-deep", ("wave", _invocation(["挥挥手"], "好的，请欣赏。"))
+                "after-deep", ("wave", _invocation(["挥挥手"], "[" * 150))
             )
             assert await app.catalog_sync.sync_once() is True
             assert app.catalog_sync.status()["revision"] == "after-deep"

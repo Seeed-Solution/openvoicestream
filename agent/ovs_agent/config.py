@@ -524,7 +524,10 @@ def _expand_env(value: Any) -> Any:
     if isinstance(value, str):
         def repl(m: re.Match[str]) -> str:
             var, default = m.group(1), m.group(2)
-            return os.environ.get(var, default if default is not None else "")
+            raw = os.environ.get(var)
+            if raw is None or (default is not None and (not raw or _ENV_RE.fullmatch(raw.strip()))):
+                return default or ""
+            return raw
 
         return _ENV_RE.sub(repl, value)
     if isinstance(value, dict):

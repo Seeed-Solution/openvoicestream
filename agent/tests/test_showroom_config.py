@@ -1068,3 +1068,41 @@ def test_all_showroom_profile_onset_and_max_duration_contract(
     assert 5.0 <= plugin.tolerance_deg <= 60.0
     assert 5.0 <= plugin.lock_duration_s <= 60.0
     assert plugin.enabled
+
+@pytest.mark.asyncio
+async def test_first_boot_local_dialogue_and_custom_audio(monkeypatch, tmp_path):
+    from ovs_agent.llm.openai_compat import OpenAICompatBackend
+    from ovs_agent.plugins.acoustic_profile import get_acoustic_profile_snapshot
+    from ovs_agent.plugins.dialogue_config_api import dialogue_capabilities
+
+    for name, value in {
+        "COMPOSE_PROFILES": "reachy,local-llm",
+        "DIALOGUE_ENABLED": "true", "LLM_BACKEND": "openai",
+        "LLM_BASE_URL": "http://127.0.0.1:8622/v1", "LLM_MODEL": "Qwen/Qwen3.5-4B",
+        "LLM_API_KEY": "${LLM_API_KEY:-EMPTY}",
+        "ENERGY_GATE_OPEN_RMS": "0.047", "WAKEWORD_MIN_RMS": "0.042",
+        "XVF3800_AGC_MAX_GAIN": "7.5", "OVS_DEBUG_DASHBOARD_BIND": "127.0.0.1",
+        "OVS_DIALOGUE_CONFIG_STATE_PATH": str(tmp_path / "dialogue.json"),
+        "OVS_ACOUSTIC_PROFILE_STATE_PATH": str(tmp_path / "profile.json"),
+        "OVS_AGENT_SERVER_LOOP": "0", "DOA_LOCK_ENABLED": "false",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("ACOUSTIC_PROFILE", raising=False)
+    cfg = load_config(DEPLOY_DIR / "mode-b2.yaml")
+    cfg.metadata["showroom"]["arm"]["catalog_sync"] = False
+    cfg.metadata["showroom"]["reachy"]["enabled"] = False
+    app = ShowroomDirectorApp(cfg)
+    try:
+        assert isinstance(app.llm, OpenAICompatBackend)
+        assert not app.llm.api_key
+        assert dialogue_capabilities(app) == {
+            "enabled": True, "configured": True, "model": "Qwen/Qwen3.5-4B",
+            "base_url": "http://127.0.0.1:8622/v1",
+        }
+        active = get_acoustic_profile_snapshot(app)["active"]
+        assert active["energy_gate_open_rms"] == 0.047
+        assert active["min_rms"] == 0.042
+        assert active["agc_max_gain"] == 7.5
+        assert not (tmp_path / "profile.json").exists()
+    finally:
+        await app.llm.aclose()

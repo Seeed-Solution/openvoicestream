@@ -18,14 +18,14 @@ ACOUSTIC_PROFILES: dict[str, dict[str, float]] = {
 def _state_file_path(cfg: Any) -> Path:
     meta = getattr(cfg, "metadata", None) or {}
     raw = (meta.get("acoustic_profile_state_path") if isinstance(meta, dict) else None) or os.environ.get("OVS_ACOUSTIC_PROFILE_STATE_PATH")
-    return Path(str(raw)) if raw else _DEFAULT_STATE_PATH
+    return Path(str(raw).strip()) if raw and str(raw).strip() and "${" not in str(raw) else _DEFAULT_STATE_PATH
 
 def _write_state_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
-        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o600)
             json.dump(payload, fh, ensure_ascii=False); fh.write("\n")
         os.replace(tmp_name, path)
     except Exception:
@@ -101,13 +101,13 @@ def apply_acoustic_profile(app: Any, profile_name: str) -> dict[str, Any]:
 def restore_acoustic_profile(app: Any) -> str:
     """Restore persisted preset JSON or ACOUSTIC_PROFILE env; else infer closest."""
     state_path, chosen = _state_file_path(getattr(app, "config", None)), None
-    if state_path.is_file():
-        try:
+    try:
+        if state_path.is_file() and state_path.stat().st_size <= 4096:
             raw = json.loads(state_path.read_text(encoding="utf-8"))
             cand = raw.get("profile") if isinstance(raw, dict) else None
             chosen = cand if isinstance(cand, str) and cand in ACOUSTIC_PROFILES else None
-        except Exception as exc:
-            logger.warning("ignoring invalid acoustic profile state %s: %s", state_path, exc)
+    except (OSError, ValueError, RecursionError):
+        logger.warning("ignoring invalid acoustic profile state")
     if chosen is None:
         env_cand = os.environ.get("ACOUSTIC_PROFILE", "").strip().lower()
         chosen = env_cand if env_cand in ACOUSTIC_PROFILES else None
@@ -133,7 +133,8 @@ def register_acoustic_profile_routes(web_app, dashboard) -> None:  # noqa: ANN00
         state_path, persisted, persist_error = _state_file_path(getattr(dashboard.app, "config", None)), False, None
         try: _write_state_json(state_path, {"profile": profile}); persisted = True
         except Exception as exc:
-            persist_error = str(exc); logger.warning("acoustic profile not persisted (%s): %s", state_path, exc)
+            persist_error = type(exc).__name__
+            logger.warning("acoustic profile not persisted (%s)", persist_error)
         broadcast = getattr(dashboard, "_broadcast", None)
         if callable(broadcast):
             try: await broadcast("on_acoustic_profile_change", snap)
