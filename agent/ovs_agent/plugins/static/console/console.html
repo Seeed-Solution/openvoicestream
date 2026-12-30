@@ -69,6 +69,7 @@
             <span class="meta-label" data-i18n="wakeHint">唤醒词</span>
             <span id="stageWakeHint" class="stage-wake-list"></span>
           </div>
+          <span id="stageDialogueModeBadge" class="dialogue-mode-badge mode-action-only" data-testid="dialogue-mode-badge">纯动作模式</span>
           <div class="meta-chip meta-chip-right">
             <span class="dot" id="stageWsDot"></span>
             <span id="stageWsLabel" data-i18n="connecting">连接中…</span>
@@ -86,6 +87,7 @@
           </div>
           <div class="caption-row caption-assistant-row hidden" id="captionAssistantRow">
             <span class="caption-role" data-i18n="roleAssistant">回复</span>
+            <span id="routeSourceBadge" class="route-source-badge hidden" data-testid="route-source-badge"></span>
             <p id="captionAssistant" class="caption-assistant"></p>
           </div>
         </div>
@@ -280,6 +282,44 @@
         <div class="btn-row voice-save-row">
           <button type="button" id="btnSaveVoiceSettings" class="btn btn-primary" data-i18n="saveSettings" disabled>保存设置</button>
           <span id="voiceDirtyHint" class="field-hint muted hidden" data-i18n="unsavedChanges">有未保存的更改</span>
+        </div>
+
+        <hr class="divider" />
+
+        <div class="diag-box dialogue-config-card" id="dialogueConfigCard">
+          <div class="field-label-row">
+            <h3 data-i18n="dialogueCardTitle">AI 对话</h3>
+            <label class="toggle-inline">
+              <input type="checkbox" id="dialogueEnabledToggle" data-testid="dialogue-enabled-toggle" />
+              <span data-i18n="dialogueEnable">开启对话</span>
+            </label>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="dialogueBaseUrlInput" data-i18n="dialogueBaseUrl">Base URL</label>
+            <input type="url" id="dialogueBaseUrlInput" class="input mono" maxlength="512" placeholder="https://api.openai.com/v1" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="dialogueModelInput" data-i18n="dialogueModel">Model</label>
+            <input type="text" id="dialogueModelInput" class="input mono" maxlength="256" placeholder="gpt-4o-mini" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="dialogueApiKeyInput" data-i18n="dialogueApiKey">API Key</label>
+            <input type="password" id="dialogueApiKeyInput" class="input mono" maxlength="512" autocomplete="new-password" data-i18n-placeholder="dialogueKeyPlaceholder" placeholder="sk-..." />
+            <span id="dialogueKeyHint" class="field-hint muted hidden" data-i18n="dialogueKeySaved">已保存，留空保持不变</span>
+            <label class="checkbox-inline hidden" id="dialogueClearKeyWrap">
+              <input type="checkbox" id="dialogueClearKeyCheck" />
+              <span data-i18n="dialogueClearKey">清除已保存密钥</span>
+            </label>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="dialogueSystemPromptInput" data-i18n="dialogueSystemPrompt">System Prompt</label>
+            <textarea id="dialogueSystemPromptInput" class="input textarea" rows="3" maxlength="8192"></textarea>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btnDialogueTest" class="btn btn-sm" data-i18n="testConn">测试连接</button>
+            <button type="button" id="btnDialogueSave" class="btn btn-sm btn-primary" data-i18n="save">保存</button>
+          </div>
+          <p id="dialogueStatusText" class="field-hint muted"></p>
         </div>
       </section>
 

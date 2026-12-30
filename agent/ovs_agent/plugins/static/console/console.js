@@ -126,6 +126,20 @@ const I18N = {
     acoustic_noisy: "嘈杂展会",
     acousticUpdated: "环境拾音档位已切换",
     acousticGate: "门控",
+    dialogueCardTitle: "AI 对话",
+    dialogueEnable: "开启对话",
+    dialogueBaseUrl: "Base URL",
+    dialogueModel: "Model",
+    dialogueApiKey: "API Key",
+    dialogueKeyPlaceholder: "sk-...",
+    dialogueKeySaved: "已保存，留空保持不变",
+    dialogueClearKey: "清除已保存密钥",
+    dialogueSystemPrompt: "System Prompt",
+    save: "保存",
+    dialogueModeActionOnly: "纯动作模式",
+    dialogueModeChatOn: "动作 + AI 对话",
+    routeAction: "动作执行",
+    routeChat: "AI 对话",
     toggleTheme: "切换浅色/深色主题",
     toggleLang: "切换语言 (中 / EN)",
   },
@@ -250,6 +264,20 @@ const I18N = {
     acoustic_noisy: "Noisy",
     acousticUpdated: "Acoustic preset updated",
     acousticGate: "Gate",
+    dialogueCardTitle: "AI Dialogue",
+    dialogueEnable: "Enable AI Dialogue",
+    dialogueBaseUrl: "Base URL",
+    dialogueModel: "Model",
+    dialogueApiKey: "API Key",
+    dialogueKeyPlaceholder: "sk-...",
+    dialogueKeySaved: "Saved; leave blank to keep",
+    dialogueClearKey: "Clear saved API key",
+    dialogueSystemPrompt: "System Prompt",
+    save: "Save",
+    dialogueModeActionOnly: "Action Only",
+    dialogueModeChatOn: "Action + AI Chat",
+    routeAction: "Action",
+    routeChat: "AI Chat",
     toggleTheme: "Toggle light/dark theme",
     toggleLang: "Switch language (中 / EN)",
   },
@@ -288,6 +316,8 @@ const state = {
   wakeDirty: false,
   loadedWakePhrases: [],
   loadedVoiceSettings: null,
+  dialogueEnabled: false,
+  lastRouteKind: null,
   lastSpeakerId: "",
   audioDevices: { inputs: [], outputs: [] },
   ws: null,
@@ -422,6 +452,8 @@ function applyLang(lang, persist = true) {
   if (state.caps) renderCapabilities(state.caps);
   renderAsrLanguage(state.asrLanguage);
   if (state.acousticData) renderAcousticProfile(state.acousticData);
+  renderDialogueModeBadge(state.dialogueEnabled);
+  renderRouteSourceBadge(state.lastRouteKind);
   renderTimeline();
   if ($("captionUser")?.classList.contains("placeholder")) {
     $("captionUser").textContent = t("waitingSpeech");
@@ -721,6 +753,7 @@ function renderCapabilities(caps) {
   renderRecognitionStatus(caps);
   renderAsrLanguage(caps.asr_language || state.asrLanguage);
   if (caps.acoustic_profile) renderAcousticProfile(caps.acoustic_profile);
+  renderDialogueModeBadge(Boolean(caps.dialogue?.enabled));
   renderEngineStatus();
 }
 
@@ -1357,6 +1390,60 @@ async function loadLlmConfig() {
   }
 }
 
+function renderDialogueModeBadge(enabled) {
+  state.dialogueEnabled = Boolean(enabled);
+  if (state.caps) {
+    state.caps.dialogue = { ...(state.caps.dialogue || {}), enabled: state.dialogueEnabled };
+  }
+  const badge = $("stageDialogueModeBadge");
+  if (!badge) return;
+  badge.classList.toggle("mode-chat-on", state.dialogueEnabled);
+  badge.classList.toggle("mode-action-only", !state.dialogueEnabled);
+  badge.textContent = state.dialogueEnabled ? t("dialogueModeChatOn") : t("dialogueModeActionOnly");
+}
+
+function renderRouteSourceBadge(routeKind) {
+  state.lastRouteKind = routeKind === "action" || routeKind === "chat" ? routeKind : null;
+  const badge = $("routeSourceBadge");
+  if (!badge) return;
+  if (!state.lastRouteKind) {
+    badge.classList.add("hidden");
+    badge.textContent = "";
+    return;
+  }
+  badge.classList.remove("hidden");
+  badge.classList.toggle("route-action", state.lastRouteKind === "action");
+  badge.classList.toggle("route-chat", state.lastRouteKind === "chat");
+  badge.textContent = state.lastRouteKind === "action" ? t("routeAction") : t("routeChat");
+}
+
+function applyDialogueConfigForm(data) {
+  if (!data) return;
+  renderDialogueModeBadge(Boolean(data.enabled));
+  if ($("dialogueEnabledToggle")) $("dialogueEnabledToggle").checked = Boolean(data.enabled);
+  if ($("dialogueBaseUrlInput")) $("dialogueBaseUrlInput").value = data.base_url || "";
+  if ($("dialogueModelInput")) $("dialogueModelInput").value = data.model || "";
+  if ($("dialogueSystemPromptInput")) $("dialogueSystemPromptInput").value = data.system_prompt || "";
+  if ($("dialogueApiKeyInput")) $("dialogueApiKeyInput").value = "";
+  if ($("dialogueClearKeyCheck")) $("dialogueClearKeyCheck").checked = false;
+  const hasKey = Boolean(data.has_api_key);
+  $("dialogueKeyHint")?.classList.toggle("hidden", !hasKey);
+  $("dialogueClearKeyWrap")?.classList.toggle("hidden", !hasKey);
+  const supported = data.supported !== false;
+  if ($("btnDialogueSave")) $("btnDialogueSave").disabled = !supported;
+  if ($("dialogueEnabledToggle")) $("dialogueEnabledToggle").disabled = !supported;
+}
+
+async function loadDialogueConfig() {
+  try {
+    const resp = await apiFetch("/api/dialogue/config", { cache: "no-store" });
+    if (!resp.ok) return;
+    applyDialogueConfigForm(await resp.json());
+  } catch {
+    // ignore
+  }
+}
+
 // ── WebSocket Stream ───────────────────────────────────────────────
 
 function emitWsEvent(eventName, data, msg) {
@@ -1431,6 +1518,10 @@ function handleWsMessage(msg) {
     if (state.assistantStream.trim()) pushTimeline("assistant", state.assistantStream);
   } else if (ev === "on_mode_change" && data?.mode) {
     state.currentMode = data.mode;
+  } else if (ev === "on_dialogue_config_change" && data) {
+    applyDialogueConfigForm(data);
+  } else if (ev === "on_showroom_route" && data) {
+    renderRouteSourceBadge(data.route_kind);
     renderModeMenu();
   } else if (ev === "on_audio_output_change" && data) {
     if (state.caps?.audio) state.caps.audio.output = { ...state.caps.audio.output, ...data };
@@ -1947,6 +2038,54 @@ function bindEvents() {
     }
   });
 
+  // Hot-configurable AI Dialogue controls
+  $("btnDialogueTest")?.addEventListener("click", async () => {
+    const status = $("dialogueStatusText");
+    if (status) status.textContent = "…";
+    const resp = await apiFetch("/api/dialogue/test", {
+      method: "POST",
+      body: JSON.stringify({
+        base_url: ($("dialogueBaseUrlInput")?.value || "").trim(),
+        model: ($("dialogueModelInput")?.value || "").trim(),
+        api_key: ($("dialogueApiKeyInput")?.value || "").trim(),
+        clear_api_key: Boolean($("dialogueClearKeyCheck")?.checked),
+      }),
+    });
+    const data = await readJsonSafe(resp);
+    if (resp.ok && data?.ok) {
+      if (status) status.textContent = `OK (${data.http_status}) · ${data.latency_ms}ms`;
+      toast(t("validated"), "ok");
+    } else {
+      const msg = data?.error || `HTTP ${resp.status}`;
+      if (status) status.textContent = msg;
+      toast(msg, "error");
+    }
+  });
+  $("btnDialogueSave")?.addEventListener("click", async () => {
+    const status = $("dialogueStatusText");
+    const resp = await apiFetch("/api/dialogue/config", {
+      method: "PATCH",
+      body: JSON.stringify({
+        enabled: Boolean($("dialogueEnabledToggle")?.checked),
+        base_url: ($("dialogueBaseUrlInput")?.value || "").trim(),
+        model: ($("dialogueModelInput")?.value || "").trim(),
+        api_key: ($("dialogueApiKeyInput")?.value || "").trim(),
+        clear_api_key: Boolean($("dialogueClearKeyCheck")?.checked),
+        system_prompt: $("dialogueSystemPromptInput")?.value || "",
+      }),
+    });
+    const data = await readJsonSafe(resp);
+    if (resp.ok && data?.ok !== false) {
+      applyDialogueConfigForm(data);
+      if (status) status.textContent = t("saved");
+      toast(t("saved"), "ok");
+    } else {
+      const msg = data?.error || t("failed");
+      if (status) status.textContent = msg;
+      toast(msg, "error");
+    }
+  });
+
   // Device maintenance
   $("btnReconnect")?.addEventListener("click", () => postControl("/api/control/reconnect"));
   $("btnRestartMic")?.addEventListener("click", () => postControl("/api/control/restart_mic"));
@@ -1988,6 +2127,7 @@ async function boot() {
       loadAgentSettings(),
       loadTtsSettings(),
       loadLlmConfig(),
+      loadDialogueConfig(),
       loadAudioDevices(),
     ]);
     await loadExtensions(caps.extensions);

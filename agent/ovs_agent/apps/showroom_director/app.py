@@ -17,6 +17,7 @@ import json
 import logging
 import math
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,8 @@ from ovs_agent.app_base import _join_asr_segment_text
 from ovs_agent.app_mode import ModeManager
 from ovs_agent.apps.multi_mode.app import MultiModeApp
 from ovs_agent.audio.tapped_audio_io import TappedAudioIO
+from ovs_agent.llm.noop import NoopLLM
+from ovs_agent.llm.openai_compat import OpenAICompatBackend
 from ovs_agent.plugin import Plugin
 from ovs_agent.plugins.console_host import ConsoleExtensionSpec
 from ovs_agent.plugins.debug_dashboard import (
@@ -573,6 +576,78 @@ class ShowroomDirectorApp(MultiModeApp):
 
     # ── /api/showroom/* ─────────────────────────────────────────────
 
+    def apply_dialogue_runtime_config(
+        self,
+        *,
+        enabled: bool,
+        base_url: str = "",
+        model: str = "",
+        api_key: str = "",
+        system_prompt: str = "",
+    ) -> dict[str, Any]:
+        """Hot-switch between action-only (NoopLLM) and OpenAI-compatible chat without restart."""
+        clean_url = (base_url or "").strip().rstrip("/")
+        clean_model = (model or "").strip()
+        clean_key = (api_key or "").strip()
+        old_llm = getattr(self, "llm", None)
+
+        if enabled:
+            if not clean_url:
+                raise ValueError("base_url is required when dialogue is enabled")
+            new_llm: Any = OpenAICompatBackend(
+                base_url=clean_url,
+                api_key=clean_key or "EMPTY",
+                model=clean_model or "default",
+            )
+            self.config.llm_backend = "openai"
+            self.config.llm_base_url = clean_url
+            self.config.llm_model = clean_model
+            self.config.llm_api_key = clean_key
+            self.config.system_prompt = system_prompt
+            self.config.llm_availability_enabled = False
+            next_sr_cfg = replace(self.showroom_config, dialogue_enabled=True)
+        else:
+            new_llm = NoopLLM()
+            self.config.llm_backend = "noop"
+            self.config.llm_base_url = clean_url
+            self.config.llm_model = clean_model
+            self.config.llm_api_key = clean_key
+            self.config.system_prompt = system_prompt
+            self.config.llm_availability_enabled = False
+            next_sr_cfg = replace(self.showroom_config, dialogue_enabled=False)
+
+        self.showroom_config = next_sr_cfg
+        self.showroom_mode.config = next_sr_cfg
+        self.showroom_service.config = next_sr_cfg
+        self.llm = new_llm
+        self._close_llm_best_effort(old_llm)
+        return {
+            "enabled": bool(next_sr_cfg.dialogue_enabled),
+            "backend": self.config.llm_backend,
+            "base_url": self.config.llm_base_url,
+            "model": self.config.llm_model,
+            "has_api_key": bool(self.config.llm_api_key),
+        }
+
+    def _close_llm_best_effort(self, llm: Any) -> None:
+        if llm is None:
+            return
+        aclose = getattr(llm, "aclose", None)
+        if callable(aclose):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                loop.create_task(aclose())
+                return
+        close_fn = getattr(llm, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                logger.debug("old llm close() failed", exc_info=True)
+
     def _build_showroom_status_payload(self) -> dict[str, Any]:
         state_obj = getattr(self, "_state", None)
         conv_state = getattr(state_obj, "value", str(state_obj)) if state_obj is not None else "idle"
@@ -583,6 +658,7 @@ class ShowroomDirectorApp(MultiModeApp):
         return {
             "ok": True,
             "conv_state": conv_state,
+            "dialogue_enabled": bool(self.showroom_config.dialogue_enabled),
             "paired": self.arm_client.is_paired,
             "base_url": self.arm_client.base_url,
             "has_token": self.arm_client.has_token,
@@ -591,6 +667,7 @@ class ShowroomDirectorApp(MultiModeApp):
             "catalog": catalog_status,
             "last_asr": self.showroom_service.last_asr,
             "last_route": self.showroom_service.last_route,
+            "last_route_kind": self.showroom_service.last_route_kind,
             "last_arm_result": self.showroom_service.last_arm_result,
         }
 
