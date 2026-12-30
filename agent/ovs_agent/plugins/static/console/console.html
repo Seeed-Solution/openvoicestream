@@ -58,6 +58,116 @@
   </header>
 
   <main class="workspace" id="workspace">
+    <!-- 1. Visual Signal Pipeline -->
+    <section class="card pipeline-card" id="signalPipeline" aria-label="Voice signal pipeline">
+      <div class="pipeline-top">
+        <div class="pipeline-heading">
+          <span data-i18n="pipelineTitle">实时信号链路拓扑</span>
+          <span id="pipelineSummaryBadge" class="sc-status-badge sc-status-disabled">
+            <span class="dot"></span>
+            <span id="pipelineSummaryText" data-i18n="connecting">连接中…</span>
+          </span>
+        </div>
+        <span class="pipeline-legend" data-i18n="pipelineLegend">拾音唤醒 → 识别分流 → 语音引擎/播报 → 输出与扩展，节点即状态与快捷控制</span>
+      </div>
+
+      <div class="pipeline-grid">
+        <div class="pipe-node" id="nodeEar">
+          <div class="pipe-node-head">
+            <span class="pipe-step"><span class="pipe-num">1</span><span data-i18n="nodeEar">拾音与唤醒</span></span>
+            <span id="earBadge" class="sc-status-badge sc-status-disabled"><span class="dot"></span><span id="earBadgeText">–</span></span>
+          </div>
+          <div class="pipe-meta">
+            <div class="pipe-device-name" id="pipeInDevice">–</div>
+            <div class="vu-row">
+              <span class="sc-mono" style="font-size:11px;color:var(--text-dim);" data-i18n="micLevel">电平</span>
+              <div class="vu-bars" id="pipeVuBars"></div>
+              <span class="sc-mono sc-tabular" id="pipeVuDb" style="font-size:11px;">–</span>
+            </div>
+            <div class="chip-row" id="pipeEarChips">
+              <span class="mini-chip hidden" id="pipeAcousticChip">–</span>
+              <span class="mini-chip hidden" id="pipeWakeCountChip">–</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="pipe-arrow" id="arrow12" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        </div>
+
+        <div class="pipe-node" id="nodeRouter">
+          <div class="pipe-node-head">
+            <span class="pipe-step"><span class="pipe-num">2</span><span data-i18n="nodeRouter">识别与意图分流</span></span>
+            <span id="pipeRouterBadge" class="sc-status-badge sc-status-normal"><span class="dot"></span><span id="pipeRouterLang">AUTO</span></span>
+          </div>
+          <div class="pipe-meta">
+            <div class="route-forks">
+              <div class="fork-box" id="forkAction">
+                <span class="fork-title" data-i18n="forkAction">A · 路由/扩展</span>
+                <span class="fork-sub" id="forkActionSub" data-i18n="forkActionSub">指令优先匹配</span>
+              </div>
+              <div class="fork-box" id="forkChat">
+                <span class="fork-title" data-i18n="forkChat">B · AI 对话</span>
+                <span class="fork-sub" id="forkChatSub" data-i18n="forkChatSubOff">已关闭</span>
+              </div>
+            </div>
+            <div class="chip-row">
+              <span class="mini-chip" id="pipeKwsChip">–</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="pipe-arrow" id="arrow23" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        </div>
+
+        <div class="pipe-node" id="nodeMouth">
+          <div class="pipe-node-head">
+            <span class="pipe-step"><span class="pipe-num">3</span><span data-i18n="nodeMouth">语音引擎与播报</span></span>
+            <span id="pipeRttBadge" class="sc-status-badge sc-status-disabled"><span class="dot"></span><span id="pipeRttBadgeText">–</span></span>
+          </div>
+          <div class="pipe-meta">
+            <div class="rtt-row">
+              <span class="rtt-val sc-tabular" id="pipeRttVal">–</span>
+              <span class="sc-mono" style="font-size:11px;color:var(--text-dim);" data-i18n="rttTarget">阈值 &lt;600ms</span>
+            </div>
+            <div class="rtt-meter">
+              <div class="rtt-fill" id="pipeRttFill"></div>
+            </div>
+            <div class="vol-inline">
+              <button type="button" id="btnMuteToggle" class="mute-btn" aria-pressed="false" title="静音" aria-label="静音">🔊</button>
+              <input type="range" id="volumeSlider" class="volume-slider" min="0" max="100" step="1" value="100" aria-label="扬声器音量" />
+              <span id="volumeValue" class="volume-value">100%</span>
+              <button type="button" id="btnTestTone" class="btn btn-sm" style="height:22px;padding:0 7px;font-size:11px;" data-i18n="testToneShort">试听</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="pipe-arrow" id="arrow34" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        </div>
+
+        <div class="pipe-node" id="nodeOut">
+          <div class="pipe-node-head">
+            <span class="pipe-step"><span class="pipe-num">4</span><span data-i18n="nodeOut">输出与扩展通道</span></span>
+            <span id="pipeOutBadge" class="sc-status-badge sc-status-disabled"><span class="dot"></span><span id="pipeOutBadgeText">–</span></span>
+          </div>
+          <div class="pipe-meta">
+            <div class="endpoint-pair">
+              <div class="endpoint-row">
+                <span class="endpoint-name"><strong data-i18n="epSpeaker">扬声器播报</strong> <span class="sc-mono muted" id="pipeOutDevice">–</span></span>
+                <span id="pipeSpeakerBadge" class="sc-status-badge sc-status-disabled" style="padding:0 6px;font-size:11px;">–</span>
+              </div>
+              <div class="endpoint-row hidden" id="pipeExtRow">
+                <span class="endpoint-name" id="pipeExtTitle">–</span>
+                <span id="pipeExtBadge" class="sc-status-badge sc-status-disabled" style="padding:0 6px;font-size:11px;">–</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section class="stage" aria-label="Voice Stage">
       <div class="card stage-card">
         <div class="stage-meta">
@@ -103,19 +213,38 @@
           <button type="button" id="btnSleep" class="btn hidden" data-i18n="sleep">休眠</button>
           <button type="button" id="btnPtt" class="btn btn-primary hidden" data-i18n="ptt">按住说话</button>
           <button type="button" id="btnAbort" class="btn btn-subtle" data-i18n="abort">中止播报</button>
-          <button type="button" id="btnToggleSim" class="btn btn-ghost" aria-expanded="false" aria-controls="simBar" data-i18n="textSim">文本输入</button>
+          <button type="button" id="btnToggleSim" class="btn btn-ghost" aria-expanded="false" aria-controls="simBar" data-i18n="textSim">调试注入</button>
         </div>
 
         <form id="simBar" class="sim-bar hidden" autocomplete="off">
-          <input type="text" id="simInput" class="input" data-i18n-placeholder="simPlaceholder" placeholder="输入文本直接发送到对话通道…" />
-          <button type="submit" id="btnSimSend" class="btn btn-primary" data-i18n="send">发送</button>
+          <div class="sim-tabs-row">
+            <div class="seg-tabs" role="tablist">
+              <button type="button" id="tabInjectAsr" class="active" role="tab" data-inject-mode="asr" data-i18n="injectAsrTab">注入识别文本</button>
+              <button type="button" id="tabInjectTts" role="tab" data-inject-mode="tts" data-i18n="injectTtsTab">仅扬声器试播 (直出 TTS)</button>
+            </div>
+            <span class="sc-mono muted" id="injectEndpointHint">POST /api/control/inject_user_text</span>
+          </div>
+          <div id="injectNotice" class="sim-notice" data-i18n="injectNoticeAsr">
+            跳过麦克风与语音识别，将文本作为识别结果交给路由，可能触发真实动作。
+          </div>
+          <div class="sim-input-row">
+            <input type="text" id="simInput" class="input" data-i18n-placeholder="simPlaceholderAsr" placeholder="输入要模拟的用户语音文本…" />
+            <button type="submit" id="btnSimSend" class="btn btn-primary" data-i18n="injectSend">模拟执行</button>
+          </div>
         </form>
       </div>
 
       <div class="card timeline-card">
         <div class="card-head">
           <h2 data-i18n="timeline">最近交互</h2>
-          <button type="button" id="btnClearTimeline" class="btn-link" data-i18n="clear">清空</button>
+          <div class="timeline-controls">
+            <div class="seg-tabs" id="tlFilterTabs">
+              <button type="button" class="active" data-tl-filter="all" data-i18n="filterAll">全部</button>
+              <button type="button" data-tl-filter="user" data-i18n="roleUser">识别</button>
+              <button type="button" data-tl-filter="assistant" data-i18n="roleAssistant">回复</button>
+            </div>
+            <button type="button" id="btnClearTimeline" class="btn-link" data-i18n="clear">清空</button>
+          </div>
         </div>
         <ul id="timeline" class="timeline-list">
           <li class="timeline-empty" data-i18n="noInteractions">暂无交互记录</li>
@@ -132,22 +261,33 @@
           <span id="selfCheckBadge" class="mini-badge">–</span>
         </div>
 
+        <div class="fsm-flow" id="fsmFlow" aria-label="Session state flow">
+          <div class="fsm-step" data-fsm="sleeping">
+            <span class="fsm-step-name" data-i18n="state_sleeping">休眠中</span>
+            <span class="fsm-step-hint" data-i18n="fsmHintSleep">待唤醒</span>
+          </div>
+          <div class="fsm-step" data-fsm="listening">
+            <span class="fsm-step-name" data-i18n="state_listening">倾听中</span>
+            <span class="fsm-step-hint" data-i18n="fsmHintListen">拾音识别</span>
+          </div>
+          <div class="fsm-step" data-fsm="thinking">
+            <span class="fsm-step-name" data-i18n="state_thinking">思考中</span>
+            <span class="fsm-step-hint" data-i18n="fsmHintThink">路由/推理</span>
+          </div>
+          <div class="fsm-step" data-fsm="speaking">
+            <span class="fsm-step-name" data-i18n="state_speaking">播报中</span>
+            <span class="fsm-step-hint" data-i18n="fsmHintSpeak">TTS 输出</span>
+          </div>
+        </div>
+
         <dl class="kv-list">
           <div class="kv-row">
             <dt data-i18n="inputAudio">输入声卡</dt>
-            <dd><span class="dot" id="scInDot"></span><span id="scInName">–</span></dd>
+            <dd><span class="dot" id="scInDot"></span><span id="scInName" class="ellipsis">–</span></dd>
           </div>
           <div class="kv-row">
             <dt data-i18n="outputAudio">输出声卡</dt>
             <dd><span class="dot" id="scOutDot"></span><span id="scOutName" class="ellipsis">–</span></dd>
-          </div>
-          <div class="kv-row kv-volume-row">
-            <dt data-i18n="speakerVolume">扬声器音量</dt>
-            <dd class="volume-control">
-              <button type="button" id="btnMuteToggle" class="mute-btn" aria-pressed="false" title="静音" aria-label="静音">🔊</button>
-              <input type="range" id="volumeSlider" class="volume-slider" min="0" max="100" step="1" value="100" aria-label="扬声器音量" />
-              <span id="volumeValue" class="volume-value">100%</span>
-            </dd>
           </div>
           <div class="kv-row">
             <dt data-i18n="kwsModel">唤醒底模</dt>
@@ -171,7 +311,6 @@
         </dl>
 
         <div class="card-actions">
-          <button type="button" id="btnTestTone" class="btn btn-sm" data-i18n="testTone">试听提示音</button>
           <button type="button" id="btnOpenDiag" class="btn btn-sm btn-ghost" data-i18n="openDiag">设备与诊断 →</button>
         </div>
       </section>
@@ -223,7 +362,7 @@
         <div class="field-group" id="ttsGroup">
           <label class="field-label" for="ttsSpeakerSelect" data-i18n="ttsVoice">TTS 音色</label>
           <select id="ttsSpeakerSelect" class="input">
-            <option value="">默认音色</option>
+            <option value="" data-i18n="defaultVoice">默认音色</option>
           </select>
           <span id="ttsSpeakerHint" class="field-hint muted"></span>
         </div>

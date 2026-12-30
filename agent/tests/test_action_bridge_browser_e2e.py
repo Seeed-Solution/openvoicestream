@@ -101,6 +101,7 @@ def _start_stack(tmp_path: Path):
         "triggers": [],
         "stops": [],
         "catalog_auth": [],
+        "run_status": "running",
     }
     stop_holder: dict[str, asyncio.Event] = {}
     loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
@@ -144,6 +145,14 @@ def _start_stack(tmp_path: Path):
                                 "start": "正在执行第二项。",
                             },
                         },
+                        *[
+                            {
+                                "key": f"preset_{n:02}",
+                                "invocation": {"phrases": [f"sequence number {n:02}"],
+                                               "objects": [], "start": "Ready"},
+                            }
+                            for n in range(15)
+                        ],
                         {
                             "key": "bad_short",
                             "invocation": {
@@ -172,7 +181,7 @@ def _start_stack(tmp_path: Path):
             if not _check_auth(req):
                 return web.json_response({"ok": False, "code": "UNAUTHORIZED"}, status=401)
             return web.json_response(
-                {"ok": True, "run_id": req.match_info["run_id"], "status": "succeeded"},
+                {"ok": True, "run_id": req.match_info["run_id"], "status": state["run_status"]},
                 status=200,
             )
 
@@ -392,7 +401,7 @@ def test_action_bridge_full_browser_e2e(
                 page.fill("#abServiceToken", _MOCK_ARM_TOKEN)
                 page.click('[data-testid="ab-btn-test"]')
                 page.wait_for_selector(".ab-feedback.is-ok", timeout=5000)
-                assert "4" in page.locator(".ab-feedback").inner_text()
+                assert "19" in page.locator(".ab-feedback").inner_text()
 
                 page.click('[data-testid="ab-btn-save"]')
                 page.wait_for_selector('[data-testid="ab-actions-grid"]', timeout=5000)
@@ -409,12 +418,43 @@ def test_action_bridge_full_browser_e2e(
                 assert page.locator("#abServiceToken").input_value() == ""
                 assert page.locator("#abClearToken").is_visible()
 
-                # Close drawer, verify top badge & 2-col cards (dance / lift / tap).
+                # Close drawer, verify top badge & scalable catalog rows (dance / lift / tap).
                 page.click("#btnDrawerClose")
                 badge_text = page.locator('[data-testid="ab-header-badge"]').inner_text()
-                assert "已连接" in badge_text and "3" in badge_text
+                assert "已连接" in badge_text and "18" in badge_text
+                page.wait_for_selector("#pipeExtRow:not(.hidden)", timeout=5000)
                 for action_key in ("dance", "lift", "tap"):
-                    assert page.locator(f'.ab-action-card[data-action-key="{action_key}"]').is_visible()
+                    loc = page.locator(f'.ab-action-card[data-action-key="{action_key}"]')
+                    assert loc.is_visible()
+                    assert loc.is_disabled()
+
+                # Search filter narrows visible rows and resets cleanly.
+                page.fill('[data-testid="ab-search-input"]', "lift")
+                assert page.locator('.ab-action-card[data-action-key="lift"]').is_visible()
+                assert page.locator('.ab-action-card[data-action-key="dance"]').count() == 0
+                page.fill('[data-testid="ab-search-input"]', "")
+                assert page.locator('.ab-action-card[data-action-key="dance"]').is_visible()
+
+                assert page.locator(".ab-action-card:disabled").count() == 18
+                page.locator('[data-action-key="dance"]').dispatch_event("click")
+                page.fill("#abSearchInput", "NUMBER 14")
+                assert page.locator(".ab-action-card").count() == 1
+                assert page.locator('[data-action-key="preset_14"]').is_disabled()
+                page.check("#abUnlockManual")
+                page.click("#btnLang")
+                assert page.input_value("#abSearchInput") == "NUMBER 14"
+                assert page.is_checked("#abUnlockManual")
+                assert page.locator('[data-action-key="preset_14"]').is_enabled()
+                assert "Connected" in page.inner_text("#pipeExtBadge")
+                page.focus("#abSearchInput")
+                page.evaluate("window.originalSearch = document.activeElement")
+                with page.expect_response("**/api/showroom/status", timeout=7000):
+                    pass
+                page.wait_for_function("document.activeElement === window.originalSearch")
+                assert page.is_checked("#abUnlockManual")
+                page.click("#btnLang")
+                page.uncheck("#abUnlockManual")
+                page.fill("#abSearchInput", "")
 
                 # 3. Exercise both entry points independently against a loopback catalog.
                 assert state["triggers"] == []
@@ -424,6 +464,8 @@ def test_action_bridge_full_browser_e2e(
                     assert state["voice_turn"]().result(timeout=5) == ["正在执行第一项。"]
                     expected = "lift"
                 else:
+                    page.check('[data-testid="ab-manual-unlock"]')
+                    assert page.locator('.ab-action-card[data-action-key="dance"]').is_enabled()
                     page.click('.ab-action-card[data-action-key="dance"]')
                     expected = "dance"
                 page.wait_for_function(
@@ -433,10 +475,19 @@ def test_action_bridge_full_browser_e2e(
                 assert [t["action"] for t in state["triggers"]] == [expected]
 
                 page.wait_for_selector("#routeSourceBadge.route-action", timeout=5000)
+                bar = page.locator('[data-testid="ab-exec-bar"]')
+                page.wait_for_selector(".ab-exec-bar.is-running")
+                assert expected in bar.inner_text()
                 assert page.evaluate("window.statusPeak") == 1
                 page.reload(wait_until="networkidle")
                 page.wait_for_selector("#routeSourceBadge.route-action", timeout=5000)
                 assert len(state["triggers"]) == 1
+                page.wait_for_selector(".ab-exec-bar.is-running")
+                assert not page.is_checked("#abUnlockManual")
+                if input_path == "voice":
+                    state["run_status"] = "completed"
+                    page.wait_for_selector(".ab-exec-bar:not(.is-running)", timeout=7000)
+                    assert "空闲" in bar.inner_text()
 
                 # 4. Click red stop button -> mock receives POST /api/actions/stop.
                 with page.expect_response(
@@ -449,6 +500,7 @@ def test_action_bridge_full_browser_e2e(
                     "() => (document.getElementById('outcomeTag')?.textContent || '').includes('停止')",
                     timeout=5000,
                 )
+                assert "空闲" in bar.inner_text()
                 assert state["stops"] == [{"path": "/api/actions/stop"}]
 
                 # 5. Toggle dark theme & EN language -> verify both apply with zero errors.

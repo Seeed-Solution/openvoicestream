@@ -145,9 +145,11 @@ async def test_console_broken_extension_isolation(unused_tcp_port, tmp_path: Pat
                 # Extension degraded notice is visible, zero uncaught pageerror.
                 degraded_text = await page.inner_text("#slotSidePanel")
                 assert "boom" in degraded_text
+                assert await page.is_visible("#pipeExtBadge.sc-status-danger")
 
                 # Core voice stage and settings drawer remain 100% interactive.
                 await page.click("#btnToggleSim")
+                await page.click("#tabInjectTts")
                 await page.fill("#simInput", "hello")
                 await page.click("#btnSimSend")
                 await page.wait_for_timeout(120)
@@ -412,6 +414,160 @@ async def test_console_wake_phrase_tag_chips_crud(unused_tcp_port, tmp_path: Pat
 
                 assert page_errors == []
                 assert console_errors == []
+            finally:
+                await browser.close()
+    finally:
+        await plugin.stop()
+
+
+@pytest.mark.asyncio
+async def test_console_signal_pipeline_fsm_and_inject_modes(unused_tcp_port):
+    pw = pytest.importorskip("playwright.async_api", reason="playwright not installed")
+
+    app = _mk_app(unused_tcp_port, with_kws=False)
+    app._dispatch_one = AsyncMock()
+    app.slv._ws = object()
+    modes = [{"name": name, "display_name": name, "icon": "*", "current": name == "one"}
+             for name in ("one", "two")]
+    app.modes = SimpleNamespace(
+        list_all=lambda: modes, current_name="one",
+        get=lambda name: SimpleNamespace(name=name, display_name=name, icon="*", system_prompt=name),
+    )
+    plugin = DebugDashboardPlugin(app)
+    assert plugin.setup() is True
+    await plugin.start()
+    try:
+        async with pw.async_playwright() as p:
+            browser = await async_launch_chromium(p)
+            try:
+                page, page_errors, console_errors = await _open_console_page(
+                    browser, f"http://127.0.0.1:{unused_tcp_port}/console?lang=en"
+                )
+                assert await page.evaluate("document.documentElement.lang") == "en"
+                assert await page.locator("#signalPipeline").is_visible()
+                assert await page.locator("#pipeExtRow").is_hidden()
+
+                # FSM & RTT 4-state thresholds via WS events
+                await plugin._broadcast("stats", {"slv_ws_state": "open"})
+                await plugin._broadcast("on_state_change", {"state": "idle"})
+                await page.wait_for_selector('#fsmFlow .is-current .fsm-step-name:has-text("Idle")')
+                await plugin._broadcast("on_mic_rms", {"rms": 0.1})
+                await page.wait_for_selector('#pipeVuDb:has-text("-20 dBFS")')
+                await plugin._broadcast("latency", {"kind": "ttft", "ms": 1234})
+                await plugin._broadcast("on_state_change", {"state": "listening"})
+                await page.wait_for_selector('#fsmFlow .fsm-step[data-fsm="listening"].is-current')
+                await page.wait_for_selector("#nodeEar.is-active")
+                assert "1234" not in await page.inner_text("#pipeRttVal")
+
+                await plugin._broadcast("latency", {"kind": "rtt", "ms": 920})
+                await page.wait_for_selector("#pipeRttBadge.sc-status-warning")
+                await plugin._broadcast("latency", {"kind": "rtt", "ms": 1450})
+                await page.wait_for_selector("#pipeRttBadge.sc-status-danger")
+
+                await plugin.on_slv_reconnect({"count": 2})
+                await plugin.on_mode_change({"name": "two", "prev": "one", "display_name": "two", "icon": "*"})
+                await page.wait_for_selector('#modeLabel:has-text("two")')
+                assert await page.text_content("#diagReconnects") == "2"
+                assert "1450" not in await page.inner_text("#pipeRttVal")
+                await page.wait_for_function("document.querySelector('#systemPromptInput').value === 'two'")
+
+                # Dev Inject defaults to ASR injection when server_loop is False
+                await page.click("#btnToggleSim")
+                assert "inject_user_text" in await page.inner_text("#injectEndpointHint")
+                await page.fill("#simInput", "simulate phrase")
+                app._llm_turn_task = SimpleNamespace(done=lambda: False)
+                await page.click("#btnSimSend")
+                await page.wait_for_selector('.toast.error:has-text("HTTP 409")')
+                assert "previous turn" in await page.inner_text(".toast.error")
+                assert await page.input_value("#simInput") == "simulate phrase"
+                app._dispatch_one.assert_not_called()
+                app._llm_turn_task = None
+                await page.route(
+                    "**/api/control/inject_user_text",
+                    lambda route: route.continue_(post_data=json.dumps({"text": ""})),
+                    times=1,
+                )
+                await page.click("#btnSimSend")
+                await page.wait_for_selector('.toast.error:has-text("HTTP 422 · missing text")')
+                assert await page.input_value("#simInput") == "simulate phrase"
+                async with page.expect_response("**/api/control/inject_user_text") as sent:
+                    await page.click("#btnSimSend")
+                response = await sent.value
+                assert response.request.method == "POST"
+                assert response.request.post_data_json == {"text": "simulate phrase"}
+                assert await response.json() == {
+                    "ok": True, "status": "dispatched", "text": "simulate phrase"
+                }
+                await page.wait_for_function("document.querySelector('#simInput').value === ''")
+                app._dispatch_one.assert_awaited_once()
+                await plugin._broadcast("on_user_utterance", "sample")
+                await plugin._broadcast("on_assistant_token", "answer")
+                await plugin._broadcast("on_assistant_done", None)
+                await page.wait_for_selector("#timeline .timeline-item:nth-child(2)")
+                await page.click('[data-tl-filter="user"]')
+                assert await page.locator(".timeline-text").all_inner_texts() == ["sample"]
+                await page.click('[data-tl-filter="assistant"]')
+                assert await page.locator(".timeline-text").all_inner_texts() == ["answer"]
+
+                # Switching to TTS-only hits /api/control/send_text
+                await page.click("#tabInjectTts")
+                assert "send_text" in await page.inner_text("#injectEndpointHint")
+                await page.fill("#simInput", "tts direct")
+                await page.click("#btnSimSend")
+                await page.wait_for_timeout(120)
+                app.slv.send_text.assert_awaited_with("tts direct")
+
+                # Zero robot-specific leakage on generic console
+                body_text = await page.inner_text("body")
+                assert "Reachy" not in body_text
+                assert "机械臂" not in body_text
+
+                assert page_errors == []
+                # Chromium also logs the two intentional HTTP failures.
+                assert all("409" in msg or "422" in msg for msg in console_errors)
+            finally:
+                await browser.close()
+    finally:
+        await plugin.stop()
+
+
+@pytest.mark.asyncio
+async def test_console_server_loop_only_allows_tts(unused_tcp_port):
+    pw = pytest.importorskip("playwright.async_api")
+    app = _mk_app(unused_tcp_port)
+    app.config.server_loop = False
+    app.config.server_loop_enabled = lambda: True
+    app._dispatch_one = AsyncMock()
+    plugin = DebugDashboardPlugin(app)
+    assert plugin.setup()
+    await plugin.start()
+    try:
+        async with pw.async_playwright() as p:
+            browser = await async_launch_chromium(p)
+            try:
+                page, errors, console_errors = await _open_console_page(
+                    browser, f"http://127.0.0.1:{unused_tcp_port}/console?lang=zh"
+                )
+                caps = await page.request.get(
+                    f"http://127.0.0.1:{unused_tcp_port}/api/console/capabilities"
+                )
+                assert (await caps.json())["server_loop"] is True
+                await page.click("#btnToggleSim")
+                assert "server_loop" in await page.inner_text("#injectNotice")
+                await page.click("#btnLang")
+                assert "Server-loop" in await page.inner_text("#injectNotice")
+                assert await page.is_disabled("#tabInjectAsr")
+                await page.dispatch_event("#tabInjectAsr", "click")
+                assert await page.is_visible("#tabInjectTts.active")
+                assert await page.inner_text("#injectEndpointHint") == "POST /api/control/send_text"
+                await page.fill("#simInput", "speaker only")
+                async with page.expect_response("**/api/control/send_text") as sent:
+                    await page.press("#simInput", "Enter")
+                assert (await sent.value).request.post_data_json == {"text": "speaker only"}
+                app.slv.send_text.assert_awaited_once_with("speaker only")
+                app.slv.flush_tts.assert_awaited_once()
+                app._dispatch_one.assert_not_called()
+                assert errors == console_errors == []
             finally:
                 await browser.close()
     finally:

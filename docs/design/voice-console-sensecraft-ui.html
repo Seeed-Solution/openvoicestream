@@ -1,0 +1,2658 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Seeed Local Voice — SenseCraft UI/UX Prototype</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%238FC31F'/%3E%3Cpath d='M5 12h0M8.5 8v8M12 5v14M15.5 8v8M19 12h0' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <style>
+    /* ======================================================================
+       Source of truth: @suharvest/ui-kit@0.2.1 (dist/tokens.css)
+       Strategy c: Vanilla HTML/CSS/JS generic console aligned to SenseCraft
+       ====================================================================== */
+    :root {
+      --sc-color-primary: #8FC31F;
+      --sc-color-primary-hover: #6F9C14;
+      --sc-color-primary-active: #547714;
+      --sc-color-primary-dark: #547714;
+      --sc-color-primary-dark-hover: #455E16;
+      --sc-color-primary-dark-active: #3A5017;
+      --sc-color-active-bg: #ECF4D9;
+      --sc-color-hover-bg: #F9FDE8;
+      --sc-color-success: #52c41a;
+      --sc-color-warning: #E37318;
+      --sc-color-error: #ff4d4f;
+      --sc-color-info: #1890ff;
+      --sc-color-bg-container: #ffffff;
+      --sc-color-bg-layout: #F8FAFC;
+      --sc-color-border: #E5E7EB;
+      --sc-color-text: #171717;
+      --sc-color-text-secondary: #52525B;
+      --sc-color-text-tertiary: #9CA3AF;
+      --sc-status-normal-bg: #effce8;
+      --sc-status-normal-fg: #357f11;
+      --sc-status-warning-bg: #fef7ec;
+      --sc-status-warning-fg: #aa3913;
+      --sc-status-danger-bg: #fff1f0;
+      --sc-status-danger-fg: #c30404;
+      --sc-status-disabled-bg: #f5f5f5;
+      --sc-status-disabled-fg: #52525b;
+      --sc-radius-none: 0px;
+      --sc-radius-sm: 4px;
+      --sc-radius-base: 6px;
+      --sc-radius-md: 8px;
+      --sc-radius-lg: 12px;
+      --sc-radius-full: 9999px;
+      --sc-z-dropdown: 100;
+      --sc-z-sticky: 200;
+      --sc-z-modal: 1000;
+      --sc-z-tooltip: 1100;
+      --sc-layout-sider-width: 256px;
+      --sc-layout-sider-collapsed-width: 80px;
+      --sc-layout-header-height: 64px;
+      --sc-layout-content-padding: 24px;
+      --sc-modal-width-small: 480px;
+      --sc-modal-width-default: 720px;
+      --sc-modal-width-large: 960px;
+      --sc-font-sans: 'Montserrat Variable', Montserrat, 'Inter Variable', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+
+      /* Derived semantic aliases (mapped strictly to --sc-* base palette) */
+      --sc-shadow-card: 0 1px 2px rgba(23, 23, 23, 0.04);
+      --sc-shadow-drawer: -12px 0 36px rgba(23, 23, 23, 0.12);
+      --sc-color-info-bg: #eff6ff;
+      --sc-color-info-border: #bfdbfe;
+      --sc-color-border-subtle: #F1F5F9;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--sc-color-bg-layout);
+      color: var(--sc-color-text);
+      font-family: var(--sc-font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, select, textarea { font: inherit; color: inherit; }
+
+    .hidden { display: none !important; }
+
+    /* Kit utility classes */
+    .sc-status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 8px;
+      border-radius: var(--sc-radius-base);
+      font-size: 12px;
+      font-weight: 600;
+      line-height: 20px;
+      white-space: nowrap;
+    }
+    .sc-status-badge .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: var(--sc-radius-full);
+      background: currentColor;
+      flex-shrink: 0;
+    }
+    .sc-status-badge.sc-status-normal { background: var(--sc-status-normal-bg); color: var(--sc-status-normal-fg); }
+    .sc-status-badge.sc-status-warning { background: var(--sc-status-warning-bg); color: var(--sc-status-warning-fg); }
+    .sc-status-badge.sc-status-danger { background: var(--sc-status-danger-bg); color: var(--sc-status-danger-fg); }
+    .sc-status-badge.sc-status-disabled { background: var(--sc-status-disabled-bg); color: var(--sc-status-disabled-fg); }
+
+    .sc-tabular { font-variant-numeric: tabular-nums; }
+    .sc-mono {
+      font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* ======================================================================
+       Header Shell (aligned to --sc-layout-header-height)
+       ====================================================================== */
+    .app-header {
+      position: sticky;
+      top: 0;
+      z-index: var(--sc-z-sticky);
+      min-height: var(--sc-layout-header-height);
+      background: var(--sc-color-bg-container);
+      border-bottom: 1px solid var(--sc-color-border);
+      padding: 10px var(--sc-layout-content-padding);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .header-left, .header-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding-right: 10px;
+      border-right: 1px solid var(--sc-color-border);
+    }
+
+    .brand-mark {
+      width: 36px;
+      height: 36px;
+      border-radius: var(--sc-radius-md);
+      background: var(--sc-color-primary);
+      color: var(--sc-color-bg-container);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      line-height: 1.2;
+    }
+
+    .brand-sub {
+      font-size: 11.5px;
+      color: var(--sc-color-text-tertiary);
+      line-height: 1.2;
+    }
+
+    .fsm-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 12px;
+      border-radius: var(--sc-radius-full);
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--sc-color-border);
+      background: var(--sc-color-bg-layout);
+      color: var(--sc-color-text-secondary);
+    }
+    .fsm-pill .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: var(--sc-radius-full);
+      background: currentColor;
+    }
+    .fsm-pill[data-state="listening"] {
+      background: var(--sc-color-info-bg);
+      border-color: var(--sc-color-info-border);
+      color: var(--sc-color-info);
+    }
+    .fsm-pill[data-state="thinking"] {
+      background: var(--sc-status-warning-bg);
+      border-color: #fed7aa;
+      color: var(--sc-status-warning-fg);
+    }
+    .fsm-pill[data-state="speaking"],
+    .fsm-pill[data-state="action"] {
+      background: var(--sc-status-normal-bg);
+      border-color: #bbf7d0;
+      color: var(--sc-status-normal-fg);
+    }
+    .fsm-pill[data-state="listening"] .dot,
+    .fsm-pill[data-state="speaking"] .dot,
+    .fsm-pill[data-state="action"] .dot {
+      animation: pulse-ring 1.5s ease-out infinite;
+    }
+
+    @keyframes pulse-ring {
+      0% { box-shadow: 0 0 0 0 currentColor; }
+      70% { box-shadow: 0 0 0 6px transparent; }
+      100% { box-shadow: 0 0 0 0 transparent; }
+    }
+
+    .mode-switch {
+      display: inline-flex;
+      background: var(--sc-color-bg-layout);
+      border: 1px solid var(--sc-color-border);
+      border-radius: var(--sc-radius-md);
+      padding: 2px;
+      gap: 2px;
+    }
+    .mode-switch button {
+      border: 0;
+      background: transparent;
+      padding: 4px 10px;
+      border-radius: var(--sc-radius-base);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--sc-color-text-secondary);
+      cursor: pointer;
+      transition: all 140ms ease;
+    }
+    .mode-switch button.active {
+      background: var(--sc-color-bg-container);
+      color: var(--sc-color-primary-dark);
+      box-shadow: 0 1px 2px rgba(23, 23, 23, 0.06);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 34px;
+      padding: 0 12px;
+      border-radius: var(--sc-radius-base);
+      border: 1px solid var(--sc-color-border);
+      background: var(--sc-color-bg-container);
+      color: var(--sc-color-text);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) {
+      background: var(--sc-color-hover-bg);
+      border-color: var(--sc-color-primary);
+    }
+    .btn:disabled { opacity: 0.48; cursor: not-allowed; }
+    .btn-sm { height: 28px; padding: 0 10px; font-size: 12px; }
+    .btn-primary {
+      background: var(--sc-color-primary);
+      border-color: var(--sc-color-primary);
+      color: var(--sc-color-bg-container);
+      font-weight: 600;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--sc-color-primary-hover);
+      border-color: var(--sc-color-primary-hover);
+    }
+    .btn-danger {
+      background: var(--sc-status-danger-bg);
+      border-color: #fecaca;
+      color: var(--sc-status-danger-fg);
+      font-weight: 600;
+    }
+    .btn-danger:hover:not(:disabled) {
+      background: #fee2e2;
+      border-color: var(--sc-color-error);
+    }
+    .btn-danger-solid {
+      background: var(--sc-status-danger-fg);
+      border-color: var(--sc-status-danger-fg);
+      color: var(--sc-color-bg-container);
+      font-weight: 700;
+    }
+    .btn-danger-solid:hover:not(:disabled) {
+      background: #991b1b;
+      border-color: #991b1b;
+    }
+
+    .header-chip-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 8px;
+      border-radius: var(--sc-radius-base);
+      border: 1px solid var(--sc-color-border);
+      background: var(--sc-color-bg-container);
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .header-chip-btn:hover { border-color: var(--sc-color-primary); background: var(--sc-color-hover-bg); }
+
+    /* ======================================================================
+       Prototype Scenario Bar (UI/UX Review Controls)
+       ====================================================================== */
+    .demo-bar {
+      background: var(--sc-color-active-bg);
+      border-bottom: 1px solid #d9e8b6;
+      padding: 8px var(--sc-layout-content-padding);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 12px;
+    }
+    .demo-bar-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 700;
+      color: var(--sc-color-primary-dark);
+    }
+    .demo-pills {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .demo-pill {
+      border: 1px solid #c6dc94;
+      background: var(--sc-color-bg-container);
+      color: var(--sc-color-text-secondary);
+      border-radius: var(--sc-radius-full);
+      padding: 3px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 120ms ease;
+    }
+    .demo-pill:hover { border-color: var(--sc-color-primary); color: var(--sc-color-primary-dark); }
+    .demo-pill.active {
+      background: var(--sc-color-primary-dark);
+      border-color: var(--sc-color-primary-dark);
+      color: var(--sc-color-bg-container);
+    }
+
+    /* ======================================================================
+       Main Layout
+       ====================================================================== */
+    .page-container {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 20px var(--sc-layout-content-padding) 36px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--sc-color-bg-container);
+      border: 1px solid var(--sc-color-border);
+      border-radius: var(--sc-radius-lg);
+      box-shadow: var(--sc-shadow-card);
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 14px 18px 10px;
+      border-bottom: 1px solid var(--sc-color-border-subtle);
+    }
+    .card-title-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .card-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--sc-color-text);
+    }
+    .card-sub {
+      font-size: 12px;
+      color: var(--sc-color-text-tertiary);
+    }
+
+    /* ======================================================================
+       Section 1: Generic Visual Signal Pipeline ("Let the layout do the explaining")
+       ====================================================================== */
+    .pipeline-card {
+      padding: 14px 18px 16px;
+    }
+    .pipeline-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+    .pipeline-heading {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--sc-color-text);
+    }
+    .pipeline-legend {
+      font-size: 12px;
+      color: var(--sc-color-text-secondary);
+    }
+
+    .pipeline-grid {
+      display: grid;
+      grid-template-columns: 1.15fr 28px 1.2fr 28px 1.05fr 28px 1.15fr;
+      align-items: stretch;
+      gap: 0;
+    }
+
+    .pipe-node {
+      background: var(--sc-color-bg-layout);
+      border: 1px solid var(--sc-color-border);
+      border-radius: var(--sc-radius-md);
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 8px;
+      transition: border-color 180ms ease, background 180ms ease, box-shadow 180ms ease;
+      min-width: 0;
+    }
+    .pipe-node.is-active {
+      background: var(--sc-color-hover-bg);
+      border-color: var(--sc-color-primary);
+      box-shadow: 0 0 0 2px rgba(143, 195, 31, 0.16);
+    }
+    .pipe-node.is-warn {
+      background: var(--sc-status-warning-bg);
+      border-color: #fdba74;
+    }
+    .pipe-node.is-danger {
+      background: var(--sc-status-danger-bg);
+      border-color: #fca5a5;
+    }
+
+    .pipe-node-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .pipe-step {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--sc-color-text);
+    }
+    .pipe-num {
+      width: 18px;
+      height: 18px;
+      border-radius: var(--sc-radius-full);
+      background: var(--sc-color-bg-container);
+      border: 1px solid var(--sc-color-border);
+      font-size: 11px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--sc-color-text-secondary);
+    }
+    .pipe-node.is-active .pipe-num {
+      background: var(--sc-color-primary);
+      border-color: var(--sc-color-primary);
+      color: var(--sc-color-bg-container);
+    }
+
+    .pipe-meta {
+      font-size: 12px;
+      color: var(--sc-color-text-secondary);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .pipe-device-name {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--sc-color-text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .chip-row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .mini-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 6px;
+      border-radius: var(--sc-radius-sm);
+      background: var(--sc-color-bg-container);
+      border: 1px solid var(--sc-color-border);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--sc-color-text-secondary);
+    }
+    .mini-chip.wake {
+      background: var(--sc-color-active-bg);
+      border-color: #c5df8a;
+      color: var(--sc-color-primary-dark);
+    }
+
+    /* VU Meter */
+    .vu-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .vu-bars {
+      flex: 1;
+      height: 10px;
+      display: grid;
+      grid-template-columns: repeat(12, 1fr);
+      gap: 2px;
+      align-items: center;
+    }
+    .vu-bar {
+      height: 100%;
+      border-radius: 2px;
+      background: var(--sc-color-border);
+      transition: background 120ms ease;
+    }
+    .vu-bar.lit { background: var(--sc-color-primary); }
+    .vu-bar.lit-high { background: var(--sc-color-warning); }
+
+    /* Fork visual inside Router Node */
+    .route-forks {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+    .fork-box {
+      background: var(--sc-color-bg-container);
+      border: 1px solid var(--sc-color-border);
+      border-radius: var(--sc-radius-sm);
+      padding: 5px 7px;
+      font-size: 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .fork-box.lit-action {
+      border-color: var(--sc-color-primary);
+      background: var(--sc-status-normal-bg);
+      color: var(--sc-status-normal-fg);
+    }
+    .fork-box.lit-chat {
+      border-color: var(--sc-color-info);
+      background: var(--sc-color-info-bg);
+      color: var(--sc-color-info);
+    }
+    .fork-box.is-off {
+      opacity: 0.55;
+      background: var(--sc-status-disabled-bg);
+    }
+    .fork-title { font-weight: 700; }
+    .fork-sub { font-size: 10.5px; color: var(--sc-color-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* Engine RTT visual meter */
+    .rtt-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .rtt-val { font-size: 17px; font-weight: 700; line-height: 1.1; }
+    .rtt-meter {
+      height: 6px;
+      border-radius: var(--sc-radius-full);
+      background: var(--sc-color-border);
+      overflow: hidden;
+      position: relative;
+    }
+    .rtt-fill {
+      height: 100%;
+      border-radius: var(--sc-radius-full);
+      transition: width 220ms ease, background 220ms ease;
+    }
+    .vol-inline {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--sc-color-bg-container);
+      border: 1px solid var(--sc-color-border);
+      border-radius: var(--sc-radius-sm);
+      padding: 3px 6px;
+    }
+    .vol-inline input[type="range"] {
+      flex: 1;
+      accent-color: var(--sc-color-primary);
+      height: 4px;
+      min-width: 48px;
+      cursor: pointer;
+    }
+
+    /* Generic output endpoints inside Node 4 */
+    .endpoint-pair {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .endpoint-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      background: var(--sc-color-bg-container);
+      border: 1px solid var(--sc-color-border);
+      border-radius: var(--sc-radius-sm);
+      padding: 4px 7px;
+      font-size: 11.5px;
+    }
+
+    /* Flow connectors */
+    .pipe-arrow {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--sc-color-text-tertiary);
+      position: relative;
+    }
+    .pipe-arrow svg { width: 20px; height: 20px; }
+    .pipe-arrow.is-flowing { color: var(--sc-color-primary-dark); }
+    .pipe-arrow.is-flowing svg { animation: arrow-nudge 1s ease-in-out infinite; }
+    @keyframes arrow-nudge {
+      0%, 100% { transform: translateX(-1px); opacity: 0.7; }
+      50% { transform: translateX(2px); opacity: 1; }
+    }
+
+    /* ======================================================================
+       Section 2: Two-Column Operational Workspace
+       ====================================================================== */
+    .workspace-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.55fr) minmax(350px, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+
+    .col-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+
+    /* Stage Card */
+    .stage-body {
+      padding: 16px 18px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .wave-stage {
+      background: var(--sc-color-bg-layout);
+      border: 1px solid var(--sc-color-border);
+      border-radius: var(--sc-radius-md);
+      padding: 10px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .wave-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: var(--sc-color-text-secondary);
+    }
+    #waveCanvas {
+      width: 100%;
+      height: 54px;
+      display: block;
+    }
+
+    /* Visual Conversation & Route Outcome */
+    .turn-flow {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .utterance-card {
+      border: 1px solid var(--sc-color-border);
+      border-radius: var(--sc-radius-md);
+      padding: 10px 14px;
+      background: var(--sc-color-bg-layout);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .utterance-card.reply {
+      background: var(--sc-color-bg-container);
+      border-left: 3px solid var(--sc-color-primary);
+    }
+    .utterance-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--sc-color-text-secondary);
+    }
+    .utterance-text {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--sc-color-text);
+      word-break: break-word;
+    }
+    .utterance-card.reply .utterance-text {
+      font-size: 14.5px;
+      font-weight: 500;
+    }
+
+    .route-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      border-radius: var(--sc-radius-md);
+      border: 1px solid #c6e18f;
+      background: var(--sc-color-active-bg);
+    }
+    .route-banner.is-chat {
+      border-color: var(--sc-color-info-border);
+      background: var(--sc-color-info-bg);
+    }
+    .route-banner.is-warn {
+      border-color: #fed7aa;
+      background: var(--sc-status-warning-bg);
+    }
+    .route-banner.is-idle {
+      border-color: var(--sc-color-border);
+      background: var(--sc-color-bg-layout);
+    }
+    .route-banner-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 13px;
+    }
+
+    /* Stage Operator Controls */
+    .stage-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding-top: 2px;
+    }
+    .action-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    /* Honest Testing / Debug Injection Drawer (replaces confusing inline speaker input) */
+    .dev-inject-panel {
+      border: 1px dashed var(--sc-color-border);
+      border-radius: var(--sc-radius-md);
+      background: var(--sc-color-bg-layout);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .inject-tabs {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .seg-tabs {
+      display: inline-flex;
+      background: var(--sc-color-bg-container);
+      border: 1px solid var(--sc-color-border);
+      border-radius: var(--sc-radius-base);
+      padding: 2px;
+      gap: 2px;
+    }
+    .seg-tabs button {
+      border: 0;
+      background: transparent;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: var(--sc-radius-sm);
+      color: var(--sc-color-text-secondary);
+      cursor: pointer;
+    }
+    .seg-tabs button.active {
+      background: var(--sc-color-active-bg);
+      color: var(--sc-color-primary-dark);
+    }
+    .inject-notice {
+      font-size: 12px;
+      padding: 7px 10px;
+      border-radius: var(--sc-radius-base);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .inject-notice.sim {
+      background: var(--sc-color-info-bg);
+      color: #1e40af;
+      border: 1px solid var(--sc-color-info-border);
+    }
+    .inject-notice.tts {
+      background: var(--sc-status-warning-bg);
+      color: var(--sc-status-warning-fg);
+      border: 1px solid #fed7aa;
+    }
+    .inject-form {
+      display: flex;
+      gap: 8px;
+    }
+    .input {
+      width: 100%;
+      height: 34px;
+      padding: 0 11px;
+      border-radius: var(--sc-radius-base);
+      border: 1px solid var(--sc-color-border);
+      background: var(--sc-color-bg-container);
+      font-size: 13px;
+      outline: none;
+      transition: border-color 140ms ease;
+    }
+    .input:focus { border-color: var(--sc-color-primary); }
+    .textarea {
+      height: auto;
+      padding: 8px 11px;
+      resize: vertical;
+    }
+
+    /* Timeline Card */
+    .timeline-body {
+      padding: 12px 18px 16px;
+    }
+    .timeline-filters {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .timeline-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 240px;
+      overflow-y: auto;
+    }
+    .timeline-item {
+      display: grid;
+      grid-template-columns: 68px 76px minmax(0, 1fr);
+      align-items: baseline;
+      gap: 10px;
+      padding: 7px 10px;
+      border-radius: var(--sc-radius-base);
+      background: var(--sc-color-bg-layout);
+      font-size: 13px;
+    }
+    .tl-time { color: var(--sc-color-text-tertiary); }
+    .tl-text { color: var(--sc-color-text); word-break: break-word; }
+
+    /* ======================================================================
+       Right Rail: Scalable Action Bridge + Generic State Machine & Hardware Card
+       ====================================================================== */
+    .ab-body {
+      padding: 14px 18px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .ab-safety-row {
+      display: flex;
+      gap: 8px;
+      align-items: stretch;
+    }
+    .ab-stop-main {
+      flex: 1;
+      height: 40px;
+      font-size: 13.5px;
+      border-radius: var(--sc-radius-md);
+    }
+    .ab-exec-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 11px;
+      border-radius: var(--sc-radius-md);
+      background: var(--sc-color-bg-layout);
+      border: 1px solid var(--sc-color-border);
+      font-size: 12px;
+    }
+    .ab-exec-bar.is-running {
+      background: var(--sc-status-normal-bg);
+      border-color: #bbf7d0;
+      color: var(--sc-status-normal-fg);
+    }
+    .ab-catalog-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .ab-search-wrap {
+      flex: 1;
+      position: relative;
+    }
+    .ab-search-input {
+      height: 30px;
+      font-size: 12px;
+      padding-left: 10px;
+    }
+    .ab-manual-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      color: var(--sc-color-text-secondary);
+      cursor: pointer;
+      white-space: nowrap;
+      user-select: none;
+    }
+    .ab-manual-toggle input { accent-color: var(--sc-color-warning); cursor: pointer; }
+
+    .ab-catalog-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 220px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+    .ab-action-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 10px;
+      border-radius: var(--sc-radius-base);
+      border: 1px solid var(--sc-color-border);
+      background: var(--sc-color-bg-container);
+      transition: border-color 120ms ease, background 120ms ease;
+    }
+    .ab-action-row.is-running {
+      border-color: var(--sc-color-primary);
+      background: var(--sc-color-hover-bg);
+    }
+    .ab-action-info {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .ab-action-name {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--sc-color-text);
+    }
+    .ab-action-phrases {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .phrase-chip {
+      font-size: 11px;
+      padding: 0 6px;
+      border-radius: var(--sc-radius-sm);
+      background: var(--sc-color-bg-layout);
+      color: var(--sc-color-text-secondary);
+      border: 1px solid var(--sc-color-border);
+    }
+    .ab-foot-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--sc-color-text-tertiary);
+      padding-top: 8px;
+      border-top: 1px solid var(--sc-color-border-subtle);
+    }
+
+    /* Generic Session State Machine + Hardware Card */
+    .fsm-card-body {
+      padding: 14px 18px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .fsm-flow {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+    }
+    .fsm-step {
+      border: 1px solid var(--sc-color-border);
+      background: var(--sc-color-bg-layout);
+      border-radius: var(--sc-radius-base);
+      padding: 7px 6px;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      transition: all 150ms ease;
+    }
+    .fsm-step-name {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--sc-color-text-secondary);
+    }
+    .fsm-step-hint {
+      font-size: 10.5px;
+      color: var(--sc-color-text-tertiary);
+    }
+    .fsm-step.is-current {
+      background: var(--sc-color-active-bg);
+      border-color: var(--sc-color-primary);
+    }
+    .fsm-step.is-current .fsm-step-name {
+      color: var(--sc-color-primary-dark);
+    }
+    .fsm-step.is-current .fsm-step-hint {
+      color: var(--sc-color-text-secondary);
+    }
+
+    .hw-summary {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      background: var(--sc-color-bg-layout);
+      border: 1px solid var(--sc-color-border);
+      border-radius: var(--sc-radius-md);
+      padding: 10px 12px;
+    }
+    .hw-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12px;
+    }
+    .hw-label {
+      color: var(--sc-color-text-secondary);
+      white-space: nowrap;
+    }
+    .hw-val {
+      color: var(--sc-color-text);
+      font-weight: 600;
+      text-align: right;
+      word-break: break-all;
+    }
+
+    /* ======================================================================
+       Settings Slide-Over Drawer
+       ====================================================================== */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(23, 23, 23, 0.34);
+      z-index: var(--sc-z-modal);
+    }
+    .drawer {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: min(500px, 100vw);
+      background: var(--sc-color-bg-container);
+      border-left: 1px solid var(--sc-color-border);
+      box-shadow: var(--sc-shadow-drawer);
+      z-index: calc(var(--sc-z-modal) + 1);
+      display: flex;
+      flex-direction: column;
+    }
+    .drawer-head {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--sc-color-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .drawer-head h2 { margin: 0; font-size: 16px; font-weight: 700; }
+    .drawer-tabs {
+      display: flex;
+      gap: 4px;
+      padding: 0 20px;
+      border-bottom: 1px solid var(--sc-color-border);
+      overflow-x: auto;
+    }
+    .drawer-tab {
+      border: 0;
+      background: transparent;
+      padding: 11px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--sc-color-text-secondary);
+      border-bottom: 2px solid transparent;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .drawer-tab.active {
+      color: var(--sc-color-primary-dark);
+      border-bottom-color: var(--sc-color-primary);
+    }
+    .drawer-body {
+      padding: 18px 20px 28px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .drawer-pane { display: none; flex-direction: column; gap: 14px; }
+    .drawer-pane.active { display: flex; }
+
+    .field-group { display: flex; flex-direction: column; gap: 6px; }
+    .field-label { font-size: 12.5px; font-weight: 600; color: var(--sc-color-text); }
+    .field-hint { font-size: 11.5px; color: var(--sc-color-text-tertiary); margin: 0; }
+    .seg-group-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+    }
+    .seg-btn {
+      height: 34px;
+      border-radius: var(--sc-radius-base);
+      border: 1px solid var(--sc-color-border);
+      background: var(--sc-color-bg-container);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--sc-color-text-secondary);
+      cursor: pointer;
+    }
+    .seg-btn.active {
+      border-color: var(--sc-color-primary);
+      background: var(--sc-color-active-bg);
+      color: var(--sc-color-primary-dark);
+    }
+
+    .tag-box {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 6px 8px;
+      border-radius: var(--sc-radius-base);
+      border: 1px solid var(--sc-color-border);
+      background: var(--sc-color-bg-container);
+    }
+    .wake-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: var(--sc-radius-full);
+      background: var(--sc-color-active-bg);
+      border: 1px solid #c5df8a;
+      color: var(--sc-color-primary-dark);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .wake-chip button {
+      border: 0;
+      background: transparent;
+      cursor: pointer;
+      color: inherit;
+      padding: 0 2px;
+      font-weight: 700;
+    }
+
+    .diag-card {
+      background: var(--sc-color-bg-layout);
+      border: 1px solid var(--sc-color-border);
+      border-radius: var(--sc-radius-md);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .diag-card h3 { margin: 0; font-size: 13px; font-weight: 700; }
+    .kv-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12.5px;
+    }
+    .kv-row span:first-child { color: var(--sc-color-text-secondary); }
+
+    .toast-stack {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      z-index: calc(var(--sc-z-tooltip) + 10);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .toast {
+      background: var(--sc-color-text);
+      color: var(--sc-color-bg-container);
+      padding: 9px 14px;
+      border-radius: var(--sc-radius-md);
+      font-size: 12.5px;
+      font-weight: 500;
+      box-shadow: 0 8px 24px rgba(23, 23, 23, 0.22);
+    }
+
+    /* Responsive */
+    @media (max-width: 1120px) {
+      .pipeline-grid {
+        grid-template-columns: 1fr;
+        gap: 8px;
+      }
+      .pipe-arrow {
+        transform: rotate(90deg);
+        height: 18px;
+      }
+      .workspace-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- ======================================================================
+       HEADER (100% Generic Voice Console + Extension Badge Slot)
+       ====================================================================== -->
+  <header class="app-header">
+    <div class="header-left">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <path d="M4 12v0M8 8v8M12 4v16M16 8v8M20 12v0" />
+          </svg>
+        </span>
+        <div>
+          <div class="brand-title">Seeed Local Voice</div>
+          <div class="brand-sub">Voice Console · SenseCraft UI</div>
+        </div>
+      </div>
+
+      <span id="fsmPill" class="fsm-pill" data-state="sleeping">
+        <span class="dot"></span>
+        <span id="fsmText">休眠中</span>
+      </span>
+
+      <div class="mode-switch" role="group" aria-label="Operating mode">
+        <button type="button" id="modeActionChat" class="active" data-i18n="modeActionChat">动作 + AI 对话</button>
+        <button type="button" id="modeActionOnly" data-i18n="modeActionOnly">纯动作模式</button>
+      </div>
+    </div>
+
+    <div class="header-right">
+      <!-- Extension slot: header_badge -->
+      <button type="button" class="header-chip-btn" id="hdrBridgeBtn">
+        <span id="hdrBridgeBadge" class="sc-status-badge sc-status-normal"><span class="dot"></span><span id="hdrBridgeText">外部动作服务 · 2 动作</span></span>
+      </button>
+
+      <button type="button" class="btn" id="btnLang">中 / EN</button>
+      <button type="button" class="btn" id="btnSettings">
+        <span aria-hidden="true">⚙</span>
+        <span data-i18n="settings">系统设置</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- ======================================================================
+       UI/UX PROTOTYPE SCENARIO SWITCHER (for reviewing states visually)
+       ====================================================================== -->
+  <div class="demo-bar">
+    <span class="demo-bar-label">
+      <span data-i18n="demoPreview">UI/UX 交互预览</span>
+      <span class="sc-status-badge sc-status-normal" style="font-weight:500;">@suharvest/ui-kit@0.2.1 tokens</span>
+    </span>
+    <div class="demo-pills" id="scenarioPills">
+      <button type="button" class="demo-pill active" data-scenario="sleep" data-i18n="scSleep">休眠待机</button>
+      <button type="button" class="demo-pill" data-scenario="listen" data-i18n="scListen">唤醒倾听</button>
+      <button type="button" class="demo-pill" data-scenario="action" data-i18n="scAction">语音命中动作 · dance</button>
+      <button type="button" class="demo-pill" data-scenario="chat" data-i18n="scChat">AI 对话回复</button>
+      <button type="button" class="demo-pill" data-scenario="many_actions" data-i18n="scMany">24 个动作扩展测试</button>
+      <button type="button" class="demo-pill" data-scenario="high_latency" data-i18n="scLatency">引擎高延迟告警</button>
+      <button type="button" class="demo-pill" data-scenario="bridge_offline" data-i18n="scOffline">外部动作服务离线</button>
+    </div>
+  </div>
+
+  <main class="page-container">
+    <!-- ====================================================================
+         1. VISUAL SIGNAL PIPELINE (100% Generic Audio -> Router -> Engine -> Out/Ext)
+         ==================================================================== -->
+    <section class="card pipeline-card" aria-label="Voice signal pipeline">
+      <div class="pipeline-top">
+        <div class="pipeline-heading">
+          <span data-i18n="pipelineTitle">实时信号链路拓扑</span>
+          <span id="pipelineSummaryBadge" class="sc-status-badge sc-status-normal"><span class="dot"></span><span id="pipelineSummaryText">全链路正常</span></span>
+        </div>
+        <span class="pipeline-legend" data-i18n="pipelineLegend">拾音唤醒 → 识别路由 → 语音引擎/播报 → 输出与外部扩展，节点即状态与快捷控制</span>
+      </div>
+
+      <div class="pipeline-grid">
+        <!-- Node 1: Audio In & Wake -->
+        <div class="pipe-node" id="nodeEar">
+          <div class="pipe-node-head">
+            <span class="pipe-step"><span class="pipe-num">1</span><span data-i18n="nodeEar">拾音与唤醒</span></span>
+            <span id="earBadge" class="sc-status-badge sc-status-normal"><span class="dot"></span><span id="earBadgeText">待唤醒</span></span>
+          </div>
+          <div class="pipe-meta">
+            <div class="pipe-device-name" title="USB Audio (hw:3,0)">USB Audio (hw:3,0)</div>
+            <div class="vu-row">
+              <span class="sc-mono" style="font-size:11px;color:var(--sc-color-text-tertiary);" data-i18n="micLevel">电平</span>
+              <div class="vu-bars" id="vuBars"></div>
+              <span class="sc-mono sc-tabular" id="vuDb" style="font-size:11px;">-42dB</span>
+            </div>
+            <div class="chip-row">
+              <span class="mini-chip wake">Hey Jarvis</span>
+              <span class="mini-chip wake">Hi Robot</span>
+              <span class="mini-chip" data-i18n="acousticNormal">标准展厅</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="pipe-arrow" id="arrow12" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        </div>
+
+        <!-- Node 2: ASR & Intent Router -->
+        <div class="pipe-node" id="nodeRouter">
+          <div class="pipe-node-head">
+            <span class="pipe-step"><span class="pipe-num">2</span><span data-i18n="nodeRouter">识别与意图分流</span></span>
+            <span id="routerBadge" class="sc-status-badge sc-status-normal"><span class="dot"></span><span>EN · ASR</span></span>
+          </div>
+          <div class="pipe-meta">
+            <div class="route-forks">
+              <div class="fork-box" id="forkAction">
+                <span class="fork-title" data-i18n="forkAction">A · 动作指令</span>
+                <span class="fork-sub" id="forkActionSub" data-i18n="forkActionSub">词典优先匹配</span>
+              </div>
+              <div class="fork-box" id="forkChat">
+                <span class="fork-title" data-i18n="forkChat">B · AI 对话</span>
+                <span class="fork-sub" id="forkChatSub">兜底语义问答</span>
+              </div>
+            </div>
+            <div class="chip-row">
+              <span class="mini-chip" data-i18n="kwsMultilingual">多语种 ASR 唤醒</span>
+              <span class="mini-chip" id="chipLangLock">English</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="pipe-arrow" id="arrow23" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        </div>
+
+        <!-- Node 3: Voice Engine & Speaker Out -->
+        <div class="pipe-node" id="nodeMouth">
+          <div class="pipe-node-head">
+            <span class="pipe-step"><span class="pipe-num">3</span><span data-i18n="nodeMouth">语音引擎与播报</span></span>
+            <span id="rttBadge" class="sc-status-badge sc-status-normal"><span class="dot"></span><span id="rttBadgeText">正常</span></span>
+          </div>
+          <div class="pipe-meta">
+            <div class="rtt-row">
+              <span class="rtt-val sc-tabular" id="rttVal">420 ms</span>
+              <span class="sc-mono" style="font-size:11px;color:var(--sc-color-text-tertiary);" data-i18n="rttTarget">阈值 &lt;600ms</span>
+            </div>
+            <div class="rtt-meter" title="Latency threshold indicator">
+              <div class="rtt-fill" id="rttFill" style="width:26%;background:var(--sc-color-primary);"></div>
+            </div>
+            <div class="vol-inline">
+              <button type="button" id="btnMute" style="border:0;background:transparent;cursor:pointer;padding:0;" title="Mute">🔊</button>
+              <input type="range" id="volRange" min="0" max="100" value="50" />
+              <span class="sc-mono sc-tabular" id="volText" style="font-size:11px;min-width:30px;text-align:right;">50%</span>
+              <button type="button" class="btn btn-sm" id="btnTestTone" style="height:22px;padding:0 7px;font-size:11px;" data-i18n="testTone">试听</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="pipe-arrow" id="arrow34" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        </div>
+
+        <!-- Node 4: Generic Output & Extension Channels -->
+        <div class="pipe-node" id="nodeBody">
+          <div class="pipe-node-head">
+            <span class="pipe-step"><span class="pipe-num">4</span><span data-i18n="nodeBody">输出与扩展通道</span></span>
+            <span id="bodyBadge" class="sc-status-badge sc-status-normal"><span class="dot"></span><span id="bodyBadgeText">双通道就绪</span></span>
+          </div>
+          <div class="pipe-meta">
+            <div class="endpoint-pair">
+              <div class="endpoint-row">
+                <span><strong data-i18n="epSpeaker">扬声器播报</strong> <span class="sc-mono" style="font-size:11px;color:var(--sc-color-text-tertiary);">hw:3,0</span></span>
+                <span id="epSpeakerTag" class="sc-status-badge sc-status-normal" style="padding:0 6px;font-size:11px;">就绪</span>
+              </div>
+              <div class="endpoint-row">
+                <span><strong data-i18n="epBridge">扩展 · 动作服务</strong> <span class="sc-mono" style="font-size:11px;color:var(--sc-color-text-tertiary);">:5000</span></span>
+                <span id="epBridgeTag" class="sc-status-badge sc-status-normal" style="padding:0 6px;font-size:11px;">5s 前同步</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         2. TWO-COLUMN OPERATIONAL WORKSPACE
+         ==================================================================== -->
+    <div class="workspace-grid">
+      <!-- LEFT COLUMN: Voice Stage + Timeline -->
+      <div class="col-stack">
+        <section class="card" aria-label="Voice Stage">
+          <div class="card-head">
+            <div class="card-title-group">
+              <h2 class="card-title" data-i18n="stageTitle">交互舞台与路由回显</h2>
+              <span class="card-sub" id="stageSubText" data-i18n="stageSubText">唤醒词监听中 · Say "Hey Jarvis"</span>
+            </div>
+            <button type="button" class="btn btn-sm" id="btnToggleDevInject" data-i18n="devInjectBtn">调试注入</button>
+          </div>
+
+          <div class="stage-body">
+            <!-- Waveform -->
+            <div class="wave-stage">
+              <div class="wave-head">
+                <span data-i18n="waveTitle">实时音频波形</span>
+                <span class="sc-mono" id="waveStatus">SLEEPING · 16kHz</span>
+              </div>
+              <canvas id="waveCanvas"></canvas>
+            </div>
+
+            <!-- ASR / Route / Reply -->
+            <div class="turn-flow">
+              <div class="utterance-card">
+                <div class="utterance-label">
+                  <span data-i18n="roleUser">语音识别 (ASR)</span>
+                  <span class="sc-mono sc-tabular" id="asrMeta">14:21:58 · EN</span>
+                </div>
+                <p class="utterance-text" id="captionUser">How are you?</p>
+              </div>
+
+              <div class="route-banner" id="routeBanner">
+                <div class="route-banner-left">
+                  <span id="routeTag" class="sc-status-badge sc-status-normal"><span class="dot"></span><span>动作已启动 · dance</span></span>
+                  <span id="routeDetail" style="color:var(--sc-color-text-secondary);">上次命中：How are you? → 已完成</span>
+                </div>
+                <span class="sc-mono" id="routeTiming" data-i18n="routeTiming" style="font-size:11.5px;color:var(--sc-color-text-secondary);">路由耗时 12ms</span>
+              </div>
+
+              <div class="utterance-card reply">
+                <div class="utterance-label">
+                  <span data-i18n="roleAssistant">系统播报 / 回复 (TTS)</span>
+                  <span class="sc-mono sc-tabular" id="replyMeta">14:22:09</span>
+                </div>
+                <p class="utterance-text" id="captionAssistant">I'm doing well, thank you! How can I help you today?</p>
+              </div>
+            </div>
+
+            <!-- Primary Operator Controls -->
+            <div class="stage-actions">
+              <div class="action-group">
+                <button type="button" class="btn btn-primary" id="btnWake" data-i18n="wake">手动唤醒</button>
+                <button type="button" class="btn" id="btnSleep" data-i18n="sleep">进入休眠</button>
+                <button type="button" class="btn btn-danger" id="btnAbort" data-i18n="abort">中止播报</button>
+              </div>
+              <span class="card-sub" id="autoSleepHint" data-i18n="autoSleepHint">无交互 20s 后自动休眠</span>
+            </div>
+
+            <!-- Separated & Honest Dev Test Panel (Addresses Annotation #1 without assuming robot protocol) -->
+            <div class="dev-inject-panel hidden" id="devInjectPanel">
+              <div class="inject-tabs">
+                <div class="seg-tabs" role="tablist">
+                  <button type="button" class="active" id="tabInjectAsr" data-inject-mode="asr" data-i18n="injectAsrTab">注入识别文本</button>
+                  <button type="button" id="tabInjectTts" data-inject-mode="tts" data-i18n="injectTtsTab">仅扬声器试播 (直出 TTS)</button>
+                </div>
+                <span class="sc-mono" id="injectEndpointHint" style="font-size:11px;color:var(--sc-color-text-tertiary);">POST /api/control/inject_user_text</span>
+              </div>
+
+              <div id="injectNotice" class="inject-notice sim">
+                <span>ℹ️</span>
+                <span id="injectNoticeText">跳过麦克风与语音识别，将文本作为识别结果交给路由，可能触发真实动作。</span>
+              </div>
+
+              <form class="inject-form" id="injectForm">
+                <input type="text" class="input" id="injectInput" data-i18n-placeholder="injectPhAsr" placeholder="输入要模拟的语音指令，如：How are you? 或 跳个舞…" />
+                <button type="submit" class="btn btn-primary" id="btnInjectSend" data-i18n="injectSend">模拟执行</button>
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <!-- Timeline -->
+        <section class="card" aria-label="Recent activity">
+          <div class="card-head">
+            <div class="card-title-group">
+              <h2 class="card-title" data-i18n="timeline">最近交互与事件流</h2>
+            </div>
+            <div class="timeline-filters">
+              <div class="seg-tabs" id="tlFilterTabs">
+                <button type="button" class="active" data-tl-filter="all" data-i18n="filterAll">全部</button>
+                <button type="button" data-tl-filter="action" data-i18n="filterAction">动作</button>
+                <button type="button" data-tl-filter="chat" data-i18n="filterChat">对话</button>
+              </div>
+              <button type="button" class="btn btn-sm" id="btnClearTl" data-i18n="clear">清空</button>
+            </div>
+          </div>
+          <div class="timeline-body">
+            <ul class="timeline-list" id="timelineList"></ul>
+          </div>
+        </section>
+      </div>
+
+      <!-- RIGHT RAIL: 100% Generic Extension Side Panel + Generic FSM/Hardware Summary -->
+      <div class="col-stack">
+        <!-- Extension Slot: side_panel (Action Bridge) -->
+        <section class="card" aria-label="Action Bridge">
+          <div class="card-head">
+            <div class="card-title-group">
+              <h2 class="card-title" data-i18n="abTitle">外部动作服务</h2>
+              <span id="abCountBadge" class="mini-chip sc-tabular">2 个动作</span>
+            </div>
+            <span id="abStatusBadge" class="sc-status-badge sc-status-normal"><span class="dot"></span><span id="abStatusText">已连接</span></span>
+          </div>
+
+          <div class="ab-body">
+            <!-- Always-visible Emergency Stop -->
+            <div class="ab-safety-row">
+              <button type="button" class="btn btn-danger-solid ab-stop-main" id="btnAbStop" data-i18n="abStopBtn">■ 停止动作 (急停)</button>
+            </div>
+
+            <!-- Live Execution Status -->
+            <div class="ab-exec-bar" id="abExecBar">
+              <span id="abExecState">当前状态：空闲待命（由语音指令自动触发）</span>
+              <span class="sc-mono sc-tabular" id="abExecElapsed">00:00</span>
+            </div>
+
+            <!-- Scalable Search & Manual Test Safety Lock -->
+            <div class="ab-catalog-controls">
+              <div class="ab-search-wrap">
+                <input type="search" class="input ab-search-input" id="abSearchInput" data-i18n-placeholder="abSearchPh" placeholder="筛选动作名或语音口令…" />
+              </div>
+              <label class="ab-manual-toggle">
+                <input type="checkbox" id="abUnlockManual" />
+                <span data-i18n="abManualLock">允许点按测试</span>
+              </label>
+            </div>
+
+            <!-- Compact Scrollable List (Scales cleanly from 2 to 50+ actions) -->
+            <div class="ab-catalog-list" id="abCatalogList"></div>
+
+            <div class="ab-foot-meta">
+              <span class="sc-mono" id="abTargetUrl">http://127.0.0.1:5000</span>
+              <span id="abSyncAge">同步正常 · 5s 前</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Generic Session State Flow & Audio Hardware Check -->
+        <section class="card" aria-label="Session state and audio hardware">
+          <div class="card-head">
+            <div class="card-title-group">
+              <h2 class="card-title" data-i18n="hwCardTitle">会话状态流转与音频硬件</h2>
+            </div>
+            <button type="button" class="btn btn-sm" id="btnOpenDiagFromCard" data-i18n="openDiag">设备与诊断 →</button>
+          </div>
+
+          <div class="fsm-card-body">
+            <!-- Visual 4-step FSM -->
+            <div class="fsm-flow" id="fsmFlow">
+              <div class="fsm-step is-current" data-fsm="sleeping">
+                <span class="fsm-step-name" data-i18n="fsmStepSleep">休眠</span>
+                <span class="fsm-step-hint" data-i18n="fsmHintSleep">等待唤醒词</span>
+              </div>
+              <div class="fsm-step" data-fsm="listening">
+                <span class="fsm-step-name" data-i18n="fsmStepListen">倾听</span>
+                <span class="fsm-step-hint" data-i18n="fsmHintListen">VAD 拾音</span>
+              </div>
+              <div class="fsm-step" data-fsm="thinking">
+                <span class="fsm-step-name" data-i18n="fsmStepThink">路由/思考</span>
+                <span class="fsm-step-hint" data-i18n="fsmHintThink">动作或 LLM</span>
+              </div>
+              <div class="fsm-step" data-fsm="speaking">
+                <span class="fsm-step-name" data-i18n="fsmStepSpeak">播报/执行</span>
+                <span class="fsm-step-hint" data-i18n="fsmHintSpeak">TTS / 扩展</span>
+              </div>
+            </div>
+
+            <!-- Full Non-Truncated Hardware Summary -->
+            <div class="hw-summary">
+              <div class="hw-row">
+                <span class="hw-label" data-i18n="inputAudio">输入声卡</span>
+                <span class="hw-val sc-mono">USB Audio (hw:3,0) · 16kHz</span>
+              </div>
+              <div class="hw-row">
+                <span class="hw-label" data-i18n="outputAudio">输出声卡</span>
+                <span class="hw-val sc-mono">USB Audio (hw:3,0) · 16kHz</span>
+              </div>
+              <div class="hw-row">
+                <span class="hw-label" data-i18n="kwsModel">唤醒底模</span>
+                <span class="hw-val" data-i18n="kwsMultilingual">多语种 ASR 唤醒</span>
+              </div>
+              <div class="hw-row">
+                <span class="hw-label" data-i18n="wsConn">引擎连接</span>
+                <span class="hw-val"><span class="sc-status-badge sc-status-normal" style="padding:0 6px;font-size:11px;" id="hwWsBadge">WebSocket 已连接</span></span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <!-- ======================================================================
+       SETTINGS DRAWER
+       ====================================================================== -->
+  <div id="drawerBackdrop" class="drawer-backdrop hidden"></div>
+  <aside id="settingsDrawer" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+    <div class="drawer-head">
+      <h2 id="drawerTitle" data-i18n="drawerTitle">控制台设置</h2>
+      <button type="button" class="btn btn-sm" id="btnDrawerClose" data-i18n="closeBtn">关闭 ×</button>
+    </div>
+
+    <nav class="drawer-tabs" role="tablist">
+      <button type="button" class="drawer-tab active" data-tab="voice" data-i18n="tabVoice">语音与唤醒</button>
+      <button type="button" class="drawer-tab" data-tab="dialogue" data-i18n="tabDialogue">AI 对话与提示词</button>
+      <button type="button" class="drawer-tab" data-tab="bridge">Action Bridge</button>
+      <button type="button" class="drawer-tab" data-tab="device" data-i18n="tabDevice">设备与诊断</button>
+    </nav>
+
+    <div class="drawer-body">
+      <!-- Tab 1: Voice & Wake -->
+      <section class="drawer-pane active" id="pane-voice">
+        <div class="field-group">
+          <span class="field-label" data-i18n="asrLanguage">语音识别语言 (即时生效)</span>
+          <div class="seg-group-3" id="asrLangBtns">
+            <button type="button" class="seg-btn" data-lang="auto">自动 (Auto)</button>
+            <button type="button" class="seg-btn" data-lang="zh">中文 (ZH)</button>
+            <button type="button" class="seg-btn active" data-lang="en">English (EN)</button>
+          </div>
+          <p class="field-hint">短英文口令推荐选 English，中文场景选 中文，避免短词跨语种误识。</p>
+        </div>
+
+        <div class="field-group">
+          <span class="field-label" data-i18n="acousticProfile">环境拾音档位</span>
+          <div class="seg-group-3" id="acousticBtns">
+            <button type="button" class="seg-btn" data-prof="quiet">安静室内</button>
+            <button type="button" class="seg-btn active" data-prof="normal">标准展厅</button>
+            <button type="button" class="seg-btn" data-prof="noisy">嘈杂展会</button>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="wakeModeSelect" data-i18n="interactionMode">交互方式</label>
+          <select id="wakeModeSelect" class="input">
+            <option value="wake_word">唤醒词 (Wake Word)</option>
+            <option value="always_on">常开监听 (Always On)</option>
+            <option value="push_to_talk">按住说话 (PTT)</option>
+          </select>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label">唤醒短语 (2/8)</label>
+          <div class="tag-box" id="wakeTags">
+            <span class="wake-chip">Hey Jarvis <button type="button" aria-label="Remove">×</button></span>
+            <span class="wake-chip">Hi Robot <button type="button" aria-label="Remove">×</button></span>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="wakeReplyInput">唤醒应答语</label>
+          <input type="text" id="wakeReplyInput" class="input" placeholder="例如：我在，请讲" />
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="sleepTimeoutInput">休眠超时（秒，0 表示不自动休眠）</label>
+          <input type="number" id="sleepTimeoutInput" class="input sc-tabular" value="20" min="0" />
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="ttsVoiceSelect">TTS 音色</label>
+          <div style="display:flex;gap:8px;">
+            <select id="ttsVoiceSelect" class="input">
+              <option>默认音色</option>
+              <option>活力女声 (zh_female)</option>
+              <option>Natural EN (en_alloy)</option>
+            </select>
+            <button type="button" class="btn" onclick="showToast('TTS 音色已应用')">应用</button>
+          </div>
+        </div>
+
+        <button type="button" class="btn btn-primary" onclick="showToast('语音与唤醒设置已保存')">保存语音设置</button>
+      </section>
+
+      <!-- Tab 2: AI Dialogue -->
+      <section class="drawer-pane" id="pane-dialogue">
+        <div class="diag-card">
+          <div class="kv-row">
+            <strong>AI 对话通道</strong>
+            <span class="sc-status-badge sc-status-normal"><span class="dot"></span><span>已启用</span></span>
+          </div>
+          <div class="field-group">
+            <label class="field-label">Base URL</label>
+            <input type="text" class="input sc-mono" value="http://127.0.0.1:3425/v1" />
+          </div>
+          <div class="field-group">
+            <label class="field-label">Model</label>
+            <input type="text" class="input sc-mono" value="qwen2.5-7b-instruct" />
+          </div>
+          <div class="field-group">
+            <label class="field-label">System Prompt</label>
+            <textarea class="input textarea" rows="3">你是本地语音助手，回答简短自然，优先配合已接入的外部动作执行。</textarea>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn btn-sm" onclick="showToast('LLM 连接正常 · 180ms')">测试连接</button>
+            <button type="button" class="btn btn-sm btn-primary" onclick="showToast('AI 对话配置已保存')">保存</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Action Bridge -->
+      <section class="drawer-pane" id="pane-bridge">
+        <div class="diag-card">
+          <h3>连接拓扑</h3>
+          <div class="kv-row sc-mono">
+            <span>本语音端 (:18000)</span>
+            <span style="color:var(--sc-color-primary-dark);font-weight:700;">── 主动连接 ──▶</span>
+            <span>外部动作服务 (:5000)</span>
+          </div>
+        </div>
+        <div class="field-group">
+          <label class="field-label">服务地址 (Service URL)</label>
+          <input type="url" class="input sc-mono" value="http://127.0.0.1:5000" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">外部接入码 (Token, 可选)</label>
+          <input type="password" class="input sc-mono" placeholder="已保存接入码，留空保持不变" />
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm" onclick="showToast('探测 /api/catalog 成功')">测试连接</button>
+          <button type="button" class="btn btn-sm btn-primary" onclick="showToast('Action Bridge 配对已保存')">保存配对</button>
+          <button type="button" class="btn btn-sm btn-danger" onclick="showToast('已断开配对')">断开配对</button>
+        </div>
+      </section>
+
+      <!-- Tab 4: Devices & Diagnostics -->
+      <section class="drawer-pane" id="pane-device">
+        <div class="diag-card">
+          <h3>音频设备实机信息</h3>
+          <div class="kv-row"><span>输入配置</span><span class="sc-mono">USB Audio (hw:3,0)</span></div>
+          <div class="kv-row"><span>输入采样率</span><span class="sc-mono">16000 Hz</span></div>
+          <div class="kv-row"><span>输出配置</span><span class="sc-mono">USB Audio (hw:3,0)</span></div>
+          <div class="kv-row"><span>输出采样率</span><span class="sc-mono">16000 Hz</span></div>
+        </div>
+        <div class="diag-card">
+          <h3>维护操作</h3>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm" onclick="showToast('已发送重连引擎指令')">重连引擎</button>
+            <button type="button" class="btn btn-sm" onclick="showToast('已重启麦克风采集')">重启麦克风</button>
+            <button type="button" class="btn btn-sm btn-danger" onclick="showToast('重启服务需管理员鉴权')">重启服务</button>
+          </div>
+        </div>
+        <a href="#/debug" class="btn" style="justify-content:space-between;text-decoration:none;">
+          <span>打开工程诊断视图 (/debug)</span>
+          <span>↗</span>
+        </a>
+      </section>
+    </div>
+  </aside>
+
+  <div class="toast-stack" id="toastStack"></div>
+
+  <script>
+    const I18N = {
+      zh: {
+        demoPreview: "UI/UX 交互预览",
+        scSleep: "休眠待机",
+        scListen: "唤醒倾听",
+        scAction: "语音命中动作 · dance",
+        scChat: "AI 对话回复",
+        scMany: "24 个动作扩展测试",
+        scLatency: "引擎高延迟告警",
+        scOffline: "外部动作服务离线",
+        settings: "系统设置",
+        modeActionChat: "动作 + AI 对话",
+        modeActionOnly: "纯动作模式",
+        pipelineTitle: "实时信号链路拓扑",
+        pipelineLegend: "拾音唤醒 → 识别路由 → 语音引擎/播报 → 输出与外部扩展，节点即状态与快捷控制",
+        nodeEar: "拾音与唤醒",
+        nodeRouter: "识别与意图分流",
+        nodeMouth: "语音引擎与播报",
+        nodeBody: "输出与扩展通道",
+        micLevel: "电平",
+        acousticNormal: "标准展厅",
+        forkAction: "A · 动作指令",
+        forkActionSub: "词典优先匹配",
+        forkChat: "B · AI 对话",
+        forkChatSubOn: "兜底语义问答",
+        forkChatSubOff: "已关闭 (纯动作)",
+        kwsMultilingual: "多语种 ASR 唤醒",
+        rttTarget: "阈值 <600ms",
+        testTone: "试听",
+        epSpeaker: "扬声器播报",
+        epBridge: "扩展 · 动作服务",
+        stageTitle: "交互舞台与路由回显",
+        stageSubText: "唤醒词监听中 · Say \"Hey Jarvis\"",
+        devInjectBtn: "调试注入",
+        waveTitle: "实时音频波形",
+        roleUser: "语音识别 (ASR)",
+        roleAssistant: "系统播报 / 回复 (TTS)",
+        routeTiming: "路由耗时 12ms",
+        autoSleepHint: "无交互 20s 后自动休眠",
+        wake: "手动唤醒",
+        sleep: "进入休眠",
+        abort: "中止播报",
+        injectAsrTab: "注入识别文本",
+        injectTtsTab: "仅扬声器试播 (直出 TTS)",
+        injectSend: "模拟执行",
+        injectSendTts: "直接试播",
+        injectNoticeAsr: "跳过麦克风与语音识别，将文本作为识别结果交给路由，可能触发真实动作。",
+        injectNoticeTts: "警告：此通道绕过 ASR 与意图路由，直接从扬声器出声，可能被麦克风拾入产生回声或干扰当前会话状态。",
+        injectPhAsr: "输入要模拟的语音指令，如：How are you? 或 跳个舞…",
+        injectPhTts: "输入要直接播报的文本（仅调试扬声器）…",
+        timeline: "最近交互与事件流",
+        filterAll: "全部",
+        filterAction: "动作",
+        filterChat: "对话",
+        clear: "清空",
+        abTitle: "外部动作服务",
+        abStopBtn: "■ 停止动作 (急停)",
+        abSearchPh: "筛选动作名或语音口令…",
+        abManualLock: "允许点按测试",
+        hwCardTitle: "会话状态流转与音频硬件",
+        openDiag: "设备与诊断 →",
+        fsmStepSleep: "休眠",
+        fsmHintSleep: "等待唤醒词",
+        fsmStepListen: "倾听",
+        fsmHintListen: "VAD 拾音",
+        fsmStepThink: "路由/思考",
+        fsmHintThink: "动作或 LLM",
+        fsmStepSpeak: "播报/执行",
+        fsmHintSpeak: "TTS / 扩展",
+        inputAudio: "输入声卡",
+        outputAudio: "输出声卡",
+        kwsModel: "唤醒底模",
+        wsConn: "引擎连接",
+        wsOk: "WebSocket 已连接",
+        drawerTitle: "控制台设置",
+        closeBtn: "关闭 ×",
+        tabVoice: "语音与唤醒",
+        tabDialogue: "AI 对话与提示词",
+        tabDevice: "设备与诊断",
+        asrLanguage: "语音识别语言 (即时生效)",
+        acousticProfile: "环境拾音档位",
+        interactionMode: "交互方式",
+        state_sleeping: "休眠中",
+        state_listening: "倾听中",
+        state_thinking: "思考中",
+        state_speaking: "播报中",
+        state_action: "动作执行中",
+        earListening: "拾音中",
+        earStandby: "待唤醒",
+        rttNormal: "正常",
+        rttWarn: "偏高",
+        rttDanger: "告急",
+        bodyOnline: "双通道就绪",
+        bodyOffline: "扩展离线",
+        epSpeakerIdle: "待命",
+        epSpeakerBusy: "播报中",
+        epSyncOk: "5s 前同步",
+        epOffline: "连接断开",
+        epRunning: (a) => `执行 ${a}`,
+        sumOk: "全链路正常",
+        sumWarn: "引擎响应偏慢",
+        sumOffline: "外部动作服务离线（语音端独立运行）",
+        sumDanger: "引擎延迟告警",
+        hdrBridgeOk: (n) => `外部动作服务 · ${n} 动作`,
+        hdrBridgeOff: "外部动作服务 · 离线",
+        abCount: (n) => `${n} 个动作`,
+        abConn: "已连接",
+        abOff: "离线",
+        abSyncOk: "同步正常 · 5s 前",
+        abSyncFail: "连接超时 · 重试中",
+        abExecRun: (a) => `正在执行：${a}（语音可随时喊“停”打断）`,
+        abExecIdle: "当前状态：空闲待命（由语音指令自动触发）",
+        abExecOff: "动作服务离线",
+      },
+      en: {
+        demoPreview: "UI/UX Preview",
+        scSleep: "Sleeping",
+        scListen: "Listening",
+        scAction: "Voice Action · dance",
+        scChat: "AI Dialogue",
+        scMany: "24 Actions Scale Test",
+        scLatency: "High Latency Alert",
+        scOffline: "Bridge Offline",
+        settings: "Settings",
+        modeActionChat: "Action + AI Chat",
+        modeActionOnly: "Action Only",
+        pipelineTitle: "Live Signal Pipeline",
+        pipelineLegend: "Ear/Wake → ASR/Router → Voice Engine/Out → Output & Extensions",
+        nodeEar: "Audio In & Wake",
+        nodeRouter: "ASR & Intent Router",
+        nodeMouth: "Voice Engine & Out",
+        nodeBody: "Output & Extensions",
+        micLevel: "Level",
+        acousticNormal: "Standard Hall",
+        forkAction: "A · Action Match",
+        forkActionSub: "Lexicon Match Priority",
+        forkChat: "B · AI Dialogue",
+        forkChatSubOn: "Fallback LLM Chat",
+        forkChatSubOff: "Disabled (Action Only)",
+        kwsMultilingual: "Multilingual ASR Wake",
+        rttTarget: "Target <600ms",
+        testTone: "Tone",
+        epSpeaker: "Speaker TTS",
+        epBridge: "Ext · Action Bridge",
+        stageTitle: "Interactive Stage & Route Trace",
+        stageSubText: "Wake-word standby · Say \"Hey Jarvis\"",
+        devInjectBtn: "Dev Inject",
+        waveTitle: "Live Audio Waveform",
+        roleUser: "User Speech (ASR)",
+        roleAssistant: "System Reply (TTS)",
+        routeTiming: "Route 12ms",
+        autoSleepHint: "Auto-sleep after 20s idle",
+        wake: "Wake",
+        sleep: "Sleep",
+        abort: "Stop Audio",
+        injectAsrTab: "Inject ASR Text",
+        injectTtsTab: "Speaker TTS Only (Direct)",
+        injectSend: "Simulate",
+        injectSendTts: "Speak Now",
+        injectNoticeAsr: "Bypasses the mic and ASR. Routes text as a final transcript and may trigger real actions.",
+        injectNoticeTts: "Warning: Bypasses ASR & Intent Router and plays straight through the speaker; may cause mic echo or disrupt current turn state.",
+        injectPhAsr: "Type simulated user utterance, e.g. How are you? or dance…",
+        injectPhTts: "Type text for direct speaker TTS test…",
+        timeline: "Recent Activity",
+        filterAll: "All",
+        filterAction: "Action",
+        filterChat: "Chat",
+        clear: "Clear",
+        abTitle: "Action Bridge",
+        abStopBtn: "■ STOP ACTION (E-STOP)",
+        abSearchPh: "Filter action name or phrase…",
+        abManualLock: "Unlock Test Click",
+        hwCardTitle: "Session FSM & Audio Hardware",
+        openDiag: "Devices & Diag →",
+        fsmStepSleep: "Sleep",
+        fsmHintSleep: "Wait wake word",
+        fsmStepListen: "Listen",
+        fsmHintListen: "VAD capture",
+        fsmStepThink: "Route/Think",
+        fsmHintThink: "Action or LLM",
+        fsmStepSpeak: "Speak/Exec",
+        fsmHintSpeak: "TTS / Ext",
+        inputAudio: "Input Audio",
+        outputAudio: "Output Audio",
+        kwsModel: "Wake Model",
+        wsConn: "Engine Link",
+        wsOk: "WebSocket Connected",
+        drawerTitle: "Console Settings",
+        closeBtn: "Close ×",
+        tabVoice: "Voice & Wake",
+        tabDialogue: "AI Dialogue",
+        tabDevice: "Devices & Diag",
+        asrLanguage: "ASR Language (Instant)",
+        acousticProfile: "Acoustic Profile",
+        interactionMode: "Interaction Mode",
+        state_sleeping: "Sleeping",
+        state_listening: "Listening",
+        state_thinking: "Thinking",
+        state_speaking: "Speaking",
+        state_action: "Action Running",
+        earListening: "Capturing",
+        earStandby: "Standby",
+        rttNormal: "Normal",
+        rttWarn: "High",
+        rttDanger: "Critical",
+        bodyOnline: "Channels Ready",
+        bodyOffline: "Bridge Offline",
+        epSpeakerIdle: "Standby",
+        epSpeakerBusy: "Speaking",
+        epSyncOk: "Synced 5s ago",
+        epOffline: "Disconnected",
+        epRunning: (a) => `Running ${a}`,
+        sumOk: "All Systems Normal",
+        sumWarn: "Engine Latency High",
+        sumOffline: "Bridge Offline (Voice Running Independently)",
+        sumDanger: "Engine Latency Critical",
+        hdrBridgeOk: (n) => `Action Bridge · ${n} actions`,
+        hdrBridgeOff: "Action Bridge · Offline",
+        abCount: (n) => `${n} actions`,
+        abConn: "Connected",
+        abOff: "Offline",
+        abSyncOk: "Healthy · 5s ago",
+        abSyncFail: "Timeout · Retrying",
+        abExecRun: (a) => `Running: ${a} (Say "stop" anytime to interrupt)`,
+        abExecIdle: "Idle — triggered automatically by voice commands",
+        abExecOff: "Action Bridge offline",
+      }
+    };
+
+    function resolveLanguage(raw) {
+      const s = String(raw || "").trim().toLowerCase();
+      return s.startsWith("en") ? "en" : "zh";
+    }
+
+    const urlLang = new URLSearchParams(window.location.search).get("lang");
+    let currentLang = urlLang ? resolveLanguage(urlLang) : "zh";
+    let dialogueEnabled = true;
+    let manualUnlocked = false;
+    let activeScenario = "sleep";
+    let tlFilter = "all";
+
+    const BASE_ACTIONS_2 = [
+      { key: "dance", phrases: ["跳舞", "How are you?", "来一段舞蹈"] },
+      { key: "wave", phrases: ["挥手", "打个招呼", "say hello"] },
+    ];
+
+    const MANY_ACTIONS_24 = [
+      ...BASE_ACTIONS_2,
+      { key: "bow", phrases: ["鞠躬", "致谢"] },
+      { key: "nod_yes", phrases: ["点头", "同意"] },
+      { key: "shake_no", phrases: ["摇头", "不要"] },
+      { key: "pickup_cup", phrases: ["拿杯子", "递水"] },
+      { key: "place_box", phrases: ["放盒子里", "归位"] },
+      { key: "point_left", phrases: ["指左边", "看左侧展台"] },
+      { key: "point_right", phrases: ["指右边", "看右侧展台"] },
+      { key: "heart_pose", phrases: ["比心", "比个心"] },
+      { key: "salute", phrases: ["敬礼"] },
+      { key: "stretch", phrases: ["伸懒腰", "活动一下"] },
+      { key: "inspect_table", phrases: ["巡检桌面", "看下桌子"] },
+      { key: "handover", phrases: ["递过来", "给我"] },
+      { key: "reset_home", phrases: ["回零位", "复位"] },
+      { key: "cheer", phrases: ["欢呼", "庆祝一下"] },
+      { key: "think_pose", phrases: ["思考", "想一想"] },
+      { key: "scan_booth", phrases: ["环顾展台"] },
+      { key: "welcome_guest", phrases: ["欢迎光临", "迎宾"] },
+      { key: "farewell", phrases: ["再见挥手", "送客"] },
+      { key: "demo_pick_sort", phrases: ["分拣演示"] },
+      { key: "demo_pour", phrases: ["倒水演示"] },
+      { key: "calibrate_zero", phrases: ["零点校准"] },
+      { key: "park_safe", phrases: ["安全停靠"] },
+    ];
+
+    const SCENARIOS = {
+      sleep: {
+        fsm: "sleeping",
+        fsmStep: "sleeping",
+        micDb: -48,
+        micBars: 2,
+        waveAmp: 0.04,
+        rtt: 420,
+        bridgeOk: true,
+        actions: BASE_ACTIONS_2,
+        runningAction: null,
+        asrText: "How are you?",
+        asrMeta: "14:21:58 · EN",
+        routeKind: "action",
+        routeTag: "动作已启动 · dance",
+        routeTagEn: "Started · dance",
+        routeDetail: "上次命中：How are you? → 已完成",
+        routeDetailEn: "Last match: How are you? → Completed",
+        replyText: "I'm doing well, thank you! How can I help you today?",
+      },
+      listen: {
+        fsm: "listening",
+        fsmStep: "listening",
+        micDb: -16,
+        micBars: 9,
+        waveAmp: 0.72,
+        rtt: 380,
+        bridgeOk: true,
+        actions: BASE_ACTIONS_2,
+        runningAction: null,
+        asrText: "Hey Jarvis, …",
+        asrMeta: "刚刚 · 拾音中",
+        routeKind: "idle",
+        routeTag: "已唤醒 · 倾听指令",
+        routeTagEn: "Awake · Listening",
+        routeDetail: "已命中唤醒词 Hey Jarvis，等待用户说完指令",
+        routeDetailEn: "Wake phrase 'Hey Jarvis' matched, waiting for command",
+        replyText: "我在，请讲。",
+      },
+      action: {
+        fsm: "action",
+        fsmStep: "speaking",
+        micDb: -24,
+        micBars: 6,
+        waveAmp: 0.35,
+        rtt: 410,
+        bridgeOk: true,
+        actions: BASE_ACTIONS_2,
+        runningAction: "dance",
+        asrText: "How are you?",
+        asrMeta: "刚刚 · EN",
+        routeKind: "action",
+        routeTag: "动作执行中 · dance",
+        routeTagEn: "Running · dance",
+        routeDetail: "语音命中词典 → 外部动作服务触发 dance",
+        routeDetailEn: "Lexicon match → Action Bridge running 'dance'",
+        replyText: "好嘞，看我表演！",
+      },
+      chat: {
+        fsm: "speaking",
+        fsmStep: "speaking",
+        micDb: -34,
+        micBars: 4,
+        waveAmp: 0.56,
+        rtt: 520,
+        bridgeOk: true,
+        actions: BASE_ACTIONS_2,
+        runningAction: null,
+        asrText: "介绍一下 Seeed 的边缘语音方案",
+        asrMeta: "刚刚 · ZH",
+        routeKind: "chat",
+        routeTag: "AI 对话回复",
+        routeTagEn: "AI Dialogue Reply",
+        routeDetail: "未命中动作词典 → 分流至 LLM 对话引擎流式播报",
+        routeDetailEn: "No action match → Routed to LLM dialogue stream",
+        replyText: "Seeed Local Voice 支持在边缘端离线运行唤醒、识别与语音合成，并可按标准 HTTP 契约扩展外部动作服务。",
+      },
+      many_actions: {
+        fsm: "sleeping",
+        fsmStep: "sleeping",
+        micDb: -44,
+        micBars: 2,
+        waveAmp: 0.05,
+        rtt: 450,
+        bridgeOk: true,
+        actions: MANY_ACTIONS_24,
+        runningAction: null,
+        asrText: "比个心",
+        asrMeta: "14:25:10 · ZH",
+        routeKind: "action",
+        routeTag: "动作已启动 · heart_pose",
+        routeTagEn: "Started · heart_pose",
+        routeDetail: "24 个动作目录已折叠为可搜索列表，面板高度保持稳定",
+        routeDetailEn: "24-action catalog collapsed into searchable compact list",
+        replyText: "收到，比心！",
+      },
+      high_latency: {
+        fsm: "speaking",
+        fsmStep: "thinking",
+        micDb: -29,
+        micBars: 5,
+        waveAmp: 0.4,
+        rtt: 1420,
+        bridgeOk: true,
+        actions: BASE_ACTIONS_2,
+        runningAction: null,
+        asrText: "Can you wave your hand?",
+        asrMeta: "刚刚 · EN",
+        routeKind: "warn",
+        routeTag: "语音引擎延迟偏高",
+        routeTagEn: "High Voice Engine Latency",
+        routeDetail: "RTT 1420ms 超过 1200ms 阈值，请检查边缘推理容器负载",
+        routeDetailEn: "RTT 1420ms exceeds 1200ms critical threshold; inspect edge container load",
+        replyText: "好的，挥挥手！",
+      },
+      bridge_offline: {
+        fsm: "listening",
+        fsmStep: "listening",
+        micDb: -22,
+        micBars: 7,
+        waveAmp: 0.48,
+        rtt: 390,
+        bridgeOk: false,
+        actions: [],
+        runningAction: null,
+        asrText: "跳舞",
+        asrMeta: "刚刚 · ZH",
+        routeKind: "warn",
+        routeTag: "动作触发失败 · 服务离线",
+        routeTagEn: "Action Failed · Bridge Offline",
+        routeDetail: "http://127.0.0.1:5000 无响应，语音主通道仍独立正常运行",
+        routeDetailEn: "http://127.0.0.1:5000 unreachable; Voice core keeps running independently",
+        replyText: "外部动作服务暂时离线，请检查目标服务端进程。",
+      }
+    };
+
+    const TIMELINE_EVENTS = [
+      { time: "14:22:09", kind: "chat", badge: "REPLY", status: "normal", text: "I'm doing well, thank you! How can I help you today?" },
+      { time: "14:22:01", kind: "action", badge: "ACTION", status: "normal", text: "Action Bridge 触发 dance (来源: 语音命中 How are you?)" },
+      { time: "14:21:58", kind: "action", badge: "ASR", status: "normal", text: "How are you?" },
+      { time: "14:20:44", kind: "chat", badge: "SYS", status: "disabled", text: "会话超时 20s，自动进入休眠待机" },
+    ];
+
+    function $(id) { return document.getElementById(id); }
+
+    function showToast(msg) {
+      const stack = $("toastStack");
+      const el = document.createElement("div");
+      el.className = "toast";
+      el.textContent = msg;
+      stack.appendChild(el);
+      setTimeout(() => el.remove(), 2600);
+    }
+
+    function syncInjectModeUI() {
+      const dict = I18N[currentLang];
+      const isTts = $("tabInjectTts").classList.contains("active");
+      const notice = $("injectNotice");
+      notice.className = "inject-notice " + (isTts ? "tts" : "sim");
+      $("injectNoticeText").textContent = isTts ? dict.injectNoticeTts : dict.injectNoticeAsr;
+      $("injectEndpointHint").textContent = isTts ? "POST /api/control/send_text" : "POST /api/control/inject_user_text";
+      $("injectInput").placeholder = isTts ? dict.injectPhTts : dict.injectPhAsr;
+      $("btnInjectSend").textContent = isTts ? dict.injectSendTts : dict.injectSend;
+    }
+
+    function applyI18n() {
+      const dict = I18N[currentLang];
+      document.documentElement.lang = currentLang === "en" ? "en" : "zh-CN";
+      document.querySelectorAll("[data-i18n]").forEach((el) => {
+        const key = el.getAttribute("data-i18n");
+        if (typeof dict[key] === "string") el.textContent = dict[key];
+      });
+      document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
+        const key = el.getAttribute("data-i18n-placeholder");
+        if (typeof dict[key] === "string") el.placeholder = dict[key];
+      });
+      syncInjectModeUI();
+      renderScenario(activeScenario);
+    }
+
+    function renderActionCatalog(actions, runningKey) {
+      const list = $("abCatalogList");
+      const q = ($("abSearchInput").value || "").trim().toLowerCase();
+      list.textContent = "";
+
+      const filtered = actions.filter((a) => {
+        if (!q) return true;
+        return a.key.toLowerCase().includes(q) || a.phrases.some((p) => p.toLowerCase().includes(q));
+      });
+
+      if (actions.length === 0) {
+        const empty = document.createElement("div");
+        empty.style.cssText = "padding:16px;text-align:center;color:var(--sc-color-text-tertiary);font-size:12px;";
+        empty.textContent = currentLang === "en" ? "Action service offline or no actions synced" : "外部动作服务离线或暂无已同步动作";
+        list.appendChild(empty);
+        return;
+      }
+
+      if (filtered.length === 0) {
+        const empty = document.createElement("div");
+        empty.style.cssText = "padding:12px;text-align:center;color:var(--sc-color-text-tertiary);font-size:12px;";
+        empty.textContent = currentLang === "en" ? "No matching action" : "没有匹配的动作";
+        list.appendChild(empty);
+        return;
+      }
+
+      filtered.forEach((act) => {
+        const row = document.createElement("div");
+        row.className = "ab-action-row" + (runningKey === act.key ? " is-running" : "");
+
+        const info = document.createElement("div");
+        info.className = "ab-action-info";
+
+        const name = document.createElement("div");
+        name.className = "ab-action-name sc-mono";
+        name.textContent = act.key + (runningKey === act.key ? " · RUNNING" : "");
+
+        const phrases = document.createElement("div");
+        phrases.className = "ab-action-phrases";
+        act.phrases.forEach((p) => {
+          const chip = document.createElement("span");
+          chip.className = "phrase-chip";
+          chip.textContent = p;
+          phrases.appendChild(chip);
+        });
+        info.append(name, phrases);
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn btn-sm";
+        btn.textContent = currentLang === "en" ? "Trigger" : "试触发";
+        btn.disabled = !manualUnlocked;
+        btn.title = manualUnlocked ? "" : (currentLang === "en" ? "Enable 'Unlock Test Click' first" : "需先勾选「允许点按测试」防止误触");
+        btn.addEventListener("click", () => {
+          TIMELINE_EVENTS.unshift({
+            time: new Date().toTimeString().slice(0, 8),
+            kind: "action",
+            badge: "MANUAL",
+            status: "warning",
+            text: `面板手动试触发 ${act.key}`,
+          });
+          renderTimeline();
+          showToast(`已手动试触发动作：${act.key}`);
+        });
+
+        row.append(info, btn);
+        list.appendChild(row);
+      });
+    }
+
+    function renderTimeline() {
+      const list = $("timelineList");
+      list.textContent = "";
+      const items = TIMELINE_EVENTS.filter((e) => tlFilter === "all" || e.kind === tlFilter);
+      if (items.length === 0) {
+        const li = document.createElement("li");
+        li.style.cssText = "text-align:center;padding:16px;color:var(--sc-color-text-tertiary);font-size:12px;";
+        li.textContent = currentLang === "en" ? "No records" : "暂无匹配记录";
+        list.appendChild(li);
+        return;
+      }
+      items.forEach((ev) => {
+        const li = document.createElement("li");
+        li.className = "timeline-item";
+        const tm = document.createElement("span");
+        tm.className = "tl-time sc-mono sc-tabular";
+        tm.textContent = ev.time;
+        const badge = document.createElement("span");
+        badge.className = `sc-status-badge sc-status-${ev.status}`;
+        badge.style.justifyContent = "center";
+        badge.textContent = ev.badge;
+        const txt = document.createElement("span");
+        txt.className = "tl-text";
+        txt.textContent = ev.text;
+        li.append(tm, badge, txt);
+        list.appendChild(li);
+      });
+    }
+
+    function renderScenario(key) {
+      activeScenario = key;
+      const sc = SCENARIOS[key];
+      const dict = I18N[currentLang];
+
+      // FSM Pill
+      $("fsmPill").setAttribute("data-state", sc.fsm);
+      $("fsmText").textContent = dict["state_" + sc.fsm] || sc.fsm;
+
+      // FSM Step Card highlight
+      document.querySelectorAll("#fsmFlow .fsm-step").forEach((el) => {
+        el.classList.toggle("is-current", el.dataset.fsm === sc.fsmStep);
+      });
+
+      // VU Bars
+      const vu = $("vuBars");
+      vu.textContent = "";
+      for (let i = 0; i < 12; i++) {
+        const b = document.createElement("span");
+        b.className = "vu-bar";
+        if (i < sc.micBars) b.classList.add(i >= 9 ? "lit-high" : "lit");
+        vu.appendChild(b);
+      }
+      $("vuDb").textContent = `${sc.micDb}dB`;
+
+      // Pipeline nodes
+      $("nodeEar").className = "pipe-node" + (sc.fsm === "listening" ? " is-active" : "");
+      $("earBadge").className = "sc-status-badge " + (sc.fsm === "listening" ? "sc-status-normal" : "sc-status-disabled");
+      $("earBadgeText").textContent = sc.fsm === "listening" ? dict.earListening : dict.earStandby;
+
+      $("nodeRouter").className = "pipe-node" + (sc.routeKind === "action" || sc.routeKind === "chat" ? " is-active" : "");
+      $("forkAction").className = "fork-box" + (sc.routeKind === "action" ? " lit-action" : "");
+      $("forkChat").className = "fork-box" + (!dialogueEnabled ? " is-off" : sc.routeKind === "chat" ? " lit-chat" : "");
+      $("forkChatSub").textContent = dialogueEnabled ? dict.forkChatSubOn : dict.forkChatSubOff;
+
+      // RTT 4-state health
+      $("rttVal").textContent = `${sc.rtt} ms`;
+      let rttStatus = "normal";
+      let rttLabel = dict.rttNormal;
+      let rttColor = "var(--sc-color-primary)";
+      if (sc.rtt >= 1200) {
+        rttStatus = "danger"; rttLabel = dict.rttDanger; rttColor = "var(--sc-color-error)";
+      } else if (sc.rtt >= 600) {
+        rttStatus = "warning"; rttLabel = dict.rttWarn; rttColor = "var(--sc-color-warning)";
+      }
+      $("nodeMouth").className = "pipe-node" + (rttStatus === "danger" ? " is-danger" : rttStatus === "warning" ? " is-warn" : sc.fsm === "speaking" ? " is-active" : "");
+      $("rttBadge").className = `sc-status-badge sc-status-${rttStatus}`;
+      $("rttBadgeText").textContent = rttLabel;
+      $("rttFill").style.width = `${Math.min(100, Math.round((sc.rtt / 1600) * 100))}%`;
+      $("rttFill").style.background = rttColor;
+
+      // Arrows
+      $("arrow12").className = "pipe-arrow" + (sc.fsm !== "sleeping" ? " is-flowing" : "");
+      $("arrow23").className = "pipe-arrow" + (sc.fsm === "speaking" || sc.fsm === "action" ? " is-flowing" : "");
+      $("arrow34").className = "pipe-arrow" + (sc.runningAction ? " is-flowing" : "");
+
+      // Generic Output & Extension Node
+      $("nodeBody").className = "pipe-node" + (!sc.bridgeOk ? " is-danger" : sc.runningAction ? " is-active" : "");
+      $("bodyBadge").className = `sc-status-badge ${sc.bridgeOk ? "sc-status-normal" : "sc-status-danger"}`;
+      $("bodyBadgeText").textContent = sc.bridgeOk ? dict.bodyOnline : dict.bodyOffline;
+
+      const isSpeaking = sc.fsm === "speaking";
+      $("epSpeakerTag").className = `sc-status-badge ${isSpeaking ? "sc-status-normal" : "sc-status-disabled"}`;
+      $("epSpeakerTag").textContent = isSpeaking ? dict.epSpeakerBusy : dict.epSpeakerIdle;
+
+      $("epBridgeTag").className = `sc-status-badge ${sc.bridgeOk ? "sc-status-normal" : "sc-status-danger"}`;
+      $("epBridgeTag").textContent = sc.bridgeOk ? (sc.runningAction ? dict.epRunning(sc.runningAction) : dict.epSyncOk) : dict.epOffline;
+
+      // Global summary badge
+      if (!sc.bridgeOk || rttStatus === "danger") {
+        $("pipelineSummaryBadge").className = "sc-status-badge sc-status-danger";
+        $("pipelineSummaryText").textContent = !sc.bridgeOk ? dict.sumOffline : dict.sumDanger;
+      } else if (rttStatus === "warning") {
+        $("pipelineSummaryBadge").className = "sc-status-badge sc-status-warning";
+        $("pipelineSummaryText").textContent = dict.sumWarn;
+      } else {
+        $("pipelineSummaryBadge").className = "sc-status-badge sc-status-normal";
+        $("pipelineSummaryText").textContent = dict.sumOk;
+      }
+
+      // Stage text & route banner
+      $("captionUser").textContent = sc.asrText;
+      $("asrMeta").textContent = sc.asrMeta;
+      $("captionAssistant").textContent = sc.replyText;
+      $("waveStatus").textContent = `${sc.fsm.toUpperCase()} · 16kHz`;
+
+      const rb = $("routeBanner");
+      rb.className = "route-banner" + (sc.routeKind === "chat" ? " is-chat" : sc.routeKind === "warn" ? " is-warn" : sc.routeKind === "idle" ? " is-idle" : "");
+      $("routeTag").className = `sc-status-badge sc-status-${sc.routeKind === "warn" ? "danger" : "normal"}`;
+      $("routeTag").innerHTML = `<span class="dot"></span><span>${currentLang === "en" ? (sc.routeTagEn || sc.routeTag) : sc.routeTag}</span>`;
+      $("routeDetail").textContent = currentLang === "en" ? (sc.routeDetailEn || sc.routeDetail) : sc.routeDetail;
+
+      // Hardware badge
+      $("hwWsBadge").textContent = dict.wsOk;
+
+      // Action Bridge
+      $("hdrBridgeBadge").className = `sc-status-badge ${sc.bridgeOk ? "sc-status-normal" : "sc-status-danger"}`;
+      $("hdrBridgeText").textContent = sc.bridgeOk ? dict.hdrBridgeOk(sc.actions.length) : dict.hdrBridgeOff;
+      $("abCountBadge").textContent = dict.abCount(sc.actions.length);
+      $("abStatusBadge").className = `sc-status-badge ${sc.bridgeOk ? "sc-status-normal" : "sc-status-danger"}`;
+      $("abStatusText").textContent = sc.bridgeOk ? dict.abConn : dict.abOff;
+      $("abSyncAge").textContent = sc.bridgeOk ? dict.abSyncOk : dict.abSyncFail;
+
+      const execBar = $("abExecBar");
+      if (sc.runningAction) {
+        execBar.className = "ab-exec-bar is-running";
+        $("abExecState").textContent = dict.abExecRun(sc.runningAction);
+        $("abExecElapsed").textContent = "00:04";
+      } else {
+        execBar.className = "ab-exec-bar";
+        $("abExecState").textContent = sc.bridgeOk ? dict.abExecIdle : dict.abExecOff;
+        $("abExecElapsed").textContent = "00:00";
+      }
+
+      renderActionCatalog(sc.actions, sc.runningAction);
+    }
+
+    // Animated Canvas Waveform
+    let phase = 0;
+    function drawWave() {
+      const canvas = $("waveCanvas");
+      const ctx = canvas.getContext("2d");
+      const dpr = window.devicePixelRatio || 1;
+      const w = canvas.clientWidth;
+      const h = canvas.clientHeight;
+      if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+        canvas.width = w * dpr;
+        canvas.height = h * dpr;
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      const amp = SCENARIOS[activeScenario].waveAmp;
+      const mid = h / 2;
+
+      ctx.strokeStyle = "#E5E7EB";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, mid);
+      ctx.lineTo(w, mid);
+      ctx.stroke();
+
+      ctx.strokeStyle = amp > 0.15 ? "#547714" : "#9CA3AF";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let x = 0; x <= w; x += 4) {
+        const env = Math.sin((x / w) * Math.PI);
+        const y = mid + Math.sin(x * 0.045 + phase) * Math.cos(x * 0.017 - phase * 0.6) * (h * 0.42 * amp * env);
+        if (x === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+
+      phase += 0.09;
+      requestAnimationFrame(drawWave);
+    }
+
+    // Event bindings
+    $("scenarioPills").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-scenario]");
+      if (!btn) return;
+      document.querySelectorAll(".demo-pill").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      renderScenario(btn.dataset.scenario);
+    });
+
+    $("modeActionChat").addEventListener("click", () => {
+      dialogueEnabled = true;
+      $("modeActionChat").classList.add("active");
+      $("modeActionOnly").classList.remove("active");
+      renderScenario(activeScenario);
+    });
+    $("modeActionOnly").addEventListener("click", () => {
+      dialogueEnabled = false;
+      $("modeActionOnly").classList.add("active");
+      $("modeActionChat").classList.remove("active");
+      renderScenario(activeScenario);
+    });
+
+    $("btnLang").addEventListener("click", () => {
+      currentLang = currentLang === "zh" ? "en" : "zh";
+      applyI18n();
+    });
+
+    $("volRange").addEventListener("input", (e) => {
+      $("volText").textContent = `${e.target.value}%`;
+    });
+    $("btnTestTone").addEventListener("click", () => showToast("已播放提示音 (Test Tone)"));
+
+    $("btnWake").addEventListener("click", () => {
+      document.querySelector('[data-scenario="listen"]').click();
+      showToast("已手动唤醒");
+    });
+    $("btnSleep").addEventListener("click", () => {
+      document.querySelector('[data-scenario="sleep"]').click();
+      showToast("已进入休眠");
+    });
+    $("btnAbort").addEventListener("click", () => showToast("已中止当前语音播报"));
+
+    $("btnAbStop").addEventListener("click", () => {
+      SCENARIOS[activeScenario].runningAction = null;
+      renderScenario(activeScenario);
+      showToast("已发送停止动作指令 (STOP)");
+    });
+
+    $("abSearchInput").addEventListener("input", () => {
+      const sc = SCENARIOS[activeScenario];
+      renderActionCatalog(sc.actions, sc.runningAction);
+    });
+    $("abUnlockManual").addEventListener("change", (e) => {
+      manualUnlocked = e.target.checked;
+      const sc = SCENARIOS[activeScenario];
+      renderActionCatalog(sc.actions, sc.runningAction);
+    });
+
+    // Dev Inject toggle & mode switch
+    $("btnToggleDevInject").addEventListener("click", () => {
+      $("devInjectPanel").classList.toggle("hidden");
+    });
+    document.querySelectorAll("[data-inject-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-inject-mode]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        syncInjectModeUI();
+      });
+    });
+
+    $("injectForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const val = $("injectInput").value.trim();
+      if (!val) return;
+      const isTts = $("tabInjectTts").classList.contains("active");
+      if (isTts) {
+        $("captionAssistant").textContent = val;
+        showToast("已直接发送至扬声器 TTS 试播");
+      } else {
+        $("captionUser").textContent = val;
+        showToast(`已模拟注入识别文本：${val}`);
+      }
+      $("injectInput").value = "";
+    });
+
+    // Timeline filters
+    $("tlFilterTabs").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-tl-filter]");
+      if (!btn) return;
+      tlFilter = btn.dataset.tlFilter;
+      $("tlFilterTabs").querySelectorAll("button").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      renderTimeline();
+    });
+    $("btnClearTl").addEventListener("click", () => {
+      TIMELINE_EVENTS.length = 0;
+      renderTimeline();
+    });
+
+    // Settings drawer
+    function openDrawer(tab = "voice") {
+      $("drawerBackdrop").classList.remove("hidden");
+      $("settingsDrawer").classList.remove("hidden");
+      switchTab(tab);
+    }
+    function closeDrawer() {
+      $("drawerBackdrop").classList.add("hidden");
+      $("settingsDrawer").classList.add("hidden");
+    }
+    function switchTab(tab) {
+      document.querySelectorAll(".drawer-tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === tab));
+      document.querySelectorAll(".drawer-pane").forEach((p) => p.classList.toggle("active", p.id === `pane-${tab}`));
+    }
+    $("btnSettings").addEventListener("click", () => openDrawer("voice"));
+    $("hdrBridgeBtn").addEventListener("click", () => openDrawer("bridge"));
+    $("btnOpenDiagFromCard").addEventListener("click", () => openDrawer("device"));
+    $("btnDrawerClose").addEventListener("click", closeDrawer);
+    $("drawerBackdrop").addEventListener("click", closeDrawer);
+    document.querySelectorAll(".drawer-tab").forEach((t) => {
+      t.addEventListener("click", () => switchTab(t.dataset.tab));
+    });
+
+    // Segmented button toggles inside drawer
+    [$("asrLangBtns"), $("acousticBtns")].forEach((grp) => {
+      grp.addEventListener("click", (e) => {
+        const b = e.target.closest(".seg-btn");
+        if (!b) return;
+        grp.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+        b.classList.add("active");
+      });
+    });
+
+    // Initialize
+    applyI18n();
+    renderTimeline();
+    requestAnimationFrame(drawWave);
+  </script>
+</body>
+</html>

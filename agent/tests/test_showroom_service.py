@@ -1907,3 +1907,34 @@ async def test_sleeping_voice_to_showroom_route_and_spoken_reply(monkeypatch, tm
                 assert app.slv.spoken == []
         finally:
             await app.showroom_service.close()
+
+
+@pytest.mark.asyncio
+async def test_execution_snapshot_unknown_and_concurrent_voice_stop(monkeypatch):
+    async with FakeArmServer() as arm:
+        cfg = _make_showroom_config(arm.base_url)
+        client = ArmClient(cfg.arm)
+        service = ShowroomService(cfg, client, active_run_unknown_failure_limit=1)
+        try:
+            assert (await service.trigger("dance", speak=False)).started
+            # The loopback server has no run endpoint. Dashboard reads must not
+            # consume the failure budget or infer idle from a failed probe.
+            for _ in range(2):
+                assert await service.execution_snapshot() == {"status": "unknown", "action": None}
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def delayed_status(run_id, *, timeout_s):
+                started.set()
+                await release.wait()
+                return {"run_id": run_id, "status": "running"}
+
+            monkeypatch.setattr(client, "get_run", delayed_status)
+            pending = asyncio.create_task(service.execution_snapshot())
+            await asyncio.wait_for(started.wait(), 2)
+            assert (await service.stop(source="voice")).ok
+            release.set()
+            assert await pending == {"status": "idle", "action": None}
+            assert service.last_arm_result["started"] is True
+        finally:
+            await service.close()
