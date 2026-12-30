@@ -11,12 +11,20 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from ovs_agent.apps.showroom_director.app import ShowroomDirectorApp
 from ovs_agent.audio.xvf3800 import DoaSample
+from ovs_agent.config import load_config
 from ovs_agent.plugins.acoustic_profile import apply_acoustic_profile
 from ovs_agent.plugins.debug_dashboard import DebugDashboardPlugin
 from ovs_agent.state import ConvState
+from ovs_agent.wake_sources.asr_wake import AsrWakeSource
 
 from .test_dialogue_config_api import _free_port, _make_config, _StubOpenAIServer
-from .test_showroom_catalog import FakeCatalogArmServer, _catalog, _invocation
+from .test_showroom_catalog import (
+    DEFAULT_APP_CONFIG,
+    DEPLOY_DIR,
+    FakeCatalogArmServer,
+    _catalog,
+    _invocation,
+)
 from .test_showroom_service import FakeAudio
 
 
@@ -103,7 +111,7 @@ class Rig:
 
 
 @pytest.fixture
-async def rig(tmp_path, monkeypatch):
+async def rig(tmp_path, monkeypatch, request):
     monkeypatch.setenv("OVS_DEBUG_DASHBOARD_BIND", "127.0.0.1")
     monkeypatch.delenv("OVS_CONTROL_API_KEY", raising=False)
     monkeypatch.setattr("ovs_agent.plugins.doa_lock.discover_xvf3800_usb", lambda: None)
@@ -142,6 +150,7 @@ async def rig(tmp_path, monkeypatch):
             "phrases": ["Hey Jarvis", "你好小哥"],
             "cooldown_s": 0,
             "state_path": str(tmp_path / "wake"),
+            **getattr(request, "param", {}),
         }
         cfg.metadata["showroom"]["arm"].update(
             base_url=str(slv.make_url("/")).rstrip("/"), catalog_sync=True
@@ -575,3 +584,92 @@ async def test_long_playback_lock(rig):
     assert allowed and "diff_deg" in info
     now += doa.lock_duration_s
     assert doa.allows_onset() == (False, {"reason": "expired"})
+
+
+@pytest.mark.parametrize(
+    "rig,delay,expired",
+    [
+        ({}, 5.5, False),
+        ({}, 11.9, False),
+        ({}, 12.1, True),
+        ({"awaiting_final_timeout_s": "7.0"}, 7.1, True),
+    ],
+    indirect=["rig"],
+)
+async def test_cold_asr_wake(rig, monkeypatch, delay, expired):
+    # Advance only the wake and DOA clocks, leaving asyncio and the WS loop real.
+    now = time.monotonic()
+    clock = Mock(monotonic=lambda: now)
+    monkeypatch.setattr("ovs_agent.wake_sources.asr_wake.time", clock)
+    doa = rig.app._doa_lock()
+    doa.available = True
+    doa._clock = clock.monotonic
+    probes = []
+
+    async def capture():
+        nonlocal now
+        for level in [6000] * 5 + [0] * 5:
+            now += 0.1
+            if level:
+                doa.record_sample(DoaSample(now, 30, True, 1))
+            yield pcm(level)
+        await rig.until("asr_eos")
+        eos = now
+        for elapsed in (4.0, delay):
+            now = eos + elapsed
+            doa.record_sample(DoaSample(now, 120, True, 1))
+            yield pcm(0)
+            probes.append((elapsed, rig.connections))
+
+    rig.app.audio.start_capture = capture
+    await rig.app._mic_pump()
+    assert probes == [(4.0, 1), (delay, 2 if expired else 1)]
+    if expired:
+        assert rig.app._state == ConvState.SLEEPING
+        await rig.say("Hey Jarvis")  # Next request on the replacement socket works.
+        assert rig.connections == 2
+    else:
+        await rig.inject("asr_final", text="Hey Jarvis")
+        assert rig.connections == 1
+        assert doa.status()["locked_deg"] == pytest.approx(30)
+    assert rig.app._state == ConvState.IDLE
+
+
+def test_cold_asr_source_default():
+    src = AsrWakeSource(Mock(), phrases=["Hey Jarvis"])
+
+    def step(now, speech):
+        return src.process_sleep_chunk(
+            pcm(6000 if speech else 0),
+            chunk_ms=100,
+            is_speech=speech,
+            rms=0.18 if speech else 0,
+            now=now,
+        )
+
+    for i in range(10):
+        action = step(i / 10, i < 5)
+    assert action == "eos"
+    assert step(0.9 + 5.5, False) == "waiting"
+    assert step(0.9 + 12.1, False) == "timeout"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        DEFAULT_APP_CONFIG,
+        *(DEPLOY_DIR / f"mode-{mode}.yaml" for mode in ("a", "b1", "b2")),
+    ],
+    ids=["default", "a", "b1", "b2"],
+)
+def test_cold_asr_config(path, monkeypatch):
+    monkeypatch.delenv("ASR_FINAL_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("WAKEWORD_AWAITING_FINAL_TIMEOUT_S", raising=False)
+    cfg = load_config(path)
+    assert float(cfg.asr_final_timeout_s) >= 10
+    assert float(cfg.metadata["wakeword"]["awaiting_final_timeout_s"]) >= 12
+    monkeypatch.setenv("ASR_FINAL_TIMEOUT_S", "13.5")
+    monkeypatch.setenv("WAKEWORD_AWAITING_FINAL_TIMEOUT_S", "14.5")
+    cfg = load_config(path)
+    assert float(cfg.asr_final_timeout_s) == 13.5
+    assert float(cfg.metadata["wakeword"]["awaiting_final_timeout_s"]) == 14.5

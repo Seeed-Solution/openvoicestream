@@ -159,7 +159,8 @@ class DoaLockPlugin(Plugin):
         await super().stop()
 
     def record_sample(self, sample: DoaSample) -> None:
-        cutoff = sample.ts - max(10.0, self.wake_window_s)
+        # Keep the original 3 s utterance through a 12 s cold ASR wait.
+        cutoff = sample.ts - max(15.0, self.wake_window_s)
         with self._lock:
             self._samples.append(sample)
             while self._samples and self._samples[0].ts < cutoff:

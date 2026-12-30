@@ -391,6 +391,7 @@ class ShowroomDirectorApp(MultiModeApp):
                     min_rms=float(wake.get("min_rms", 0.035)),
                     silence_ms=int(float(wake.get("silence_ms", 450))),
                     max_speech_ms=int(float(wake.get("max_speech_ms", 3000))),
+                    awaiting_final_timeout_s=float(wake.get("awaiting_final_timeout_s", 12.0)),
                     cooldown_s=float(wake.get("cooldown_s", 2.0)),
                 )
             )
