@@ -120,6 +120,12 @@ const I18N = {
     asrLang_short_en: "English",
     asrLangHint: "中英双语唤醒时，指令和唤醒词共用自动识别。",
     asrLangUpdated: "识别语言已切换",
+    acousticProfile: "环境拾音档位",
+    acoustic_quiet: "安静室内",
+    acoustic_normal: "标准展厅",
+    acoustic_noisy: "嘈杂展会",
+    acousticUpdated: "环境拾音档位已切换",
+    acousticGate: "门控",
     dialogueCardTitle: "AI 对话",
     dialogueEnable: "开启对话",
     dialogueBaseUrl: "Base URL",
@@ -252,6 +258,12 @@ const I18N = {
     asrLang_short_en: "English",
     asrLangHint: "Bilingual wake phrases use Auto for both wake and commands.",
     asrLangUpdated: "ASR language updated",
+    acousticProfile: "Acoustic Preset",
+    acoustic_quiet: "Quiet",
+    acoustic_normal: "Normal",
+    acoustic_noisy: "Noisy",
+    acousticUpdated: "Acoustic preset updated",
+    acousticGate: "Gate",
     dialogueCardTitle: "AI Dialogue",
     dialogueEnable: "Enable AI Dialogue",
     dialogueBaseUrl: "Base URL",
@@ -299,6 +311,8 @@ const state = {
   outputMuted: false,
   draggingVolume: false,
   asrLanguage: "auto",
+  acousticProfile: "normal",
+  acousticData: null,
   wakeDirty: false,
   loadedWakePhrases: [],
   loadedVoiceSettings: null,
@@ -437,6 +451,7 @@ function applyLang(lang, persist = true) {
   renderEngineStatus();
   if (state.caps) renderCapabilities(state.caps);
   renderAsrLanguage(state.asrLanguage);
+  if (state.acousticData) renderAcousticProfile(state.acousticData);
   renderDialogueModeBadge(state.dialogueEnabled);
   renderRouteSourceBadge(state.lastRouteKind);
   renderTimeline();
@@ -737,6 +752,7 @@ function renderCapabilities(caps) {
   updateWakeLangWarning();
   renderRecognitionStatus(caps);
   renderAsrLanguage(caps.asr_language || state.asrLanguage);
+  if (caps.acoustic_profile) renderAcousticProfile(caps.acoustic_profile);
   renderDialogueModeBadge(Boolean(caps.dialogue?.enabled));
   renderEngineStatus();
 }
@@ -758,6 +774,33 @@ function renderAsrLanguage(lang) {
     btn.setAttribute("aria-checked", String(active));
   });
   if ($("scAsrLang")) $("scAsrLang").textContent = t(`asrLang_short_${val}`);
+}
+
+function formatAcousticSummary(data) {
+  const preset = data?.presets?.[data?.profile] || {};
+  const active = data?.active || {};
+  const gate = active.energy_gate_open_rms ?? active.min_rms ?? preset.energy_gate_open_rms;
+  const agc = active.agc_max_gain ?? preset.agc_max_gain;
+  const tol = active.doa_tolerance_deg ?? preset.doa_tolerance_deg;
+  const parts = [];
+  if (typeof gate === "number" && Number.isFinite(gate)) parts.push(`${t("acousticGate")} ${gate.toFixed(3)}`);
+  if (typeof agc === "number" && Number.isFinite(agc)) parts.push(`AGC ${Math.round(agc)}x`);
+  if (typeof tol === "number" && Number.isFinite(tol)) parts.push(`DOA ±${Math.round(tol)}°`);
+  return parts.join(" · ");
+}
+
+function renderAcousticProfile(data) {
+  if (!data) return;
+  const val = ["quiet", "normal", "noisy"].includes(data.profile) ? data.profile : "normal";
+  state.acousticProfile = val;
+  state.acousticData = { ...data, profile: val };
+  document.querySelectorAll(".seg-btn[data-acoustic-profile]").forEach((btn) => {
+    const active = btn.dataset.acousticProfile === val;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-checked", String(active));
+  });
+  const summaryEl = $("acousticProfileSummary");
+  if (summaryEl) summaryEl.textContent = formatAcousticSummary(state.acousticData);
 }
 
 // ── Audio Output Control & Device Enumeration ──────────────────────
@@ -1483,6 +1526,9 @@ function handleWsMessage(msg) {
   } else if (ev === "on_audio_output_change" && data) {
     if (state.caps?.audio) state.caps.audio.output = { ...state.caps.audio.output, ...data };
     renderAudioOutput(data);
+  } else if (ev === "on_acoustic_profile_change" && data) {
+    if (state.caps) state.caps.acoustic_profile = data;
+    renderAcousticProfile(data);
   } else if (ev === "on_error" && data) {
     toast(data.message || "Error", "error");
     pushTimeline("system", data.message || "Error");
@@ -1809,6 +1855,28 @@ function bindEvents() {
         }
       } else {
         renderAsrLanguage(prev);
+        toast(data?.error || t("failed"), "error");
+      }
+    });
+  });
+
+  document.querySelectorAll(".seg-btn[data-acoustic-profile]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const next = btn.dataset.acousticProfile;
+      if (!next) return;
+      const prevData = state.acousticData || { profile: state.acousticProfile };
+      renderAcousticProfile({ ...prevData, profile: next });
+      const resp = await apiFetch("/api/audio/acoustic-profile", {
+        method: "PATCH",
+        body: JSON.stringify({ profile: next }),
+      });
+      const data = await readJsonSafe(resp);
+      if (resp.ok && data?.ok !== false) {
+        if (state.caps) state.caps.acoustic_profile = data;
+        renderAcousticProfile(data);
+        toast(t("acousticUpdated"), data.persisted === false ? "warn" : "ok");
+      } else {
+        renderAcousticProfile(prevData);
         toast(data?.error || t("failed"), "error");
       }
     });

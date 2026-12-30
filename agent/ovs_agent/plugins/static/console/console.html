@@ -210,6 +210,16 @@
           <span class="field-hint muted" data-i18n="asrLangHint">中英双语唤醒时，指令和唤醒词共用自动识别。</span>
         </div>
 
+        <div class="field-group" id="acousticProfileGroup">
+          <span class="field-label" data-i18n="acousticProfile">环境拾音档位</span>
+          <div class="segmented-group" id="acousticProfileBtns" role="radiogroup" aria-label="环境拾音档位">
+            <button type="button" class="seg-btn" role="radio" data-acoustic-profile="quiet" aria-checked="false" data-i18n="acoustic_quiet">安静室内</button>
+            <button type="button" class="seg-btn" role="radio" data-acoustic-profile="normal" aria-checked="true" data-i18n="acoustic_normal">标准展厅</button>
+            <button type="button" class="seg-btn" role="radio" data-acoustic-profile="noisy" aria-checked="false" data-i18n="acoustic_noisy">嘈杂展会</button>
+          </div>
+          <span id="acousticProfileSummary" class="field-hint muted mono"></span>
+        </div>
+
         <div class="field-group" id="ttsGroup">
           <label class="field-label" for="ttsSpeakerSelect" data-i18n="ttsVoice">TTS 音色</label>
           <select id="ttsSpeakerSelect" class="input">

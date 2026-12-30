@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from .acoustic_profile import get_acoustic_profile_snapshot
 from .audio_api import AudioOutputApi, _empty_audio_status
 from .dialogue_config_api import dialogue_capabilities
 
@@ -212,8 +213,7 @@ class ConsoleHost:
             audio = dev_fn() if callable(dev_fn) else None
         except Exception:
             audio = None
-        if audio is None:
-            audio = _empty_audio_status(cfg)
+        audio = _empty_audio_status(cfg) if audio is None else audio
 
         has_tts_attr, cfg_tts, slv = getattr(app, "has_tts", None), getattr(cfg, "tts_enabled", None), getattr(app, "slv", None)
         has_tts = has_tts_attr if isinstance(has_tts_attr, bool) else cfg_tts if isinstance(cfg_tts, bool) else bool(getattr(slv, "ws_url", None) or getattr(cfg, "slv_http_base", None) or getattr(cfg, "slv_url", None))
@@ -225,6 +225,7 @@ class ConsoleHost:
             "effective_asr_language": wakeword.get("effective_asr_language", asr_lang),
             "asr_language_conflict": bool(wakeword.get("asr_language_conflict")), "asr_language": asr_lang,
             "doa_lock": doa.status() if doa is not None else None,
+            "acoustic_profile": get_acoustic_profile_snapshot(app),
             "energy_gate_open_rms": getattr(cfg, "energy_gate_open_rms", None),
             "dialogue": dialogue_capabilities(app),
             "has_llm": has_llm, "has_modes": has_modes, "has_kws": has_kws, "has_tts": has_tts,
