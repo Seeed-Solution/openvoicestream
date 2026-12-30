@@ -22,9 +22,54 @@ const I18N = {
     ptt: "按住说话",
     pttHold: "松开发送",
     abort: "中止播报",
-    textSim: "文本输入",
-    simPlaceholder: "输入文本直接发送到对话通道…",
+    textSim: "调试注入",
+    simPlaceholder: "输入要模拟的用户语音文本…",
+    simPlaceholderAsr: "输入要模拟的用户语音文本…",
+    simPlaceholderTts: "输入要直接播报的文本（仅调试扬声器）…",
     send: "发送",
+    injectAsrTab: "注入识别文本",
+    injectTtsTab: "仅扬声器试播 (直出 TTS)",
+    injectSend: "模拟执行",
+    injectSendTts: "直接试播",
+    injectNoticeAsr: "跳过麦克风与语音识别，将文本作为识别结果交给路由，可能触发真实动作。",
+    injectNoticeTts: "警告：此通道绕过 ASR 与意图路由，直接从扬声器出声，可能被麦克风拾入产生回声或干扰当前会话状态。",
+    injectNoticeServerLoop: "当前为服务端回环模式 (server_loop)，仅支持扬声器试播；语音路由测试请使用真实麦克风或音频注入。",
+    busyTurn: "上一轮对话尚未结束，请稍后重试。",
+    defaultVoice: "默认音色",
+    closeDrawer: "关闭",
+    pipelineTitle: "实时信号链路拓扑",
+    pipelineLegend: "拾音唤醒 → 识别分流 → 语音引擎/播报 → 输出与扩展，节点即状态与快捷控制",
+    nodeEar: "拾音与唤醒",
+    nodeRouter: "识别与意图分流",
+    nodeMouth: "语音引擎与播报",
+    nodeOut: "输出与扩展通道",
+    micLevel: "电平",
+    forkAction: "A · 路由/扩展",
+    forkActionSub: "指令优先匹配",
+    forkChat: "B · AI 对话",
+    forkChatSubOn: "兜底语义问答",
+    forkChatSubOff: "已关闭",
+    rttTarget: "阈值 <600ms",
+    testToneShort: "试听",
+    epSpeaker: "扬声器",
+    epSpeakerIdle: "待命",
+    epSpeakerBusy: "播报中",
+    earListening: "拾音中",
+    earStandby: "待唤醒",
+    rttNormal: "正常",
+    rttWarn: "偏高",
+    rttDanger: "告急",
+    outReady: "通道就绪",
+    outExtMounted: (n) => `已挂载 ${n} 个扩展`,
+    sumOk: "全链路正常",
+    sumWarn: "引擎响应偏慢",
+    sumDanger: "引擎延迟告警",
+    sumOffline: "引擎离线",
+    filterAll: "全部",
+    fsmHintSleep: "待唤醒",
+    fsmHintListen: "拾音识别",
+    fsmHintThink: "路由/推理",
+    fsmHintSpeak: "TTS 输出",
     timeline: "最近交互",
     clear: "清空",
     noInteractions: "暂无交互记录",
@@ -161,9 +206,54 @@ const I18N = {
     ptt: "Hold to Talk",
     pttHold: "Release to Send",
     abort: "Stop Audio",
-    textSim: "Text Input",
-    simPlaceholder: "Type a message to send into the voice channel…",
+    textSim: "Dev Inject",
+    simPlaceholder: "Type simulated user speech text…",
+    simPlaceholderAsr: "Type simulated user speech text…",
+    simPlaceholderTts: "Type text for direct speaker TTS test…",
     send: "Send",
+    injectAsrTab: "Inject ASR Text",
+    injectTtsTab: "Speaker TTS Only (Direct)",
+    injectSend: "Simulate",
+    injectSendTts: "Speak Now",
+    injectNoticeAsr: "Bypasses the mic and ASR. Routes text as a final transcript and may trigger real actions.",
+    injectNoticeTts: "Warning: Bypasses ASR & Intent Router and plays straight through the speaker; may cause mic echo or disrupt current turn state.",
+    injectNoticeServerLoop: "Server-loop mode is active; ASR text injection is disabled—only direct speaker TTS test is available here.",
+    busyTurn: "The previous turn is still running. Try again shortly.",
+    defaultVoice: "Default voice",
+    closeDrawer: "Close",
+    pipelineTitle: "Live Signal Pipeline",
+    pipelineLegend: "Ear/Wake → ASR/Router → Voice Engine/Out → Output & Extensions",
+    nodeEar: "Audio In & Wake",
+    nodeRouter: "ASR & Intent Router",
+    nodeMouth: "Voice Engine & Out",
+    nodeOut: "Output & Extensions",
+    micLevel: "Level",
+    forkAction: "A · Router/Ext",
+    forkActionSub: "Command Match Priority",
+    forkChat: "B · AI Dialogue",
+    forkChatSubOn: "Fallback LLM Chat",
+    forkChatSubOff: "Disabled",
+    rttTarget: "Target <600ms",
+    testToneShort: "Tone",
+    epSpeaker: "Speaker",
+    epSpeakerIdle: "Standby",
+    epSpeakerBusy: "Speaking",
+    earListening: "Capturing",
+    earStandby: "Standby",
+    rttNormal: "Normal",
+    rttWarn: "High",
+    rttDanger: "Critical",
+    outReady: "Ready",
+    outExtMounted: (n) => `${n} ext mounted`,
+    sumOk: "All Systems Normal",
+    sumWarn: "Engine Latency High",
+    sumDanger: "Engine Latency Critical",
+    sumOffline: "Engine Offline",
+    filterAll: "All",
+    fsmHintSleep: "Standby",
+    fsmHintListen: "VAD / ASR",
+    fsmHintThink: "Route / LLM",
+    fsmHintSpeak: "TTS Output",
     timeline: "Recent Activity",
     clear: "Clear",
     noInteractions: "No recent interactions",
@@ -252,10 +342,10 @@ const I18N = {
     asrConflict: "Wake phrases conflict with the selected language. Wake and command recognition use Auto. Replies keep the selected language.",
     asrLanguage: "ASR Language",
     asrLang_auto: "Auto",
-    asrLang_zh: "中文 (ZH)",
+    asrLang_zh: "Chinese (ZH)",
     asrLang_en: "English (EN)",
     asrLang_short_auto: "Auto",
-    asrLang_short_zh: "中文",
+    asrLang_short_zh: "Chinese",
     asrLang_short_en: "English",
     asrLangHint: "Bilingual wake phrases use Auto for both wake and commands.",
     asrLangUpdated: "ASR language updated",
@@ -287,9 +377,19 @@ const I18N = {
 
 const $ = (id) => document.getElementById(id);
 
+function resolveInitialLang() {
+  try {
+    const q = new URLSearchParams(window.location.search).get("lang");
+    if (q) return String(q).trim().toLowerCase().startsWith("en") ? "en" : "zh";
+  } catch {
+    // ignore URL parse issues
+  }
+  return readStorage(LANG_KEY) === "en" ? "en" : "zh";
+}
+
 const state = {
   theme: document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light",
-  lang: readStorage(LANG_KEY) === "en" ? "en" : "zh",
+  lang: resolveInitialLang(),
   caps: null,
   convState: "idle",
   wsConnected: false,
@@ -304,6 +404,10 @@ const state = {
   assistantStream: "",
   outcomeOverridden: false,
   timeline: [],
+  timelineFilter: "all",
+  injectMode: "asr",
+  injectPending: false,
+  extSummaries: new Map(),
   themeListeners: new Set(),
   langListeners: new Set(),
   wsListeners: new Map(),
@@ -422,8 +526,11 @@ async function postControl(path, body = undefined, { admin = false } = {}) {
     if (body !== undefined) opts.body = JSON.stringify(body);
     const resp = await apiFetch(path, opts);
     const data = await readJsonSafe(resp);
-    if (!resp.ok) {
-      toast(`${t("failed")}: ${data?.error || resp.status}`, "error");
+    if (!resp.ok || data?.ok === false) {
+      const reason = data?.status === "busy" ? t("busyTurn")
+        : data?.status === "unsupported" ? t("injectNoticeServerLoop")
+        : data?.message || data?.error || t("failed");
+      toast(`HTTP ${resp.status} · ${reason}`, "error");
       return null;
     }
     return data ?? { ok: true };
@@ -455,7 +562,14 @@ function applyLang(lang, persist = true) {
   const next = lang === "en" ? "en" : "zh";
   state.lang = next;
   document.documentElement.lang = next === "zh" ? "zh-CN" : "en";
-  if (persist) writeStorage(LANG_KEY, next);
+  if (persist) {
+    writeStorage(LANG_KEY, next);
+    const url = new URL(location.href);
+    if (url.searchParams.has("lang")) {
+      url.searchParams.set("lang", next);
+      history.replaceState(history.state, "", url);
+    }
+  }
 
   document.querySelectorAll("[data-i18n]").forEach((el) => {
     const key = el.getAttribute("data-i18n");
@@ -465,10 +579,15 @@ function applyLang(lang, persist = true) {
     const key = el.getAttribute("data-i18n-placeholder");
     if (key) el.setAttribute("placeholder", t(key));
   });
-  const btnLang = $("btnLang");
-  if (btnLang) btnLang.setAttribute("title", t("toggleLang"));
-  const btnTheme = $("btnTheme");
-  if (btnTheme) btnTheme.setAttribute("title", t("toggleTheme"));
+  for (const [id, key] of Object.entries({
+    btnLang: "toggleLang", btnTheme: "toggleTheme", btnDrawerClose: "closeDrawer",
+    volumeSlider: "speakerVolume", signalPipeline: "pipelineTitle",
+    asrLangGroupBtns: "asrLanguage", acousticProfileBtns: "acousticProfile",
+  })) {
+    const el = $(id);
+    el?.setAttribute("aria-label", t(key));
+    if (el?.hasAttribute("title")) el.title = t(key);
+  }
 
   renderConvState(state.convState);
   renderEngineStatus();
@@ -478,6 +597,8 @@ function applyLang(lang, persist = true) {
   renderDialogueModeBadge(state.dialogueEnabled);
   renderRouteSourceBadge(state.lastRouteKind);
   renderTimeline();
+  syncInjectModeUI();
+  renderSignalPipeline();
   if ($("captionUser")?.classList.contains("placeholder")) {
     $("captionUser").textContent = t("waitingSpeech");
   }
@@ -584,6 +705,190 @@ function startWaveLoop() {
 
 // ── State & Stage Rendering ────────────────────────────────────────
 
+function renderFsmFlow(val) {
+  const first = document.querySelector('#fsmFlow [data-fsm="sleeping"]');
+  if (first) {
+    first.querySelector(".fsm-step-name").textContent = t(val === "idle" ? "state_idle" : "state_sleeping");
+    first.querySelector(".fsm-step-hint").textContent = t(val === "idle" ? "outReady" : "fsmHintSleep");
+  }
+  const stepMap = {
+    idle: "sleeping",
+    sleeping: "sleeping",
+    listening: "listening",
+    barged_in: "listening",
+    thinking: "thinking",
+    speaking: "speaking",
+  };
+  const activeStep = stepMap[val] || "sleeping";
+  document.querySelectorAll("#fsmFlow .fsm-step").forEach((el) => {
+    el.classList.toggle("is-current", el.dataset.fsm === activeStep);
+  });
+}
+
+function renderVuBars(rms) {
+  const host = $("pipeVuBars");
+  if (!host) return;
+  if (host.childElementCount !== 12) {
+    host.textContent = "";
+    for (let i = 0; i < 12; i++) {
+      const bar = document.createElement("span");
+      bar.className = "vu-bar";
+      host.appendChild(bar);
+    }
+  }
+  const db = rms > 0 ? Math.round(20 * Math.log10(Math.min(1, rms))) : null;
+  const level = db === null ? 0 : Math.max(0, (db + 60) / 60);
+  const litCount = Math.round(level * 12);
+  const children = host.children;
+  for (let i = 0; i < children.length; i++) {
+    const cls = i < litCount ? (i >= 9 ? "vu-bar lit-high" : "vu-bar lit") : "vu-bar";
+    if (children[i].className !== cls) children[i].className = cls;
+  }
+  const dbEl = $("pipeVuDb");
+  if (dbEl) {
+    dbEl.textContent = db === null ? "–" : `${db} dBFS`;
+  }
+}
+
+function renderSignalPipeline() {
+  const online = state.wsConnected && state.slvWsState === "open";
+  const st = state.convState || "idle";
+  const isListening = st === "listening" || st === "barged_in";
+  const isSpeaking = st === "speaking";
+  const isThinking = st === "thinking";
+
+  // Node 1: Ear & Wake
+  const nodeEar = $("nodeEar");
+  if (nodeEar) nodeEar.className = `pipe-node${isListening ? " is-active" : ""}`;
+  const earBadge = $("earBadge");
+  if (earBadge) earBadge.className = `sc-status-badge ${isListening ? "sc-status-normal" : "sc-status-disabled"}`;
+  if ($("earBadgeText")) $("earBadgeText").textContent = isListening ? t("earListening") : t("earStandby");
+
+  const kwCount = state.loadedWakePhrases?.length || 0;
+  const kwChip = $("pipeWakeCountChip");
+  if (kwChip) {
+    kwChip.classList.toggle("hidden", !(state.caps?.has_kws || state.caps?.wakeword?.enabled) || kwCount === 0);
+    kwChip.textContent = `${t("wakeHint")} · ${kwCount}`;
+  }
+
+  // Node 2: Router & ASR
+  const nodeRouter = $("nodeRouter");
+  if (nodeRouter) {
+    nodeRouter.className = `pipe-node${isThinking || state.lastRouteKind ? " is-active" : ""}`;
+  }
+  const forkAction = $("forkAction");
+  if (forkAction) forkAction.className = `fork-box${state.lastRouteKind === "action" ? " lit-action" : ""}`;
+  const forkChat = $("forkChat");
+  if (forkChat) {
+    forkChat.className = `fork-box${!state.dialogueEnabled ? " is-off" : state.lastRouteKind === "chat" ? " lit-chat" : ""}`;
+  }
+  if ($("forkChatSub")) {
+    $("forkChatSub").textContent = state.dialogueEnabled ? t("forkChatSubOn") : t("forkChatSubOff");
+  }
+  if ($("pipeRouterLang")) {
+    $("pipeRouterLang").textContent = String(state.caps?.effective_asr_language || state.asrLanguage || "auto").toUpperCase();
+  }
+
+  // Node 3: Engine RTT 4-state health
+  const ms = state.lastLatencyMs;
+  let rttState = "disabled";
+  let rttText = online ? t("online") : t("offline");
+  let fillPct = online ? 18 : 0;
+  let fillColor = "var(--accent)";
+  if (!online) {
+    rttState = "disabled";
+  } else if (ms != null) {
+    if (ms >= 1200) {
+      rttState = "danger";
+      rttText = t("rttDanger");
+      fillColor = "var(--err)";
+    } else if (ms >= 600) {
+      rttState = "warning";
+      rttText = t("rttWarn");
+      fillColor = "var(--warn-border)";
+    } else {
+      rttState = "normal";
+      rttText = t("rttNormal");
+      fillColor = "var(--accent)";
+    }
+    fillPct = Math.min(100, Math.max(8, Math.round((ms / 1600) * 100)));
+  } else {
+    rttState = "normal";
+    rttText = t("rttNormal");
+  }
+  const nodeMouth = $("nodeMouth");
+  if (nodeMouth) {
+    nodeMouth.className = `pipe-node${rttState === "danger" ? " is-danger" : rttState === "warning" ? " is-warn" : isSpeaking ? " is-active" : ""}`;
+  }
+  const rttBadge = $("pipeRttBadge");
+  if (rttBadge) rttBadge.className = `sc-status-badge sc-status-${rttState}`;
+  if ($("pipeRttBadgeText")) $("pipeRttBadgeText").textContent = rttText;
+  if ($("pipeRttVal")) $("pipeRttVal").textContent = ms != null ? `${ms} ms` : (online ? t("online") : "–");
+  const rttFill = $("pipeRttFill");
+  if (rttFill) {
+    rttFill.style.width = `${fillPct}%`;
+    rttFill.style.background = fillColor;
+  }
+
+  // Node 4: Output & Extensions (generic unless extension reports summary)
+  const spkBadge = $("pipeSpeakerBadge");
+  if (spkBadge) {
+    spkBadge.className = `sc-status-badge ${isSpeaking ? "sc-status-normal" : "sc-status-disabled"}`;
+    spkBadge.textContent = isSpeaking ? t("epSpeakerBusy") : t("epSpeakerIdle");
+  }
+
+  const exts = Array.isArray(state.caps?.extensions) ? state.caps.extensions.filter(ext => ext?.id) : [];
+  const extRow = $("pipeExtRow");
+  let extHasAlert = false;
+  if (extRow) {
+    if (exts.length === 0) {
+      extRow.classList.add("hidden");
+    } else {
+      extRow.classList.remove("hidden");
+      const firstExt = exts.find(ext => ["danger", "warning"].includes(state.extSummaries.get(ext.id)?.status))
+        || exts.find(ext => state.extSummaries.has(ext.id)) || exts[0];
+      const summary = state.extSummaries.get(firstExt.id);
+      if ($("pipeExtTitle")) $("pipeExtTitle").textContent = summary?.title || firstExt.title || firstExt.id;
+      const extBadge = $("pipeExtBadge");
+      if (extBadge) {
+        const lvl = summary?.status || "normal";
+        if (lvl === "danger" || lvl === "warning") extHasAlert = true;
+        extBadge.className = `sc-status-badge sc-status-${lvl}`;
+        extBadge.textContent = (summary?.failed ? t("extLoadFailed") : summary?.label) || t("outReady");
+      }
+    }
+  }
+
+  const outBadge = $("pipeOutBadge");
+  const outStatus = !online ? "disabled" : extHasAlert ? "warning" : "normal";
+  if (outBadge) outBadge.className = `sc-status-badge sc-status-${outStatus}`;
+  if ($("pipeOutBadgeText")) {
+    $("pipeOutBadgeText").textContent = exts.length > 0 ? t("outExtMounted")(exts.length) : t("outReady");
+  }
+
+  const sumBadge = $("pipelineSummaryBadge");
+  const sumText = $("pipelineSummaryText");
+  if (sumBadge && sumText) {
+    if (!online) {
+      sumBadge.className = "sc-status-badge sc-status-danger";
+      sumText.textContent = t("sumOffline");
+    } else if (rttState === "danger") {
+      sumBadge.className = "sc-status-badge sc-status-danger";
+      sumText.textContent = t("sumDanger");
+    } else if (rttState === "warning" || extHasAlert) {
+      sumBadge.className = "sc-status-badge sc-status-warning";
+      sumText.textContent = extHasAlert ? $("pipeExtBadge").textContent : t("sumWarn");
+    } else {
+      sumBadge.className = "sc-status-badge sc-status-normal";
+      sumText.textContent = t("sumOk");
+    }
+  }
+
+  $("arrow12")?.classList.toggle("is-flowing", isListening || isThinking || isSpeaking);
+  $("arrow23")?.classList.toggle("is-flowing", isThinking || isSpeaking);
+  $("arrow34")?.classList.toggle("is-flowing", isSpeaking);
+}
+
 function renderConvState(raw) {
   const val = String(raw || "idle").toLowerCase();
   state.convState = val;
@@ -591,6 +896,8 @@ function renderConvState(raw) {
   const text = $("stateText");
   if (pill) pill.className = `state-pill state-${val}`;
   if (text) text.textContent = t(`state_${val}`) || val.toUpperCase();
+  renderFsmFlow(val);
+  renderSignalPipeline();
 }
 
 function setStageOutcome(payload) {
@@ -638,21 +945,25 @@ function renderTimeline() {
   const list = $("timeline");
   if (!list) return;
   list.textContent = "";
-  if (state.timeline.length === 0) {
+  const filtered = state.timeline.filter(
+    (item) => state.timelineFilter === "all" || item.role === state.timelineFilter
+  );
+  if (filtered.length === 0) {
     const empty = document.createElement("li");
     empty.className = "timeline-empty";
     empty.textContent = t("noInteractions");
     list.appendChild(empty);
     return;
   }
-  for (const item of state.timeline) {
+  for (const item of filtered) {
     const li = document.createElement("li");
     li.className = "timeline-item";
     const tm = document.createElement("span");
     tm.className = "timeline-time";
     tm.textContent = item.time;
     const rl = document.createElement("span");
-    rl.className = "timeline-role";
+    const statusCls = item.role === "user" ? "normal" : item.role === "assistant" ? "warning" : "disabled";
+    rl.className = `timeline-role sc-status-badge sc-status-${statusCls}`;
     rl.textContent = item.role === "user" ? t("roleUser") : item.role === "assistant" ? t("roleAssistant") : t("roleSystem");
     const tx = document.createElement("span");
     tx.className = "timeline-text";
@@ -694,6 +1005,34 @@ function renderEngineStatus() {
   if (lat) lat.textContent = state.lastLatencyMs != null ? ` ${state.lastLatencyMs}ms` : "";
   if ($("diagWs")) $("diagWs").textContent = `${state.wsConnected ? "connected" : "closed"} / SLV: ${state.slvWsState}`;
   if ($("diagReconnects")) $("diagReconnects").textContent = String(state.reconnectCount || 0);
+  renderSignalPipeline();
+}
+
+function syncInjectModeUI() {
+  const asrTab = $("tabInjectAsr");
+  const ttsTab = $("tabInjectTts");
+  const notice = $("injectNotice");
+  const hint = $("injectEndpointHint");
+  const input = $("simInput");
+  const sendBtn = $("btnSimSend");
+  const serverLoop = Boolean(state.caps?.server_loop);
+  if (asrTab) asrTab.disabled = !state.caps || serverLoop;
+  if (sendBtn) sendBtn.disabled = !state.caps || state.injectPending;
+  if (serverLoop && state.injectMode === "asr") {
+    state.injectMode = "tts";
+  }
+  const isTts = state.injectMode === "tts";
+  asrTab?.setAttribute("aria-selected", String(!isTts));
+  ttsTab?.setAttribute("aria-selected", String(isTts));
+  asrTab?.classList.toggle("active", !isTts);
+  ttsTab?.classList.toggle("active", isTts);
+  if (notice) {
+    notice.className = `sim-notice${isTts ? " is-tts" : ""}`;
+    notice.textContent = serverLoop ? t("injectNoticeServerLoop") : (isTts ? t("injectNoticeTts") : t("injectNoticeAsr"));
+  }
+  if (hint) hint.textContent = isTts ? "POST /api/control/send_text" : "POST /api/control/inject_user_text";
+  if (input) input.placeholder = isTts ? t("simPlaceholderTts") : t("simPlaceholderAsr");
+  if (sendBtn) sendBtn.textContent = isTts ? t("injectSendTts") : t("injectSend");
 }
 
 function renderCapabilities(caps) {
@@ -708,6 +1047,10 @@ function renderCapabilities(caps) {
   const audioOut = caps.audio?.output || {};
   const inName = audioIn.resolved_name || audioIn.configured || "auto";
   if ($("stageInputDevice")) $("stageInputDevice").textContent = inName;
+  if ($("pipeInDevice")) {
+    $("pipeInDevice").textContent = inName;
+    $("pipeInDevice").title = inName;
+  }
   if ($("stageMicDot")) $("stageMicDot").className = `dot ${audioIn.active ? "ok" : "warn"}`;
   if ($("scInDot")) $("scInDot").className = `dot ${audioIn.active ? "ok" : "warn"}`;
   if ($("scInName")) {
@@ -731,6 +1074,10 @@ function renderCapabilities(caps) {
   if ($("scKwsModel")) {
     $("scKwsModel").textContent = kwShortLabel;
     $("scKwsModel").title = kwEnabled ? kwModelRaw : "";
+  }
+  if ($("pipeKwsChip")) {
+    $("pipeKwsChip").textContent = kwShortLabel;
+    $("pipeKwsChip").title = kwEnabled ? kwModelRaw : "";
   }
   const kwChip = $("scKwsLang");
   if (kwChip) {
@@ -777,6 +1124,7 @@ function renderCapabilities(caps) {
   renderAsrLanguage(caps.asr_language || state.asrLanguage);
   if (caps.acoustic_profile) renderAcousticProfile(caps.acoustic_profile);
   renderDialogueModeBadge(Boolean(caps.dialogue?.enabled));
+  syncInjectModeUI();
   renderEngineStatus();
 }
 
@@ -785,12 +1133,14 @@ function renderRecognitionStatus(data) {
     state.caps.asr_language_conflict = Boolean(data?.asr_language_conflict);
     state.caps.effective_asr_language = data?.effective_asr_language;
   }
+  renderSignalPipeline();
   if ($("asrConflict")) $("asrConflict").hidden = !data?.asr_language_conflict;
 }
 
 function renderAsrLanguage(lang) {
   const val = ["auto", "zh", "en"].includes(lang) ? lang : "auto";
   state.asrLanguage = val;
+  renderSignalPipeline();
   document.querySelectorAll(".seg-btn[data-asr-lang]").forEach((btn) => {
     const active = btn.dataset.asrLang === val;
     btn.classList.toggle("active", active);
@@ -824,6 +1174,11 @@ function renderAcousticProfile(data) {
   });
   const summaryEl = $("acousticProfileSummary");
   if (summaryEl) summaryEl.textContent = formatAcousticSummary(state.acousticData);
+  const pipeChip = $("pipeAcousticChip");
+  if (pipeChip) {
+    pipeChip.textContent = t(`acoustic_${val}`);
+    pipeChip.classList.remove("hidden");
+  }
 }
 
 // ── Audio Output Control & Device Enumeration ──────────────────────
@@ -839,6 +1194,10 @@ function renderAudioOutput(out = {}) {
   if ($("scOutName")) {
     $("scOutName").textContent = resolved;
     $("scOutName").title = tip;
+  }
+  if ($("pipeOutDevice")) {
+    $("pipeOutDevice").textContent = resolved;
+    $("pipeOutDevice").title = tip;
   }
   if ($("diagOutCfg")) $("diagOutCfg").textContent = cfgName;
   if ($("diagOutName")) {
@@ -890,6 +1249,7 @@ function renderAudioDeviceLists(data) {
     sel.textContent = "";
     const defOpt = document.createElement("option");
     defOpt.value = "auto";
+    defOpt.dataset.i18n = "systemDefault";
     defOpt.textContent = t("systemDefault");
     sel.appendChild(defOpt);
     for (const dev of outputs) {
@@ -913,6 +1273,7 @@ function renderAudioDeviceLists(data) {
     if (inputs.length === 0) {
       const li = document.createElement("li");
       li.className = "dev-empty";
+      li.dataset.i18n = "noDevices";
       li.textContent = t("noDevices");
       list.appendChild(li);
     } else {
@@ -938,7 +1299,10 @@ async function loadAudioDevices() {
     if (!resp.ok) return;
     const data = await resp.json();
     renderAudioDeviceLists(data);
-    if (data?.status?.output) renderAudioOutput(data.status.output);
+    if (data?.status?.output) {
+      if (state.caps?.audio) state.caps.audio.output = data.status.output;
+      renderAudioOutput(data.status.output);
+    }
   } catch {
     // offline / standalone fallback
   }
@@ -951,13 +1315,13 @@ async function patchAudioOutput(payload, { silent = false } = {}) {
       body: JSON.stringify(payload),
     });
     const data = await readJsonSafe(resp);
-    if (!resp.ok) {
-      toast(`${t("failed")}: ${data?.error || resp.status}`, "error");
+    if (!resp.ok || data?.ok === false) {
+      toast(data?.error || t("failed"), "error");
       renderAudioOutput(state.caps?.audio?.output || {});
       return null;
     }
     if (state.caps?.audio) state.caps.audio.output = { ...state.caps.audio.output, ...data };
-    renderAudioOutput(data);
+    renderAudioOutput(state.caps?.audio?.output || data);
     if (!silent && "device" in payload) toast(t("outputSwitched"), "ok");
     return data;
   } catch (err) {
@@ -1200,6 +1564,7 @@ async function loadModes() {
     const list = await resp.json();
     if (Array.isArray(list)) {
       state.modes = list;
+      state.currentMode = list.find(m => m.current)?.name || list[0]?.name || null;
       renderModeMenu();
     }
   } catch {
@@ -1216,9 +1581,11 @@ async function loadModeOverrides() {
   }
   group.classList.remove("hidden");
   try {
-    const resp = await apiFetch(`/api/modes/${encodeURIComponent(state.currentMode)}/overrides`);
+    const mode = state.currentMode;
+    const resp = await apiFetch(`/api/modes/${encodeURIComponent(mode)}/overrides`);
     if (!resp.ok) return;
     const data = await resp.json();
+    if (mode !== state.currentMode) return;
     const input = $("systemPromptInput");
     if (input) input.value = data?.effective?.system_prompt || "";
   } catch {
@@ -1377,7 +1744,8 @@ async function loadTtsSettings() {
       select.textContent = "";
       const def = document.createElement("option");
       def.value = "";
-      def.textContent = state.lang === "en" ? "Default voice" : "默认音色";
+      def.dataset.i18n = "defaultVoice";
+      def.textContent = t("defaultVoice");
       select.appendChild(def);
       for (const sp of items) {
         const opt = document.createElement("option");
@@ -1423,21 +1791,24 @@ function renderDialogueModeBadge(enabled) {
   badge.classList.toggle("mode-chat-on", state.dialogueEnabled);
   badge.classList.toggle("mode-action-only", !state.dialogueEnabled);
   badge.textContent = state.dialogueEnabled ? t("dialogueModeChatOn") : t("dialogueModeActionOnly");
+  renderSignalPipeline();
 }
 
 function renderRouteSourceBadge(routeKind) {
   state.lastRouteKind = routeKind === "action" || routeKind === "chat" ? routeKind : null;
   const badge = $("routeSourceBadge");
-  if (!badge) return;
-  if (!state.lastRouteKind) {
-    badge.classList.add("hidden");
-    badge.textContent = "";
-    return;
+  if (badge) {
+    if (!state.lastRouteKind) {
+      badge.classList.add("hidden");
+      badge.textContent = "";
+    } else {
+      badge.classList.remove("hidden");
+      badge.classList.toggle("route-action", state.lastRouteKind === "action");
+      badge.classList.toggle("route-chat", state.lastRouteKind === "chat");
+      badge.textContent = state.lastRouteKind === "action" ? t("routeAction") : t("routeChat");
+    }
   }
-  badge.classList.remove("hidden");
-  badge.classList.toggle("route-action", state.lastRouteKind === "action");
-  badge.classList.toggle("route-chat", state.lastRouteKind === "chat");
-  badge.textContent = state.lastRouteKind === "action" ? t("routeAction") : t("routeChat");
+  renderSignalPipeline();
 }
 
 function applyDialogueConfigForm(data) {
@@ -1508,21 +1879,32 @@ function handleWsMessage(msg) {
     if (data.pipeline_mode) renderPipelineControls(data.pipeline_mode);
     if (Array.isArray(data.modes) && data.modes.length > 0) {
       state.modes = data.modes;
-      state.currentMode = data.mode || data.modes[0].name;
+      const next = data.mode || data.modes[0].name;
+      if (next !== state.currentMode) {
+        state.currentMode = next;
+        loadModeOverrides();
+      }
       renderModeMenu();
     }
     renderEngineStatus();
   } else if (ev === "on_state_change") {
     renderConvState(data?.state);
+  } else if (ev === "on_slv_reconnect" && Number.isInteger(data?.count)) {
+    state.reconnectCount = data.count;
+    state.lastLatencyMs = null;
+    renderEngineStatus();
   } else if (ev === "stats" && data) {
     state.slvWsState = data.slv_ws_state || "unknown";
+    if (state.slvWsState !== "open") state.lastLatencyMs = null;
     renderEngineStatus();
-  } else if (ev === "latency" && data && (data.kind === "rtt" || data.kind === "ttft")) {
+  } else if (ev === "latency" && data && data.kind === "rtt" && Number.isFinite(data.ms) && data.ms >= 0) {
     state.lastLatencyMs = data.ms;
     renderEngineStatus();
   } else if (ev === "on_mic_rms" && data) {
-    const val = Number(data.rms ?? data.value ?? 0);
-    if (Number.isFinite(val)) state.targetRms = Math.min(1, Math.max(0.05, val * 3.5));
+    if (Number.isFinite(data.rms)) {
+      state.targetRms = Math.min(1, Math.max(0, data.rms * 3.5));
+      renderVuBars(data.rms);
+    }
   } else if (ev === "on_user_partial") {
     const u = $("captionUser");
     if (u && data) {
@@ -1544,15 +1926,15 @@ function handleWsMessage(msg) {
     setAssistantCaption(state.assistantStream);
   } else if (ev === "on_assistant_done") {
     if (state.assistantStream.trim()) pushTimeline("assistant", state.assistantStream);
-  } else if (ev === "on_mode_change" && data?.mode) {
-    state.currentMode = data.mode;
+  } else if (ev === "on_mode_change" && data?.name && data.name !== state.currentMode) {
+    state.currentMode = data.name;
+    renderModeMenu();
+    loadModeOverrides();
   } else if (ev === "on_dialogue_config_change" && data) {
     applyDialogueConfigForm(data);
-  } else if (ev === "on_showroom_route" && data) {
-    renderRouteSourceBadge(data.route_kind);
   } else if (ev === "on_audio_output_change" && data) {
     if (state.caps?.audio) state.caps.audio.output = { ...state.caps.audio.output, ...data };
-    renderAudioOutput(data);
+    renderAudioOutput(state.caps?.audio?.output || data);
   } else if (ev === "on_acoustic_profile_change" && data) {
     if (state.caps) state.caps.acoustic_profile = data;
     renderAcousticProfile(data);
@@ -1576,6 +1958,9 @@ function connectWs() {
     ws = new WebSocket(`${proto}//${location.host}/ws`);
   } catch {
     state.wsConnected = false;
+    renderVuBars(0);
+    state.slvWsState = "unknown";
+    state.lastLatencyMs = null;
     renderEngineStatus();
     state.wsRetryTimer = window.setTimeout(connectWs, 2500);
     return;
@@ -1595,11 +1980,17 @@ function connectWs() {
   ws.addEventListener("close", () => {
     if (pageRequests.signal.aborted || ws !== state.ws) return;
     state.wsConnected = false;
+    renderVuBars(0);
+    state.slvWsState = "unknown";
+    state.lastLatencyMs = null;
     renderEngineStatus();
     state.wsRetryTimer = window.setTimeout(connectWs, 2500);
   });
   ws.addEventListener("error", () => {
     state.wsConnected = false;
+    renderVuBars(0);
+    state.slvWsState = "unknown";
+    state.lastLatencyMs = null;
     renderEngineStatus();
   });
 }
@@ -1689,6 +2080,7 @@ async function loadExtensions(extensions) {
         return () => state.wsListeners.get(eventName)?.delete(handler);
       },
       setStageOutcome,
+      setRouteSource: renderRouteSourceBadge,
       openSettingsTab(tabId) {
         openDrawer(tabId || ownTabId || "voice");
       },
@@ -1709,6 +2101,12 @@ async function loadExtensions(extensions) {
         state.langListeners.add(cb);
         return () => state.langListeners.delete(cb);
       },
+      setExtensionSummary(summary) {
+        if (summary && typeof summary === "object") {
+          state.extSummaries.set(ext.id, summary);
+          renderSignalPipeline();
+        }
+      },
     };
 
     try {
@@ -1725,6 +2123,7 @@ async function loadExtensions(extensions) {
     } catch (err) {
       console.warn(`[console] extension "${ext.id}" failed to mount:`, err);
       const fallbackEl = slotEls.side_panel || slotEls.settings_tab || slotEls.header_badge;
+      ctx.setExtensionSummary({ status: "danger", failed: true });
       renderDegraded(fallbackEl, ext, err);
     }
   }
@@ -1793,16 +2192,44 @@ function bindEvents() {
     const open = bar.classList.contains("hidden");
     bar.classList.toggle("hidden", !open);
     $("btnToggleSim")?.setAttribute("aria-expanded", String(open));
-    if (open) $("simInput")?.focus();
+    if (open) {
+      syncInjectModeUI();
+      $("simInput")?.focus();
+    }
+  });
+
+  document.querySelectorAll("[data-inject-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (btn.disabled) return;
+      state.injectMode = btn.dataset.injectMode === "tts" ? "tts" : "asr";
+      syncInjectModeUI();
+      $("simInput")?.focus();
+    });
   });
 
   $("simBar")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const input = $("simInput");
     const text = (input?.value || "").trim();
-    if (!text) return;
-    const res = await postControl("/api/control/send_text", { text });
-    if (res && input) input.value = "";
+    if (!text || state.injectPending || !state.caps || (state.caps.server_loop && state.injectMode === "asr")) return;
+    state.injectPending = true;
+    syncInjectModeUI();
+    const original = input.value;
+    const endpoint = state.injectMode === "tts" ? "/api/control/send_text" : "/api/control/inject_user_text";
+    const res = await postControl(endpoint, { text });
+    state.injectPending = false;
+    syncInjectModeUI();
+    if (res?.ok && input.value === original) input.value = "";
+  });
+
+  $("tlFilterTabs")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-tl-filter]");
+    if (!btn) return;
+    state.timelineFilter = btn.dataset.tlFilter || "all";
+    $("tlFilterTabs").querySelectorAll("button").forEach((b) => {
+      b.classList.toggle("active", b === btn);
+    });
+    renderTimeline();
   });
 
   $("btnClearTimeline")?.addEventListener("click", () => {
@@ -2160,6 +2587,7 @@ async function boot() {
   applyLang(state.lang, false);
   bindEvents();
   resizeWaveform();
+  renderVuBars(0);
   startWaveLoop();
 
   // Mark caption placeholder initially

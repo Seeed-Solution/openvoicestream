@@ -237,6 +237,7 @@ async def test_routes_and_protected_dom_ids(unused_tcp_port):
         assert _extract_ids(debug_html) == expected_ids
         assert "waveCanvas" in console_html
         assert caps["default_view"] == "debug"
+        assert caps["server_loop"] is False
         assert caps["extensions"] == []
         assert caps["audio"]["input"]["configured"] == "mock-mic"
     finally:
@@ -317,3 +318,24 @@ def test_runtime_kws_status_language_profiles_and_audio_offline():
         "input": {"configured": "USB-Mic-Test", "resolved_name": "USB-Mic-Test", "resolution_source": "explicit", "sample_rate": 16000, "active": False},
         "output": {"configured": "USB-Spk-Test", "resolved_name": "USB-Spk-Test", "resolution_source": "explicit", "sample_rate": 24000, "active": False, "volume": 100, "muted": False},
     }
+
+
+def test_console_generic_assets_and_sensecraft_contract():
+    directory = _DASHBOARD_HTML.parent / "console"
+    html = (directory / "console.html").read_text()
+    css = (directory / "console.css").read_text()
+    js = (directory / "console.js").read_text()
+    host = (directory.parents[1] / "console_host.py").read_text()
+    for source in (html, css, js, host):
+        assert not re.search(r"reachy|机械臂|arm|showroom|action_bridge", source, re.I)
+    for theme in ("light", "dark"):
+        block = re.search(rf'html\[data-theme="{theme}"\]\s*\{{([^}}]+)\}}', css)
+        assert block and "--sc-color-primary:" in block[1]
+    assert "var(--sc-color-primary)" in css
+    for level in ("normal", "warning", "danger", "disabled"):
+        assert f".sc-status-badge.sc-status-{level}" in css
+    ids = _extract_ids(html)
+    for name in ("signalPipeline", "nodeEar", "nodeRouter", "nodeMouth", "nodeOut",
+                 "pipeExtRow", "slotSidePanel", "slotHeaderBadge", "fsmFlow",
+                 "tlFilterTabs", "tabInjectAsr", "tabInjectTts"):
+        assert ids.count(name) == 1

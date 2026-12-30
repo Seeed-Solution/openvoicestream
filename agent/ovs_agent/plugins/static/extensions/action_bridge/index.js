@@ -79,8 +79,14 @@ const I18N = {
     defaultAuthHint: "外部动作服务已开启鉴权，请在配对设置中填入外部接入码。",
     defaultOfflineErr: (err) => `外部动作服务离线或目录同步失败：${err}`,
     notSyncedUrl: "—",
-    runStarted: "running",
-    runIdle: "idle",
+    execUnknown: "执行状态未知，请确认现场情况",
+    execIdle: "当前状态：空闲待命（由语音指令自动触发）",
+    execRunning: (key) => `正在执行：${key}（可随时语音打断）`,
+    searchPlaceholder: "筛选动作名或语音口令…",
+    manualUnlockLabel: "允许点按测试",
+    manualTriggerBtn: "试触发",
+    manualLockHint: "需先勾选「允许点按测试」防止误触",
+    noMatchedActions: "没有匹配的动作",
   },
   en: {
     panelTitle: "Action Bridge",
@@ -156,8 +162,14 @@ const I18N = {
     defaultAuthHint: "The external action service requires an access token. Enter it in pairing settings.",
     defaultOfflineErr: (err) => `External action service offline or sync failed: ${err}`,
     notSyncedUrl: "—",
-    runStarted: "running",
-    runIdle: "idle",
+    execUnknown: "Execution status unknown. Check the device.",
+    execIdle: "Idle — triggered automatically by voice commands",
+    execRunning: (key) => `Running: ${key} (voice stop anytime)`,
+    searchPlaceholder: "Filter action name or phrase…",
+    manualUnlockLabel: "Unlock Test Click",
+    manualTriggerBtn: "Trigger",
+    manualLockHint: "Enable 'Unlock Test Click' first to prevent accidental motion",
+    noMatchedActions: "No matching action",
   },
 };
 
@@ -179,7 +191,11 @@ function createInstance(ctx) {
   let status = null;
   let urlDirty = false;
   let hasToken = false;
-  let activeRunningAction = null;
+  let triggerPending = false;
+  let catalogKey = "";
+  let statusUnavailable = false;
+  let manualUnlocked = false;
+  let searchQuery = "";
   let lastProjectedKey = "";
   let feedbackState = null; // { kind: "ok"|"warn"|"err"|"info", text: string }
 
@@ -424,13 +440,18 @@ function createInstance(ctx) {
     const route = st?.last_route;
     if (!res && !route) return;
     const key = JSON.stringify({
-      r: res ? [res.request_id, res.action, res.started, res.code, res.source, res.spoken_text] : null,
+      r: res ? [res.ts, res.action, res.started, res.code, res.source, res.spoken_text] : null,
       rt: route ? [route.kind, route.action, route.text] : null,
     });
     if (key === lastProjectedKey) return;
     lastProjectedKey = key;
 
-    if (res) {
+    if (route?.kind === "STOP" && (!res || route.ts >= res.ts)) {
+      ctx.setStageOutcome({
+        kind: "idle", tag: t.stopSent,
+        detail: route.text ? t.stageDetailVoice(route.text) : t.stageDetailStop,
+      });
+    } else if (res) {
       const actName = res.action || (route && route.action) || "action";
       if (res.started) {
         ctx.setStageOutcome({
@@ -495,11 +516,35 @@ function createInstance(ctx) {
     const st = status || { paired: false, has_token: false, catalog: {} };
     const cat = st.catalog || {};
     const summary = computeStatusSummary(st);
+    const active = Array.isArray(cat.active) ? cat.active : [];
+    const execution = statusUnavailable ? null : st.execution;
+    const activeRunningAction = execution?.status === "running" ? execution.action : null;
+    if (statusUnavailable) {
+      summary.kind = "offline";
+      summary.badgeText = summary.shortText = t.statusOffline;
+      summary.syncText = t.syncFail;
+    }
+    if (!st.paired || summary.kind !== "connected" || !active.length) manualUnlocked = false;
 
-    // 1. Header badge
+    // 1. Header badge & top pipeline summary
     if (badgeBtn && badgeTextEl) {
       badgeBtn.className = `ab-badge ab-badge--${summary.kind}`;
       badgeTextEl.textContent = summary.badgeText;
+    }
+    if (typeof ctx.setExtensionSummary === "function") {
+      const scKind =
+        summary.kind === "connected"
+          ? "normal"
+          : summary.kind === "auth" || summary.kind === "pending"
+            ? "warning"
+            : summary.kind === "offline"
+              ? "danger"
+              : "disabled";
+      ctx.setExtensionSummary({
+        title: t.panelTitle,
+        status: scKind,
+        label: summary.badgeText,
+      });
     }
 
     // 2. Side panel
@@ -513,7 +558,7 @@ function createInstance(ctx) {
     if (sideRefs.alert) {
       if (st.paired && st.auth_required) {
         sideRefs.alert.className = "ab-alert";
-        sideRefs.alert.textContent = st.auth_hint || t.defaultAuthHint;
+        sideRefs.alert.textContent = t.defaultAuthHint;
       } else if (st.paired && cat.last_sync_ok === false && cat.last_error) {
         sideRefs.alert.className = "ab-alert ab-alert--err";
         sideRefs.alert.textContent = t.defaultOfflineErr(cat.last_error);
@@ -523,7 +568,10 @@ function createInstance(ctx) {
       }
     }
 
-    if (sideRefs.body) {
+    // Keep controls and the scrolled list mounted across status-only updates.
+    const nextKey = JSON.stringify([st.paired, st.base_url, active, active.length ? null : ctx.getLang()]);
+    if (sideRefs.body && nextKey !== catalogKey) {
+      catalogKey = nextKey;
       sideRefs.body.textContent = "";
       if (!st.paired) {
         const onboard = makeEl("div", "ab-onboard");
@@ -543,34 +591,108 @@ function createInstance(ctx) {
         sideRefs.body.appendChild(onboard);
         sideRefs.foot?.classList.add("hidden");
       } else {
-        const active = Array.isArray(cat.active) ? cat.active : [];
         if (active.length === 0) {
           sideRefs.body.appendChild(makeEl("div", "ab-empty-actions", t.noActions));
         } else {
+          const execBar = makeEl("div", "ab-exec-bar");
+          execBar.dataset.testid = "ab-exec-bar";
+          execBar.setAttribute("role", "status");
+
+          const controls = makeEl("div", "ab-catalog-controls");
+          const searchInput = makeEl("input", "ab-search-input");
+          searchInput.id = "abSearchInput";
+          searchInput.type = "search";
+          searchInput.placeholder = t.searchPlaceholder;
+          searchInput.value = searchQuery;
+          searchInput.dataset.testid = "ab-search-input";
+
+          const unlockLabel = makeEl("label", "ab-manual-toggle");
+          unlockLabel.title = t.manualLockHint;
+          const unlockCb = makeEl("input");
+          unlockCb.id = "abUnlockManual";
+          unlockCb.type = "checkbox";
+          unlockCb.checked = manualUnlocked;
+          unlockCb.dataset.testid = "ab-manual-unlock";
+          unlockLabel.append(unlockCb, makeEl("span", "", t.manualUnlockLabel));
+          controls.append(searchInput, unlockLabel);
+
           const grid = makeEl("div", "ab-actions-grid");
           grid.dataset.testid = "ab-actions-grid";
-          active.forEach((act) => {
-            const btn = makeEl("button", "ab-action-card");
-            btn.type = "button";
-            btn.dataset.actionKey = act.key;
-            btn.title = t.actionTitle(act.key);
-            if (activeRunningAction === act.key) btn.classList.add("is-running");
-            btn.appendChild(makeEl("span", "ab-action-key", act.key));
-            const firstPhrase =
-              Array.isArray(act.phrases) && act.phrases.length > 0 ? act.phrases[0] : "";
-            if (firstPhrase) {
-              btn.appendChild(makeEl("span", "ab-action-phrase", firstPhrase));
+
+          const renderCatalogList = (items) => {
+            const t = dict();
+            grid.textContent = "";
+            const q = searchQuery.trim().toLowerCase();
+            const filtered = items.filter((act) => {
+              if (!q) return true;
+              const keyHit = String(act.key || "").toLowerCase().includes(q);
+              const phraseHit = Array.isArray(act.phrases) && act.phrases.some((p) => String(p).toLowerCase().includes(q));
+              return keyHit || phraseHit;
+            });
+            if (filtered.length === 0) {
+              grid.appendChild(makeEl("div", "ab-empty-actions", t.noMatchedActions));
+              return;
             }
-            btn.addEventListener("click", () => handleTriggerAction(act, btn));
-            grid.appendChild(btn);
+            filtered.forEach((act) => {
+              const btn = makeEl("button", "ab-action-card");
+              btn.type = "button";
+              btn.dataset.actionKey = act.key;
+              btn.disabled = !manualUnlocked || triggerPending;
+              btn.title = manualUnlocked ? t.actionTitle(act.key) : t.manualLockHint;
+              if (!statusUnavailable && status?.execution?.status === "running" && status.execution.action === act.key) btn.classList.add("is-running");
+
+              const info = makeEl("div", "ab-action-info");
+              info.appendChild(makeEl("span", "ab-action-key", act.key));
+              const phrases = Array.isArray(act.phrases) ? act.phrases.slice(0, 3) : [];
+              if (phrases.length > 0) {
+                const phWrap = makeEl("div", "ab-action-phrases");
+                phrases.forEach((p) => phWrap.appendChild(makeEl("span", "ab-action-phrase", p)));
+                info.appendChild(phWrap);
+              }
+              const cta = makeEl("span", "ab-action-cta", t.manualTriggerBtn);
+              btn.append(info, cta);
+              btn.addEventListener("click", () => handleTriggerAction(act));
+              grid.appendChild(btn);
+            });
+          };
+
+          searchInput.addEventListener("input", () => {
+            searchQuery = searchInput.value;
+            renderCatalogList(active);
           });
-          sideRefs.body.appendChild(grid);
+          unlockCb.addEventListener("change", () => {
+            manualUnlocked = unlockCb.checked;
+            renderCatalogList(active);
+          });
+
+          renderCatalogList(active);
+          sideRefs.body.append(execBar, controls, grid);
+          Object.assign(sideRefs, { execBar, searchInput, unlockLabel, unlockCb, grid });
         }
-        if (sideRefs.foot) {
-          sideRefs.foot.classList.remove("hidden");
-          if (sideRefs.footUrlVal) sideRefs.footUrlVal.textContent = st.base_url || t.notSyncedUrl;
-          if (sideRefs.footSyncVal) sideRefs.footSyncVal.textContent = summary.syncText;
-        }
+      }
+    }
+    if (sideRefs.foot && st.paired) {
+      sideRefs.foot.classList.remove("hidden");
+      sideRefs.footUrlVal.textContent = st.base_url || t.notSyncedUrl;
+      sideRefs.footSyncVal.textContent = summary.syncText;
+    }
+    if (sideRefs.grid?.isConnected) {
+      const { execBar, searchInput, unlockLabel, unlockCb, grid } = sideRefs;
+      execBar.classList.toggle("is-running", Boolean(activeRunningAction));
+      execBar.textContent = activeRunningAction ? t.execRunning(activeRunningAction)
+        : execution?.status === "idle" ? t.execIdle : t.execUnknown;
+      searchInput.placeholder = t.searchPlaceholder;
+      unlockLabel.title = t.manualLockHint;
+      unlockLabel.lastElementChild.textContent = t.manualUnlockLabel;
+      unlockCb.checked = manualUnlocked;
+      unlockCb.disabled = summary.kind !== "connected";
+      const empty = grid.querySelector(".ab-empty-actions");
+      if (empty) empty.textContent = t.noMatchedActions;
+      for (const btn of grid.querySelectorAll(".ab-action-card")) {
+        btn.disabled = !manualUnlocked || triggerPending;
+        btn.title = manualUnlocked ? t.actionTitle(btn.dataset.actionKey) : t.manualLockHint;
+        btn.classList.toggle("is-running", btn.dataset.actionKey === activeRunningAction);
+        btn.querySelector(".ab-action-cta").textContent = t.manualTriggerBtn;
       }
     }
 
@@ -639,6 +761,10 @@ function createInstance(ctx) {
         do {
           refreshPending = false;
           ok = await readStatus(silent);
+          if (!ok && !refreshPending && !destroyed) {
+            statusUnavailable = true;
+            renderAll();
+          }
         } while (refreshPending && !destroyed);
         return ok;
       } finally {
@@ -664,8 +790,13 @@ function createInstance(ctx) {
       const data = await readJson(resp);
       if (!data || !data.ok) return false;
       if (destroyed || refreshPending) return false;
+      if (status?.base_url !== data.base_url) {
+        manualUnlocked = false;
+        searchQuery = "";
+      }
+      statusUnavailable = false;
       status = data;
-      projectOutcomeFromStatus(data);
+      if (data.paired) projectOutcomeFromStatus(data);
       renderAll();
       return true;
     } catch (err) {
@@ -694,7 +825,8 @@ function createInstance(ctx) {
         return;
       }
       if (resp.ok && data.ok) {
-        activeRunningAction = null;
+        if (status) status.execution = { status: "idle" };
+        renderAll();
         ctx.toast(t.stopSent, "ok");
         // Consume the last action snapshot before publishing the stop result.
         // A slow button refresh must not replace the stop with stale success.
@@ -715,11 +847,11 @@ function createInstance(ctx) {
     }
   }
 
-  async function handleTriggerAction(act, btnEl) {
+  async function handleTriggerAction(act) {
+    if (!manualUnlocked || triggerPending || destroyed) return;
     const t = dict();
-    btnEl.disabled = true;
-    activeRunningAction = act.key;
-    btnEl.classList.add("is-running");
+    triggerPending = true;
+    renderAll();
     ctx.setStageOutcome({
       kind: "ok",
       tag: t.stageTagHit(act.key),
@@ -733,11 +865,10 @@ function createInstance(ctx) {
       });
       const data = await readJson(resp);
       if (resp.status === 401) {
-        activeRunningAction = null;
         ctx.toast(t.authNeededBtn, "error");
         return;
       }
-      if (data.started) {
+      if (resp.ok && data.started) {
         ctx.toast(t.triggerOkToast(act.key), "ok");
         ctx.setStageOutcome({
           kind: "ok",
@@ -746,7 +877,6 @@ function createInstance(ctx) {
           reply: data.spoken_text || "",
         });
       } else {
-        activeRunningAction = null;
         const msg = data.spoken_text || data.code || `HTTP ${resp.status}`;
         ctx.toast(t.triggerFailToast(msg), "error");
         ctx.setStageOutcome({
@@ -758,12 +888,10 @@ function createInstance(ctx) {
       }
       await refreshStatus({ silent: true });
     } catch (err) {
-      activeRunningAction = null;
       ctx.toast(t.triggerErrToast(err?.message || err), "error");
     } finally {
-      if (!destroyed) {
-        btnEl.disabled = false;
-      }
+      triggerPending = false;
+      renderAll();
     }
   }
 
@@ -803,7 +931,7 @@ function createInstance(ctx) {
         const names = Array.isArray(data.actions) ? data.actions.map((a) => a.key).join(", ") : "";
         setFeedback("ok", t.testOk(data.http_status, data.action_count ?? 0, names));
       } else if (data.auth_required) {
-        setFeedback("warn", data.error || t.testAuthWarn);
+        setFeedback("warn", t.testAuthWarn);
       } else {
         setFeedback("err", t.testFail(data.error || data.message || `HTTP ${resp.status}`));
       }
@@ -838,11 +966,16 @@ function createInstance(ctx) {
         return;
       }
       urlDirty = false;
-      activeRunningAction = null;
+      manualUnlocked = false;
+      searchQuery = "";
+      catalogKey = "";
+      statusUnavailable = false;
+      if (statusRequest) refreshPending = true;
       if (setRefs.tokInput) setRefs.tokInput.value = "";
       if (setRefs.clearTok) setRefs.clearTok.checked = false;
       status = data;
       renderAll();
+      scheduleRefresh();
       setFeedback("ok", t.saveOk);
       ctx.toast(t.saveToast, "ok");
     } catch (err) {
@@ -867,7 +1000,11 @@ function createInstance(ctx) {
         return;
       }
       urlDirty = false;
-      activeRunningAction = null;
+      manualUnlocked = false;
+      searchQuery = "";
+      catalogKey = "";
+      statusUnavailable = false;
+      if (statusRequest) refreshPending = true;
       if (setRefs.tokInput) setRefs.tokInput.value = "";
       if (setRefs.clearTok) setRefs.clearTok.checked = false;
       status = data;
@@ -885,12 +1022,19 @@ function createInstance(ctx) {
   if (typeof ctx.onLangChange === "function") {
     cleanups.push(
       ctx.onLangChange(() => {
-        if (feedbackState) setFeedback(feedbackState.kind, feedbackState.text);
+        if (feedbackState) setFeedback(null, "");
+        lastProjectedKey = "";
+        if (status?.paired) projectOutcomeFromStatus(status);
         renderAll();
       })
     );
   }
   if (typeof ctx.onWsEvent === "function") {
+    cleanups.push(ctx.onWsEvent("on_showroom_route", (data) => {
+      ctx.setRouteSource?.(data?.route_kind);
+      scheduleRefresh();
+    }));
+    cleanups.push(ctx.onWsEvent("on_user_stop_intent", scheduleRefresh));
     cleanups.push(ctx.onWsEvent("on_user_utterance", scheduleRefresh));
     cleanups.push(ctx.onWsEvent("on_state_change", scheduleRefresh));
   }

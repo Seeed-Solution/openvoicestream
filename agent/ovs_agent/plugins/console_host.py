@@ -221,8 +221,11 @@ class ConsoleHost:
         tr_backend = str(getattr(cfg, "translator_backend", "") or "").strip().lower()
         asr_lang = str((getattr(cfg, "slv_config", None) or {}).get("asr_language") or "auto")
         doa = next((p for p in (getattr(app, "plugins", ()) or ()) if getattr(p, "is_doa_lock", False)), None)
+        fn = getattr(cfg, "server_loop_enabled", None)
+        server_loop = bool(fn()) if callable(fn) else bool(getattr(cfg, "server_loop", False))
         return {
             "default_view": self.default_view(), "app_name": app_name, "pipeline_mode": pipeline_mode,
+            "server_loop": server_loop,
             "effective_asr_language": wakeword.get("effective_asr_language", asr_lang),
             "asr_language_conflict": bool(wakeword.get("asr_language_conflict")), "asr_language": asr_lang,
             "doa_lock": doa.status() if doa is not None else None,

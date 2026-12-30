@@ -121,6 +121,7 @@ class ShowroomService:
         self._reachy_utterance_dedup_window_s: float = 3.0
         # Active arm run tracking for auto-sleep deferral (P0 #2).
         self._active_run_id: str | None = None
+        self._active_action: str | None = None
         self._active_run_started_at: float = 0.0
         self._active_run_expected_duration_s: float | None = None
         self._active_run_poll_failures: int = 0
@@ -238,6 +239,31 @@ class ShowroomService:
                 return True
         return False
 
+    async def _read_run_status(self, run_id: str) -> str | None:
+        try:
+            info = await self.arm_client.get_run(
+                run_id, timeout_s=min(self.config.arm.connect_timeout_s, 1.0)
+            )
+        except Exception:
+            return None
+        if not isinstance(info, dict) or info.get("run_id", run_id) != run_id:
+            return None
+        status = info.get("status")
+        return status if isinstance(status, str) else None
+
+    async def execution_snapshot(self) -> dict[str, str | None]:
+        """Observe execution without consuming the auto-sleep poll failure budget."""
+        run_id = self._active_run_id
+        if run_id:
+            status = await self._read_run_status(run_id)
+            # A stop or a new trigger may have completed during the request.
+            if run_id == self._active_run_id:
+                if status == "running":
+                    return {"status": "running", "action": self._active_action}
+                if status in _TERMINAL_RUN_STATUSES:
+                    self._clear_active_run()
+        return {"status": "unknown" if self._active_run_id else "idle", "action": None}
+
     async def is_arm_run_active(self) -> bool:
         """Return True while the last triggered arm run is still active (for auto-sleep deferral).
 
@@ -262,22 +288,15 @@ class ShowroomService:
             self._clear_active_run()
             return False
 
-        try:
-            info = await self.arm_client.get_run(
-                run_id,
-                timeout_s=min(self.config.arm.connect_timeout_s, 1.0),
-            )
-        except Exception:
-            info = None
-
-        if isinstance(info, dict):
-            status = info.get("status")
-            if status in _TERMINAL_RUN_STATUSES:
-                self._clear_active_run()
-                return False
-            if status == "running":
-                self._active_run_poll_failures = 0
-                return True
+        status = await self._read_run_status(run_id)
+        if run_id != self._active_run_id:
+            return bool(self._active_run_id)
+        if status in _TERMINAL_RUN_STATUSES:
+            self._clear_active_run()
+            return False
+        if status == "running":
+            self._active_run_poll_failures = 0
+            return True
 
         # Unreachable or malformed run status -> enforce bounded cap so auto-sleep isn't wedged forever.
         self._active_run_poll_failures += 1
@@ -297,6 +316,7 @@ class ShowroomService:
 
     def _clear_active_run(self) -> None:
         self._active_run_id = None
+        self._active_action = None
         self._active_run_started_at = 0.0
         self._active_run_expected_duration_s = None
         self._active_run_poll_failures = 0
@@ -1002,6 +1022,7 @@ class ShowroomService:
         if resp.is_running_accepted:
             self._arm_auth_required = False
             self._active_run_id = resp.run_id
+            self._active_action = action_key
             self._active_run_started_at = time.monotonic()
             self._active_run_expected_duration_s = resp.expected_duration_s
             self._active_run_poll_failures = 0

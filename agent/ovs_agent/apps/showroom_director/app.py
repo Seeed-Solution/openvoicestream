@@ -720,7 +720,8 @@ class ShowroomDirectorApp(MultiModeApp):
     async def _api_showroom_status(self, request: Any) -> Any:  # noqa: ARG002
         from aiohttp import web
 
-        return web.json_response(self._build_showroom_status_payload())
+        execution = await self.showroom_service.execution_snapshot()
+        return web.json_response({**self._build_showroom_status_payload(), "execution": execution})
 
     async def _api_showroom_arm_test(self, request: Any) -> Any:
         from aiohttp import web
