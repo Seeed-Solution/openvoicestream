@@ -391,6 +391,12 @@ class DebugDashboardPlugin(Plugin):
             )
         except Exception:
             logger.debug("load_agent_settings_overrides skipped", exc_info=True)
+        try:
+            from .dialogue_config_api import restore_dialogue_config
+
+            restore_dialogue_config(self.app)
+        except Exception:
+            logger.debug("restore_dialogue_config skipped", exc_info=True)
 
         return True
 
@@ -475,6 +481,7 @@ class DebugDashboardPlugin(Plugin):
             else:
                 protected = (
                     request.path.startswith("/api/control/")
+                    or request.path.startswith("/api/dialogue/")
                     or (request.method != "GET" and request.path == "/api/audio/output")
                     or any(request.path.startswith(prefix) for prefix in extra_prefixes)
                 )
@@ -493,6 +500,9 @@ class DebugDashboardPlugin(Plugin):
         if callable(hook):
             hook(web_app, self)
         self.console.mount(web_app)
+        from .dialogue_config_api import register_dialogue_config_routes
+
+        register_dialogue_config_routes(web_app, self)
         web_app.router.add_get("/ws", self._handle_ws)
 
         # MCP configuration and sandbox endpoints
@@ -610,6 +620,7 @@ class DebugDashboardPlugin(Plugin):
                     "on_prefix_cache_disabled", self._on_bus_prefix_cache_disabled
                 )
                 bus.subscribe("on_echo_recovery", self._on_bus_echo_recovery)
+                bus.subscribe("on_showroom_route", self._on_bus_showroom_route)
             except Exception:  # pragma: no cover - defensive
                 logger.debug("event bus subscribe failed", exc_info=True)
 
@@ -627,6 +638,7 @@ class DebugDashboardPlugin(Plugin):
                     "on_prefix_cache_disabled", self._on_bus_prefix_cache_disabled
                 )
                 bus.unsubscribe("on_echo_recovery", self._on_bus_echo_recovery)
+                bus.unsubscribe("on_showroom_route", self._on_bus_showroom_route)
             except Exception:  # pragma: no cover - defensive
                 pass
 
@@ -3355,6 +3367,9 @@ class DebugDashboardPlugin(Plugin):
 
     def _on_bus_echo_recovery(self, data: Any) -> None:
         self._schedule_broadcast("on_echo_recovery", data)
+
+    def _on_bus_showroom_route(self, data: Any) -> None:
+        self._schedule_broadcast("on_showroom_route", data)
 
     async def _api_llm_probe(self, request):  # noqa: ANN001
         from aiohttp import web

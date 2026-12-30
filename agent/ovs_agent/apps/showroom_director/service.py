@@ -130,6 +130,7 @@ class ShowroomService:
         # End-to-end in-memory observability snapshots for :18000 status panel.
         self.last_asr: dict[str, Any] | None = None
         self.last_route: dict[str, Any] | None = None
+        self.last_route_kind: str | None = None
         self.last_arm_result: dict[str, Any] | None = None
         self._arm_auth_required: bool = False
 
@@ -154,14 +155,46 @@ class ShowroomService:
             "ts": time.time(),
         }
 
-    def record_route(self, kind: str, action: str | None, text: str) -> None:
-        """Record the latest routing outcome (ACTION / STOP / BLOCKED / AMBIGUOUS / UNKNOWN)."""
-        self.last_route = {
-            "kind": kind,
+    def _emit_route_event(self, payload: dict[str, Any]) -> None:
+        bus = getattr(self.app, "events", None) if self.app is not None else None
+        emit = getattr(bus, "emit", None)
+        if callable(emit):
+            try:
+                emit("on_showroom_route", payload)
+            except Exception:
+                logger.debug("on_showroom_route emit failed", exc_info=True)
+
+    def record_route_kind(
+        self, route_kind: str, *, action: str | None = None, text: str = ""
+    ) -> None:
+        """Record coarse track ('action' | 'chat') and broadcast to /console."""
+        self.last_route_kind = route_kind
+        self._emit_route_event({
+            "route_kind": route_kind,
             "action": action,
             "text": (text or "").strip(),
             "ts": time.time(),
+        })
+
+    def record_route(self, kind: str, action: str | None, text: str) -> None:
+        """Record the latest routing outcome (ACTION / STOP / BLOCKED / AMBIGUOUS / UNKNOWN)."""
+        cleaned = (text or "").strip()
+        ts = time.time()
+        self.last_route = {
+            "kind": kind,
+            "action": action,
+            "text": cleaned,
+            "ts": ts,
         }
+        if kind in ("ACTION", "STOP"):
+            self.last_route_kind = "action"
+            self._emit_route_event({
+                "route_kind": "action",
+                "kind": kind,
+                "action": action,
+                "text": cleaned,
+                "ts": ts,
+            })
 
     def record_arm_result(
         self,

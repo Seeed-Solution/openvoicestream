@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .audio_api import AudioOutputApi, _empty_audio_status
+from .dialogue_config_api import dialogue_capabilities
 
 ExtensionSlot = Literal["header_badge", "side_panel", "settings_tab"]
 
@@ -214,25 +215,18 @@ class ConsoleHost:
         if audio is None:
             audio = _empty_audio_status(cfg)
 
-        has_tts_attr = getattr(app, "has_tts", None)
-        cfg_tts = getattr(cfg, "tts_enabled", None)
-        slv = getattr(app, "slv", None)
-        has_tts = (
-            has_tts_attr if isinstance(has_tts_attr, bool)
-            else cfg_tts if isinstance(cfg_tts, bool)
-            else bool(getattr(slv, "ws_url", None) or getattr(cfg, "slv_http_base", None) or getattr(cfg, "slv_url", None))
-        )
-
+        has_tts_attr, cfg_tts, slv = getattr(app, "has_tts", None), getattr(cfg, "tts_enabled", None), getattr(app, "slv", None)
+        has_tts = has_tts_attr if isinstance(has_tts_attr, bool) else cfg_tts if isinstance(cfg_tts, bool) else bool(getattr(slv, "ws_url", None) or getattr(cfg, "slv_http_base", None) or getattr(cfg, "slv_url", None))
         tr_backend = str(getattr(cfg, "translator_backend", "") or "").strip().lower()
         asr_lang = str((getattr(cfg, "slv_config", None) or {}).get("asr_language") or "auto")
         doa = next((p for p in (getattr(app, "plugins", ()) or ()) if getattr(p, "is_doa_lock", False)), None)
         return {
             "default_view": self.default_view(), "app_name": app_name, "pipeline_mode": pipeline_mode,
             "effective_asr_language": wakeword.get("effective_asr_language", asr_lang),
-            "asr_language_conflict": bool(wakeword.get("asr_language_conflict")),
-            "asr_language": asr_lang,
+            "asr_language_conflict": bool(wakeword.get("asr_language_conflict")), "asr_language": asr_lang,
             "doa_lock": doa.status() if doa is not None else None,
             "energy_gate_open_rms": getattr(cfg, "energy_gate_open_rms", None),
+            "dialogue": dialogue_capabilities(app),
             "has_llm": has_llm, "has_modes": has_modes, "has_kws": has_kws, "has_tts": has_tts,
             "has_translator": bool(tr_backend and tr_backend not in ("none", "noop")),
             "has_mcp": getattr(self._dashboard, "_mcp_manager", None) is not None,

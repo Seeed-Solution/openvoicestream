@@ -208,6 +208,7 @@ class ShowroomMode(AppMode):
             return
 
         # dialogue_enabled=True -> normal dialogue turn with LLM-unavailable fallback.
+        self.service.record_route_kind("chat", text=text)
         await self._run_dialogue_with_fallback(ctx, text)
 
 
