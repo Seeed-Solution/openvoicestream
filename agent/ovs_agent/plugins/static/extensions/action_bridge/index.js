@@ -622,13 +622,39 @@ function createInstance(ctx) {
     }
   }
 
-  let statusGeneration = 0;
+  let statusRequest = null;
+  let statusController = null;
+  let refreshPending = false;
 
   async function refreshStatus({ silent = true } = {}) {
-    const generation = ++statusGeneration;
+    if (destroyed) return false;
+    if (statusRequest) {
+      // Coalesce bursts. A post-action refresh must observe the new state.
+      refreshPending = true;
+      return statusRequest;
+    }
+    statusRequest = (async () => {
+      try {
+        let ok;
+        do {
+          refreshPending = false;
+          ok = await readStatus(silent);
+        } while (refreshPending && !destroyed);
+        return ok;
+      } finally {
+        statusRequest = null;
+      }
+    })();
+    return statusRequest;
+  }
+
+  async function readStatus(silent) {
     if (destroyed) return false;
     try {
-      const resp = await ctx.apiFetch(`${apiBase}/status`, { cache: "no-store" });
+      statusController = new AbortController();
+      const resp = await ctx.apiFetch(`${apiBase}/status`, {
+        cache: "no-store", signal: statusController.signal,
+      });
       if (resp.status === 404) return false;
       if (resp.status === 401) {
         if (!silent) ctx.toast(dict().authNeededBtn, "error");
@@ -637,7 +663,7 @@ function createInstance(ctx) {
       if (!resp.ok) return false;
       const data = await readJson(resp);
       if (!data || !data.ok) return false;
-      if (destroyed || generation !== statusGeneration) return false;
+      if (destroyed || refreshPending) return false;
       status = data;
       projectOutcomeFromStatus(data);
       renderAll();
@@ -649,6 +675,7 @@ function createInstance(ctx) {
   }
 
   function scheduleRefresh() {
+    if (destroyed) return;
     if (refreshTimer) window.clearTimeout(refreshTimer);
     refreshTimer = window.setTimeout(() => {
       refreshTimer = null;
@@ -870,14 +897,18 @@ function createInstance(ctx) {
 
   // Initial render + poll
   renderAll();
-  refreshStatus({ silent: true });
-  pollTimer = window.setInterval(() => refreshStatus({ silent: true }), POLL_INTERVAL_MS);
+  async function poll() {
+    await refreshStatus();
+    if (!destroyed) pollTimer = window.setTimeout(poll, POLL_INTERVAL_MS);
+  }
+  poll();
 
   return {
     destroy() {
       destroyed = true;
+      statusController?.abort();
       if (pollTimer) {
-        window.clearInterval(pollTimer);
+        window.clearTimeout(pollTimer);
         pollTimer = null;
       }
       if (refreshTimer) {

@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 from ..config import DEFAULT_EXIT_WORDS
 from ..plugin import Plugin
 from ..state import ConvState
+from ..llm.openai_compat import normalize_api_key
 from .acoustic_profile import register_acoustic_profile_routes, restore_acoustic_profile
 from .console_host import ConsoleHost
 from .mcp_manager import (
@@ -392,17 +393,11 @@ class DebugDashboardPlugin(Plugin):
             )
         except Exception:
             logger.debug("load_agent_settings_overrides skipped", exc_info=True)
-        try:
+        if getattr(self.app, "defer_dashboard_restore", False) is not True:
             restore_acoustic_profile(self.app)
-        except Exception:
-            logger.debug("restore_acoustic_profile skipped", exc_info=True)
-        try:
             from .dialogue_config_api import restore_dialogue_config
 
             restore_dialogue_config(self.app)
-        except Exception:
-            logger.debug("restore_dialogue_config skipped", exc_info=True)
-
         return True
 
     async def start(self) -> None:
@@ -487,6 +482,7 @@ class DebugDashboardPlugin(Plugin):
                 protected = (
                     request.path.startswith("/api/control/")
                     or request.path.startswith("/api/dialogue/")
+                    or request.path in ("/api/llm/config", "/api/llm/test")
                     or (request.method != "GET" and request.path in ("/api/audio/output", "/api/audio/acoustic-profile"))
                     or any(request.path.startswith(prefix) for prefix in extra_prefixes)
                 )
@@ -753,11 +749,15 @@ class DebugDashboardPlugin(Plugin):
                     sleep_timeout_s = float(getattr(cfg, "sleep_timeout_s", 30.0))
             except Exception:
                 pass
+            service = getattr(self.app, "showroom_service", None)
+            route = getattr(service, "last_route_kind", None)
             snapshot = {
                 "event": "snapshot",
                 "ts": int(time.time() * 1000),
                 "data": {
                     "state": state_val,
+                    "last_route_kind": route if route in ("action", "chat") else None,
+                    "dialogue_enabled": getattr(getattr(service, "config", None), "dialogue_enabled", None) is True,
                     "reconnect_count": getattr(self.app, "_slv_reconnect_count", 0),
                     "session_started_ms": self._session_started_ms,
                     "errors": list(self._errors),
@@ -2540,7 +2540,7 @@ class DebugDashboardPlugin(Plugin):
         try:
             split = urlsplit(base_url)
         except Exception as e:
-            raise ValueError(f"Invalid llm_base_url: {e}")
+            raise ValueError("Invalid llm_base_url") from None
 
         if split.scheme.lower() not in ("http", "https"):
             raise ValueError(
@@ -2556,7 +2556,7 @@ class DebugDashboardPlugin(Plugin):
         try:
             port = split.port
         except ValueError as e:
-            raise ValueError(f"Invalid port in llm_base_url: {e}")
+            raise ValueError("Invalid port in llm_base_url") from None
 
         if port is not None and not (1 <= port <= 65535):
             raise ValueError(f"llm_base_url port out of range (1..65535): {port}")
@@ -2564,6 +2564,8 @@ class DebugDashboardPlugin(Plugin):
         if not split.hostname:
             raise ValueError("llm_base_url must contain a valid hostname")
 
+        if split.query or split.fragment or "\\" in base_url:
+            raise ValueError("invalid llm_base_url")
         normalized_url = base_url.rstrip("/")
 
         model = body["llm_model"]
@@ -2577,6 +2579,8 @@ class DebugDashboardPlugin(Plugin):
         if api_key is not None:
             if not isinstance(api_key, str):
                 raise ValueError("llm_api_key must be a string or null")
+            if any(not 33 <= ord(c) <= 126 for c in api_key.strip()) and api_key != "●●●●●●":
+                raise ValueError("invalid llm_api_key")
             if len(api_key) > 512:
                 raise ValueError("llm_api_key length exceeds 512 characters")
 
@@ -2596,8 +2600,11 @@ class DebugDashboardPlugin(Plugin):
         backend = str(getattr(cfg, "llm_backend", "edge_llm") or "edge_llm")
         base_url = str(getattr(cfg, "llm_base_url", "http://localhost:8000/v1") or "http://localhost:8000/v1")
         model = str(getattr(cfg, "llm_model", "qwen2.5-3b-instruct") or "qwen2.5-3b-instruct")
-        saved_key = getattr(cfg, "llm_api_key", None)
-        has_api_key = bool(saved_key and str(saved_key).strip() and str(saved_key).strip() != "EMPTY")
+        saved_key = normalize_api_key(getattr(cfg, "llm_api_key", None))
+        if saved_key:
+            base_url = base_url.replace(saved_key, "***")
+            model = model.replace(saved_key, "***")
+        has_api_key = bool(saved_key)
         api_key_masked = "●●●●●●" if has_api_key else ""
         pending_restart = getattr(self, "_llm_config_pending_restart", False)
 
@@ -2610,7 +2617,7 @@ class DebugDashboardPlugin(Plugin):
             "api_key_masked": api_key_masked,
             "pending_restart": pending_restart,
             "server_loop": server_loop,
-            "editable": not server_loop,
+            "editable": not server_loop and not callable(getattr(type(self.app), "apply_dialogue_runtime_config", None)),
         })
 
     async def _api_llm_config_post(self, request: web.Request) -> web.Response:
@@ -2619,6 +2626,12 @@ class DebugDashboardPlugin(Plugin):
         csrf_err = self._verify_csrf(request)
         if csrf_err:
             return web.json_response({"ok": False, "error": csrf_err}, status=403)
+
+        if callable(getattr(type(self.app), "apply_dialogue_runtime_config", None)):
+            return web.json_response(
+                {"ok": False, "error": "use /api/dialogue/config for runtime dialogue settings"},
+                status=409,
+            )
 
         try:
             body = await request.json()
@@ -2659,9 +2672,7 @@ class DebugDashboardPlugin(Plugin):
             current_backend = getattr(cfg, "llm_backend", "edge_llm")
             current_url = getattr(cfg, "llm_base_url", "http://localhost:8000/v1")
             current_model = getattr(cfg, "llm_model", "qwen2.5-3b-instruct")
-            current_key = getattr(cfg, "llm_api_key", "EMPTY")
-            if current_key is None:
-                current_key = "EMPTY"
+            current_key = normalize_api_key(getattr(cfg, "llm_api_key", "")) or "EMPTY"
 
             new_backend = validated["llm_backend"]
             new_url = validated["llm_base_url"]
@@ -2684,7 +2695,7 @@ class DebugDashboardPlugin(Plugin):
                     final_key = "EMPTY"
                     if current_key and current_key != "EMPTY":
                         key_cleared = True
-            elif raw_key == "" or raw_key.strip() == "EMPTY":
+            elif not normalize_api_key(raw_key):
                 final_key = "EMPTY"
                 if current_key and current_key != "EMPTY":
                     key_cleared = True
@@ -2733,7 +2744,7 @@ class DebugDashboardPlugin(Plugin):
                 "llm_backend": cfg.llm_backend,
                 "llm_base_url": cfg.llm_base_url,
                 "llm_model": cfg.llm_model,
-                "has_api_key": bool(cfg.llm_api_key and cfg.llm_api_key != "EMPTY"),
+                "has_api_key": bool(normalize_api_key(cfg.llm_api_key)),
                 "pending_restart": self._llm_config_pending_restart,
                 "key_cleared": key_cleared,
             }
@@ -2818,6 +2829,10 @@ class DebugDashboardPlugin(Plugin):
                     raise ValueError("响应体超过 64KB 上限")
             return bytes(buf)
 
+        test_key = normalize_api_key(test_key)
+        if any(key and (key in target_url or key in target_model)
+               for key in (normalize_api_key(saved_key), test_key)):
+            return web.json_response({"ok": False, "error": "credential in public field"}, status=400)
         t0 = time.monotonic()
         try:
             async with _async_timeout(5.0):
@@ -2904,9 +2919,7 @@ class DebugDashboardPlugin(Plugin):
                                 })
                     except aiohttp.ClientConnectorError as e:
                         latency_ms = max(1, int((time.monotonic() - t0) * 1000))
-                        err_msg = str(e)
-                        if test_key and test_key != "EMPTY":
-                            err_msg = err_msg.replace(test_key, "●●●●●●")
+                        err_msg = type(e).__name__
                         return web.json_response({
                             "ok": False,
                             "status": "connection_refused",
@@ -2917,9 +2930,7 @@ class DebugDashboardPlugin(Plugin):
                         raise
                     except Exception as e:
                         latency_ms = max(1, int((time.monotonic() - t0) * 1000))
-                        err_msg = str(e)
-                        if test_key and test_key != "EMPTY":
-                            err_msg = err_msg.replace(test_key, "●●●●●●")
+                        err_msg = type(e).__name__
                         return web.json_response({
                             "ok": False,
                             "status": "connection_error",
@@ -3000,9 +3011,7 @@ class DebugDashboardPlugin(Plugin):
                                     })
                         except aiohttp.ClientConnectorError as e:
                             latency_ms = max(1, int((time.monotonic() - t0) * 1000))
-                            err_msg = str(e)
-                            if test_key and test_key != "EMPTY":
-                                err_msg = err_msg.replace(test_key, "●●●●●●")
+                            err_msg = type(e).__name__
                             return web.json_response({
                                 "ok": False,
                                 "status": "connection_refused",
@@ -3013,9 +3022,7 @@ class DebugDashboardPlugin(Plugin):
                             raise
                         except Exception as e:
                             latency_ms = max(1, int((time.monotonic() - t0) * 1000))
-                            err_msg = str(e)
-                            if test_key and test_key != "EMPTY":
-                                err_msg = err_msg.replace(test_key, "●●●●●●")
+                            err_msg = type(e).__name__
                             return web.json_response({
                                 "ok": False,
                                 "status": "connection_error",
@@ -3032,9 +3039,7 @@ class DebugDashboardPlugin(Plugin):
             })
         except Exception as e:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
-            err_msg = str(e)
-            if test_key and test_key != "EMPTY":
-                err_msg = err_msg.replace(test_key, "●●●●●●")
+            err_msg = type(e).__name__
             return web.json_response({
                 "ok": False,
                 "status": "error",

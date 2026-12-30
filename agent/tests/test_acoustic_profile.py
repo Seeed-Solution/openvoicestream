@@ -122,7 +122,13 @@ def test_apply_acoustic_profiles_and_usb_fail_open(tmp_path: Path, monkeypatch):
     doa_inf.tolerance_deg = 19.0
     doa_inf.agc_max_gain = 6.5
     assert infer_acoustic_profile(app_inf) == "noisy"
+    monkeypatch.setenv("ACOUSTIC_PROFILE", "${ACOUSTIC_PROFILE:-normal}")
     assert restore_acoustic_profile(app_inf) == "noisy"
+    assert app_inf.config.energy_gate_open_rms == 0.064
+    assert asr_inf.min_rms == 0.064
+    assert doa_inf.tolerance_deg == 19.0
+    assert doa_inf.agc_max_gain == 6.5
+    assert not (tmp_path / "missing2.json").exists()
 
 
 @pytest.mark.asyncio

@@ -62,7 +62,7 @@ metadata:
     enabled: "${DOA_LOCK_ENABLED:-true}"
     tolerance_deg: "${DOA_LOCK_TOLERANCE_DEG:-25}"
     lock_duration_s: "${DOA_LOCK_DURATION_S:-15}"
-    agc_max_gain: "${XVF3800_AGC_MAX_GAIN:-8.0}"
+    agc_max_gain: "${XVF3800_AGC_MAX_GAIN:-12.0}"
   wake_tone:
     hz: 880
     ms: 130

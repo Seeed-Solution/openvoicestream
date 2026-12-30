@@ -2180,11 +2180,11 @@ requires-dist = [
     { name = "fastapi", marker = "extra == 'arm'", specifier = ">=0.110" },
     { name = "fastapi", marker = "extra == 'rebot'", specifier = ">=0.110" },
     { name = "feetech-servo-sdk", marker = "extra == 'arm'", specifier = ">=1.0" },
-    { name = "httpx", specifier = ">=0.27" },
+    { name = "httpx", specifier = ">=0.27,<1" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.2.0" },
     { name = "numpy", specifier = ">=1.24" },
     { name = "onnxruntime", marker = "extra == 'rebot'", specifier = "==1.22.1" },
-    { name = "openai", specifier = ">=1.40" },
+    { name = "openai", specifier = ">=1.40,<3" },
     { name = "opencv-python-headless", marker = "extra == 'rebot'", specifier = ">=4.8" },
     { name = "openwakeword", marker = "extra == 'arm'", specifier = ">=0.6" },
     { name = "openwakeword", marker = "extra == 'rebot'", specifier = ">=0.6" },
@@ -2206,7 +2206,7 @@ requires-dist = [
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'arm'", specifier = ">=0.27" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'rebot'", specifier = ">=0.27" },
     { name = "voxedge", editable = "../../voxedge" },
-    { name = "websockets", specifier = ">=12" },
+    { name = "websockets", specifier = ">=13" },
 ]
 provides-extras = ["dev", "mcp", "silero", "kws", "arm", "rebot", "e2e"]
 

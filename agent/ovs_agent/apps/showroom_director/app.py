@@ -17,6 +17,7 @@ import json
 import logging
 import math
 from collections.abc import Iterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -26,8 +27,10 @@ from ovs_agent.app_mode import ModeManager
 from ovs_agent.apps.multi_mode.app import MultiModeApp
 from ovs_agent.audio.tapped_audio_io import TappedAudioIO
 from ovs_agent.llm.noop import NoopLLM
-from ovs_agent.llm.openai_compat import OpenAICompatBackend
+from ovs_agent.llm.openai_compat import OpenAICompatBackend, normalize_api_key, normalize_base_url
 from ovs_agent.plugin import Plugin
+from ovs_agent.plugins.acoustic_profile import restore_acoustic_profile
+from ovs_agent.plugins.dialogue_config_api import restore_dialogue_config
 from ovs_agent.plugins.console_host import ConsoleExtensionSpec
 from ovs_agent.plugins.debug_dashboard import (
     load_agent_settings_overrides,
@@ -185,6 +188,7 @@ class ShowroomDirectorApp(MultiModeApp):
     """Universal showroom voice & button director."""
 
     AUDIO_IO_CLASS = TappedAudioIO
+    defer_dashboard_restore = True
     dashboard_default_view: str = "console"
     has_modes: bool = False
     dashboard_settings_skip_keys: tuple[str, ...] = ("exit_words",)
@@ -291,10 +295,24 @@ class ShowroomDirectorApp(MultiModeApp):
         # warmup requests, and zero probe requests are ever created or sent.
         raw_llm_backend = str(getattr(config, "llm_backend", "") or "").strip().lower()
         raw_llm_url = str(getattr(config, "llm_base_url", "") or "").strip()
-        if (not self.showroom_config.dialogue_enabled) or raw_llm_backend == "noop" or not raw_llm_url:
+        config.llm_api_key = normalize_api_key(config.llm_api_key)
+        if raw_llm_url.startswith("${"):
+            raw_llm_url = ""
+        try:
+            config.llm_base_url = normalize_base_url(raw_llm_url) if raw_llm_url else ""
+        except ValueError:
+            config.llm_base_url = raw_llm_url = ""
+            logger.warning("invalid dialogue endpoint, starting without an LLM")
+        if raw_llm_backend.startswith("${") or not raw_llm_backend:
+            raw_llm_backend = "noop"
+        if not self.showroom_config.dialogue_enabled or raw_llm_backend == "noop" or not raw_llm_url:
             config.llm_backend = "noop"
             config.llm_availability_enabled = False
 
+        self._llm_users: dict[Any, set[asyncio.Event]] = {}
+        self._llm_closers: set[asyncio.Task[None]] = set()
+        # MultiModeApp registers the dashboard before the mode and pickup
+        # plugins exist. Restore once all the runtime consumers are registered.
         super().__init__(config)
 
         # 3. Guarantee an isolated, empty ToolRegistry (arm is NEVER an LLM tool).
@@ -383,9 +401,12 @@ class ShowroomDirectorApp(MultiModeApp):
                 enabled=doa_cfg.get("enabled", True),
                 tolerance_deg=doa_cfg.get("tolerance_deg", 25.0),
                 lock_duration_s=doa_cfg.get("lock_duration_s", 15.0),
-                agc_max_gain=doa_cfg.get("agc_max_gain", 8.0),
+                agc_max_gain=doa_cfg.get("agc_max_gain", 12.0),
             )
         )
+
+        restore_acoustic_profile(self)
+        restore_dialogue_config(self)
 
         # Start catalog polling only after every construction step succeeded
         # (avoids leaking a task when construction fails partway).
@@ -586,41 +607,30 @@ class ShowroomDirectorApp(MultiModeApp):
         system_prompt: str = "",
     ) -> dict[str, Any]:
         """Hot-switch between action-only (NoopLLM) and OpenAI-compatible chat without restart."""
-        clean_url = (base_url or "").strip().rstrip("/")
-        clean_model = (model or "").strip()
-        clean_key = (api_key or "").strip()
-        old_llm = getattr(self, "llm", None)
+        clean_url = normalize_base_url(base_url) if base_url.strip() else ""
+        clean_model = model.strip()
+        clean_key = normalize_api_key(api_key)
+        if enabled and not clean_url:
+            raise ValueError("base_url is required when dialogue is enabled")
 
-        if enabled:
-            if not clean_url:
-                raise ValueError("base_url is required when dialogue is enabled")
-            new_llm: Any = OpenAICompatBackend(
-                base_url=clean_url,
-                api_key=clean_key or "EMPTY",
-                model=clean_model or "default",
-            )
-            self.config.llm_backend = "openai"
-            self.config.llm_base_url = clean_url
-            self.config.llm_model = clean_model
-            self.config.llm_api_key = clean_key
-            self.config.system_prompt = system_prompt
-            self.config.llm_availability_enabled = False
-            next_sr_cfg = replace(self.showroom_config, dialogue_enabled=True)
-        else:
-            new_llm = NoopLLM()
-            self.config.llm_backend = "noop"
-            self.config.llm_base_url = clean_url
-            self.config.llm_model = clean_model
-            self.config.llm_api_key = clean_key
-            self.config.system_prompt = system_prompt
-            self.config.llm_availability_enabled = False
-            next_sr_cfg = replace(self.showroom_config, dialogue_enabled=False)
-
+        # No await between construction and publication. A failed constructor
+        # leaves both the active client and the configuration intact.
+        old_llm = self.llm
+        new_llm = OpenAICompatBackend(
+            base_url=clean_url, api_key=clean_key, model=clean_model or "default",
+        ) if enabled else NoopLLM()
+        next_sr_cfg = replace(self.showroom_config, dialogue_enabled=enabled)
+        self.config.llm_backend = "openai" if enabled else "noop"
+        self.config.llm_base_url = clean_url
+        self.config.llm_model = clean_model
+        self.config.llm_api_key = clean_key
+        self.config.system_prompt = system_prompt
+        self.config.llm_availability_enabled = False
         self.showroom_config = next_sr_cfg
         self.showroom_mode.config = next_sr_cfg
         self.showroom_service.config = next_sr_cfg
         self.llm = new_llm
-        self._close_llm_best_effort(old_llm)
+        self._retire_llm(old_llm)
         return {
             "enabled": bool(next_sr_cfg.dialogue_enabled),
             "backend": self.config.llm_backend,
@@ -629,24 +639,46 @@ class ShowroomDirectorApp(MultiModeApp):
             "has_api_key": bool(self.config.llm_api_key),
         }
 
-    def _close_llm_best_effort(self, llm: Any) -> None:
-        if llm is None:
-            return
-        aclose = getattr(llm, "aclose", None)
-        if callable(aclose):
+    @asynccontextmanager
+    async def dialogue_client(self, client: Any):
+        """A turn holds its original backend through stream cleanup, including cancellation."""
+        released = asyncio.Event()
+        users = self._llm_users.setdefault(client, set())
+        users.add(released)
+        try:
+            yield
+        finally:
+            released.set()
+            users.remove(released)
+            if not users:
+                self._llm_users.pop(client, None)
+
+    async def _maybe_run_llm_warmup(self) -> None:
+        async with self.dialogue_client(self.llm):
+            await super()._maybe_run_llm_warmup()
+
+    def _retire_llm(self, llm: Any) -> None:
+        async def retire() -> None:
             try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                pass
-            else:
-                loop.create_task(aclose())
-                return
-        close_fn = getattr(llm, "close", None)
-        if callable(close_fn):
-            try:
-                close_fn()
-            except Exception:
-                logger.debug("old llm close() failed", exc_info=True)
+                for released in tuple(self._llm_users.get(llm, ())):
+                    await released.wait()
+                close = getattr(llm, "aclose", None)
+                if callable(close):
+                    await close()
+                elif callable(getattr(llm, "close", None)):
+                    llm.close()
+            except Exception as exc:
+                logger.warning("retired LLM close failed (%s)", type(exc).__name__)
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Dashboard setup may restore a snapshot before the loop starts.
+            asyncio.run(retire())
+        else:
+            task = loop.create_task(retire())
+            self._llm_closers.add(task)
+            task.add_done_callback(self._llm_closers.discard)
 
     def _build_showroom_status_payload(self) -> dict[str, Any]:
         state_obj = getattr(self, "_state", None)
@@ -885,6 +917,7 @@ class ShowroomDirectorApp(MultiModeApp):
                 except Exception:
                     pass
 
+        self.showroom_service.record_route("ACTION", action, "")
         res = await self.showroom_service.trigger(
             action, source="button", speak=True, snapshot=snapshot
         )
@@ -910,6 +943,7 @@ class ShowroomDirectorApp(MultiModeApp):
         """Button stop endpoint: works in ANY ConvState (including SLEEPING, LLM turn, SPEAKING)."""
         from aiohttp import web
 
+        self.showroom_service.record_route("STOP", None, "")
         res = await self.showroom_service.stop(source="button", cancel_dialogue=True)
         return web.json_response(
             {
@@ -971,6 +1005,8 @@ class ShowroomDirectorApp(MultiModeApp):
             try:
                 await super().shutdown()
             finally:
+                if self._llm_closers:
+                    await asyncio.gather(*self._llm_closers)
                 await self.showroom_service.close()
 
 

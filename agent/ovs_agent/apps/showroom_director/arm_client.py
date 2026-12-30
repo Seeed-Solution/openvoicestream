@@ -600,7 +600,27 @@ class ArmClient:
                 error_detail="empty body",
             )
         try:
-            parsed = json.loads(buf.decode("utf-8"))
+            text = buf.decode("utf-8")
+            # Bound nesting independently of CPython's decoder recursion
+            # limit. Object hooks run only after the children are decoded.
+            if text.count("[") + text.count("{") > 128:
+                depth = 0
+                quoted = escaped = False
+                for char in text:
+                    if escaped:
+                        escaped = False
+                    elif quoted:
+                        escaped = char == '\\'
+                        quoted = char != '"'
+                    elif char == '"':
+                        quoted = True
+                    elif char in "[{":
+                        depth += 1
+                        if depth > 128:
+                            raise ValueError("catalog JSON exceeds nesting limit")
+                    elif char in "]}":
+                        depth -= 1
+            parsed = json.loads(text)
         except (UnicodeDecodeError, ValueError, RecursionError):
             return ArmCatalogResponse(
                 ok=False,

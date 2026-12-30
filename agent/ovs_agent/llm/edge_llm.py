@@ -5,7 +5,7 @@ import logging
 import time
 from typing import Any, AsyncIterator
 
-import httpx
+from httpx import AsyncClient
 from openai import APIError
 
 from ..session import Session
@@ -276,7 +276,7 @@ class EdgeLLMBackend(OpenAICompatBackend):
         # against the actual engine context. Upstream may not implement
         # this endpoint yet — 404/connect-error is silently ignored.
         try:
-            async with httpx.AsyncClient(timeout=2.0) as client:
+            async with AsyncClient(timeout=2.0) as client:
                 info_resp = await client.get(info_url)
                 if info_resp.status_code == 200:
                     info_data = info_resp.json() or {}
@@ -301,7 +301,7 @@ class EdgeLLMBackend(OpenAICompatBackend):
         if tools:
             cache_body["tools"] = tools
         try:
-            async with httpx.AsyncClient(timeout=timeout_s or 60.0) as client:
+            async with AsyncClient(timeout=timeout_s or 60.0) as client:
                 resp = await client.post(cache_url, json=cache_body)
                 resp.raise_for_status()
                 try:
@@ -317,7 +317,7 @@ class EdgeLLMBackend(OpenAICompatBackend):
                 if tools:
                     legacy["tools"] = tools
                 try:
-                    async with httpx.AsyncClient(timeout=timeout_s or 60.0) as client:
+                    async with AsyncClient(timeout=timeout_s or 60.0) as client:
                         resp2 = await client.post(cache_url, json=legacy)
                         resp2.raise_for_status()
                 except Exception as exc:
@@ -354,7 +354,7 @@ class EdgeLLMBackend(OpenAICompatBackend):
             if tools:
                 chat_body["tools"] = tools
             try:
-                async with httpx.AsyncClient(timeout=timeout_s or 60.0) as client:
+                async with AsyncClient(timeout=timeout_s or 60.0) as client:
                     async with client.stream(
                         "POST", chat_url, json=chat_body
                     ) as resp:

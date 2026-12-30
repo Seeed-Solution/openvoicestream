@@ -131,6 +131,7 @@ const I18N = {
     dialogueBaseUrl: "Base URL",
     dialogueModel: "Model",
     dialogueApiKey: "API Key",
+    runtimeOnly: "已生效，重启后失效（无法写入配置）",
     dialogueKeyPlaceholder: "sk-...",
     dialogueKeySaved: "已保存，留空保持不变",
     dialogueClearKey: "清除已保存密钥",
@@ -269,6 +270,7 @@ const I18N = {
     dialogueBaseUrl: "Base URL",
     dialogueModel: "Model",
     dialogueApiKey: "API Key",
+    runtimeOnly: "Applied until restart. Settings could not be saved.",
     dialogueKeyPlaceholder: "sk-...",
     dialogueKeySaved: "Saved; leave blank to keep",
     dialogueClearKey: "Clear saved API key",
@@ -368,8 +370,29 @@ function formatLanguageProfile(profile) {
   return dict[i18nKey] ?? I18N.en[i18nKey] ?? key;
 }
 
+const pageRequests = new AbortController();
+const extensionCleanups = new Set();
+let waveFrame = null;
+
+window.addEventListener("pagehide", () => {
+  pageRequests.abort();
+  window.clearTimeout(state.wsRetryTimer);
+  window.clearTimeout(wakeValidateTimer);
+  window.cancelAnimationFrame(waveFrame);
+  state.ws?.close();
+  for (const unmount of extensionCleanups) unmount();
+  extensionCleanups.clear();
+}, { once: true });
+
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) location.reload();
+});
+
 function apiFetch(url, options = {}) {
   const { admin = false, ...fetchOpts } = options;
+  if (typeof url === "string" && (url.startsWith("/api/llm/") || url.startsWith("/api/dialogue/"))) {
+    fetchOpts.cache = "no-store";
+  }
   const headers = new Headers(fetchOpts.headers || {});
   if (typeof fetchOpts.body === "string" && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
@@ -382,7 +405,7 @@ function apiFetch(url, options = {}) {
     const token = getAdminToken();
     if (token) headers.set("X-Admin-Token", token);
   }
-  return fetch(url, { credentials: "same-origin", ...fetchOpts, headers });
+  return fetch(url, { credentials: "same-origin", signal: pageRequests.signal, ...fetchOpts, headers });
 }
 
 async function readJsonSafe(resp) {
@@ -554,9 +577,9 @@ function startWaveLoop() {
     state.rmsLevel += (state.targetRms - state.rmsLevel) * 0.18;
     state.phase += state.convState === "speaking" ? 0.14 : state.convState === "listening" ? 0.09 : 0.03;
     drawWaveform(false);
-    window.requestAnimationFrame(tick);
+    waveFrame = window.requestAnimationFrame(tick);
   };
-  window.requestAnimationFrame(tick);
+  waveFrame = window.requestAnimationFrame(tick);
 }
 
 // ── State & Stage Rendering ────────────────────────────────────────
@@ -737,7 +760,7 @@ function renderCapabilities(caps) {
   }
 
   // LLM tab visibility
-  $("tabBtn-llm")?.classList.toggle("hidden", !caps.has_llm);
+  $("tabBtn-llm")?.classList.toggle("hidden", !caps.has_llm || caps.runtime_dialogue);
 
   // Modes visibility
   $("modeWrap")?.classList.toggle("hidden", !caps.has_modes);
@@ -1374,7 +1397,7 @@ async function loadTtsSettings() {
 }
 
 async function loadLlmConfig() {
-  if (!state.caps?.has_llm) return;
+  if (!state.caps?.has_llm || state.caps.runtime_dialogue) return;
   try {
     const resp = await apiFetch("/api/llm/config", { cache: "no-store" });
     if (!resp.ok) return;
@@ -1476,6 +1499,11 @@ function handleWsMessage(msg) {
 
   if (ev === "snapshot" && data) {
     renderConvState(data.state);
+    renderRouteSourceBadge(data.last_route_kind);
+    if (state.caps?.runtime_dialogue && data.dialogue_enabled !== state.dialogueEnabled) {
+      renderDialogueModeBadge(data.dialogue_enabled);
+      loadDialogueConfig();
+    }
     state.reconnectCount = data.reconnect_count ?? 0;
     if (data.pipeline_mode) renderPipelineControls(data.pipeline_mode);
     if (Array.isArray(data.modes) && data.modes.length > 0) {
@@ -1522,7 +1550,6 @@ function handleWsMessage(msg) {
     applyDialogueConfigForm(data);
   } else if (ev === "on_showroom_route" && data) {
     renderRouteSourceBadge(data.route_kind);
-    renderModeMenu();
   } else if (ev === "on_audio_output_change" && data) {
     if (state.caps?.audio) state.caps.audio.output = { ...state.caps.audio.output, ...data };
     renderAudioOutput(data);
@@ -1538,6 +1565,7 @@ function handleWsMessage(msg) {
 }
 
 function connectWs() {
+  if (pageRequests.signal.aborted) return;
   if (state.wsRetryTimer) {
     window.clearTimeout(state.wsRetryTimer);
     state.wsRetryTimer = null;
@@ -1565,6 +1593,7 @@ function connectWs() {
     }
   });
   ws.addEventListener("close", () => {
+    if (pageRequests.signal.aborted || ws !== state.ws) return;
     state.wsConnected = false;
     renderEngineStatus();
     state.wsRetryTimer = window.setTimeout(connectWs, 2500);
@@ -1687,7 +1716,12 @@ async function loadExtensions(extensions) {
       if (typeof mod?.mount !== "function") {
         throw new Error("missing mount() export");
       }
+      if (pageRequests.signal.aborted) return;
       await mod.mount(ctx);
+      if (typeof mod.unmount === "function") {
+        if (pageRequests.signal.aborted) mod.unmount();
+        else extensionCleanups.add(mod.unmount);
+      }
     } catch (err) {
       console.warn(`[console] extension "${ext.id}" failed to mount:`, err);
       const fallbackEl = slotEls.side_panel || slotEls.settings_tab || slotEls.header_badge;
@@ -1874,7 +1908,8 @@ function bindEvents() {
       if (resp.ok && data?.ok !== false) {
         if (state.caps) state.caps.acoustic_profile = data;
         renderAcousticProfile(data);
-        toast(t("acousticUpdated"), data.persisted === false ? "warn" : "ok");
+        toast(data.persisted === false ? t("runtimeOnly") : t("acousticUpdated"),
+          data.persisted === false ? "warn" : "ok");
       } else {
         renderAcousticProfile(prevData);
         toast(data?.error || t("failed"), "error");
@@ -2039,10 +2074,31 @@ function bindEvents() {
   });
 
   // Hot-configurable AI Dialogue controls
+  async function dialogueRequest(path, options) {
+    const buttons = [$("btnDialogueTest"), $("btnDialogueSave")].filter(Boolean);
+    const disabled = buttons.map((button) => button.disabled);
+    buttons.forEach((button) => { button.disabled = true; });
+    try {
+      const response = await apiFetch(path, options);
+      const data = await readJsonSafe(response);
+      return { ok: response.ok && Boolean(data), status: response.status, data };
+    } catch {
+      return { ok: false, status: 503, data: null };
+    } finally {
+      buttons.forEach((button, i) => { button.disabled = disabled[i]; });
+    }
+  }
+
+  $("dialogueApiKeyInput")?.addEventListener("input", () => {
+    if ($("dialogueApiKeyInput").value) $("dialogueClearKeyCheck").checked = false;
+  });
+  $("dialogueClearKeyCheck")?.addEventListener("change", () => {
+    if ($("dialogueClearKeyCheck").checked) $("dialogueApiKeyInput").value = "";
+  });
   $("btnDialogueTest")?.addEventListener("click", async () => {
     const status = $("dialogueStatusText");
     if (status) status.textContent = "…";
-    const resp = await apiFetch("/api/dialogue/test", {
+    const resp = await dialogueRequest("/api/dialogue/test", {
       method: "POST",
       body: JSON.stringify({
         base_url: ($("dialogueBaseUrlInput")?.value || "").trim(),
@@ -2051,7 +2107,7 @@ function bindEvents() {
         clear_api_key: Boolean($("dialogueClearKeyCheck")?.checked),
       }),
     });
-    const data = await readJsonSafe(resp);
+    const data = resp.data;
     if (resp.ok && data?.ok) {
       if (status) status.textContent = `OK (${data.http_status}) · ${data.latency_ms}ms`;
       toast(t("validated"), "ok");
@@ -2063,7 +2119,7 @@ function bindEvents() {
   });
   $("btnDialogueSave")?.addEventListener("click", async () => {
     const status = $("dialogueStatusText");
-    const resp = await apiFetch("/api/dialogue/config", {
+    const resp = await dialogueRequest("/api/dialogue/config", {
       method: "PATCH",
       body: JSON.stringify({
         enabled: Boolean($("dialogueEnabledToggle")?.checked),
@@ -2074,11 +2130,12 @@ function bindEvents() {
         system_prompt: $("dialogueSystemPromptInput")?.value || "",
       }),
     });
-    const data = await readJsonSafe(resp);
+    const data = resp.data;
     if (resp.ok && data?.ok !== false) {
       applyDialogueConfigForm(data);
-      if (status) status.textContent = t("saved");
-      toast(t("saved"), "ok");
+      const message = data.persisted === false ? t("runtimeOnly") : t("saved");
+      if (status) status.textContent = message;
+      toast(message, data.persisted === false ? "warn" : "ok");
     } else {
       const msg = data?.error || t("failed");
       if (status) status.textContent = msg;

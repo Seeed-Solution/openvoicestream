@@ -47,6 +47,8 @@ from typing import TYPE_CHECKING
 
 import httpx
 
+from ..llm.openai_compat import normalize_api_key
+
 from ..plugin import Plugin
 
 if TYPE_CHECKING:
@@ -99,7 +101,7 @@ class LLMAvailabilityPlugin(Plugin):
         cfg = app.config
         # Allow explicit overrides (mainly for tests); fall back to config.
         self.base_url = (base_url or cfg.llm_base_url).rstrip("/")
-        self.api_key = api_key if api_key is not None else cfg.llm_api_key
+        self.api_key = normalize_api_key(api_key if api_key is not None else cfg.llm_api_key)
         self.model_name = model_name or cfg.llm_model
         self.interval_s = float(
             interval_s

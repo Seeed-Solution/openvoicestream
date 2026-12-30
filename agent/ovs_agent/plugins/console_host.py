@@ -176,6 +176,7 @@ class ConsoleHost:
         pipeline_mode = str(getattr(cfg, "pipeline_mode", "always_on") or "always_on")
         app_name = str(getattr(app, "name", "") or type(app).__name__ if app is not None else "")
 
+        dialogue = dialogue_capabilities(app)
         has_llm_attr = getattr(app, "has_llm", None)
         if isinstance(has_llm_attr, bool):
             has_llm = has_llm_attr
@@ -227,7 +228,8 @@ class ConsoleHost:
             "doa_lock": doa.status() if doa is not None else None,
             "acoustic_profile": get_acoustic_profile_snapshot(app),
             "energy_gate_open_rms": getattr(cfg, "energy_gate_open_rms", None),
-            "dialogue": dialogue_capabilities(app),
+            "dialogue": dialogue,
+            "runtime_dialogue": callable(getattr(type(app), "apply_dialogue_runtime_config", None)),
             "has_llm": has_llm, "has_modes": has_modes, "has_kws": has_kws, "has_tts": has_tts,
             "has_translator": bool(tr_backend and tr_backend not in ("none", "noop")),
             "has_mcp": getattr(self._dashboard, "_mcp_manager", None) is not None,

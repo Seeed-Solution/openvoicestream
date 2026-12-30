@@ -425,19 +425,17 @@ def validate_runtime_guards(config: Any, *, env: Mapping[str, str] | None = None
             "metadata.control_api_key must not be set in YAML; use OVS_CONTROL_API_KEY env var"
         )
 
-    # 4. Non-loopback dashboard bind requires OVS_CONTROL_API_KEY.
+    # 4. Validate optional OVS_CONTROL_API_KEY format when explicitly configured.
     validate_dashboard_bind_security(env=environ)
 
 
 def validate_dashboard_bind_security(*, env: Mapping[str, str] | None = None) -> None:
-    """Validate OVS_CONTROL_API_KEY and dashboard bind security.
+    """Validate optional OVS_CONTROL_API_KEY configuration for :18000 routes.
 
-    Showroom enforces authentication on ALL protected :18000 routes (API/WS)
-    either via first-run browser password auth (`auth.json`) or via
-    `OVS_CONTROL_API_KEY`:
+    The :18000 voice console is passwordless on the LAN by default (protected
+    against cross-site browser requests via same-origin `Origin` checks):
       * Unset or empty `OVS_CONTROL_API_KEY` is allowed on both loopback and
-        `0.0.0.0` — the dashboard boots in first-run password setup mode while
-        keeping every API and WebSocket route locked with 401.
+        `0.0.0.0` — the dashboard runs open without a login wall.
       * When `OVS_CONTROL_API_KEY` IS explicitly set (non-whitespace), it must
         parse to at least one real key (comma-only values are rejected) and
         must NOT contain placeholder values (`replace-with-*` / `REPLACE_ME_*`),

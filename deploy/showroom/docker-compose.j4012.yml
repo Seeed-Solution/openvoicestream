@@ -116,7 +116,7 @@ services:
       - "c 116:* rwm"
     devices:
       - /dev/bus/usb:/dev/bus/usb
-    group_add: ["29"]
+    group_add: ["${AUDIO_GID:-29}", "${USB_GID:-46}"]
     volumes:
       - /dev/snd:/dev/snd
       - /sys/bus/usb:/sys/bus/usb:ro
@@ -145,7 +145,7 @@ services:
       DOA_LOCK_ENABLED: ${DOA_LOCK_ENABLED:-true}
       DOA_LOCK_TOLERANCE_DEG: ${DOA_LOCK_TOLERANCE_DEG:-25}
       DOA_LOCK_DURATION_S: ${DOA_LOCK_DURATION_S:-15}
-      XVF3800_AGC_MAX_GAIN: ${XVF3800_AGC_MAX_GAIN:-8.0}
+      XVF3800_AGC_MAX_GAIN: ${XVF3800_AGC_MAX_GAIN:-12.0}
       WAKEWORD_BACKEND: ${WAKEWORD_BACKEND:-asr}
       WAKEWORD_MODEL_NAME: ${WAKEWORD_MODEL_NAME:-Qwen3-ASR-0.6B}
       WAKEWORD_PHRASE: ${WAKEWORD_PHRASE:-HELLO ROBOT}
@@ -157,6 +157,7 @@ services:
       # Action-only default (contract v1.3): NoopLLM, zero LLM traffic.
       # To opt into external dialogue later, set DIALOGUE_ENABLED=true,
       # LLM_BACKEND=openai_compat, and LLM_BASE_URL=http://<host>:1828/v1 (never :8000).
+      ACOUSTIC_PROFILE: ${ACOUSTIC_PROFILE:-}
       DIALOGUE_ENABLED: ${DIALOGUE_ENABLED:-false}
       LLM_BACKEND: ${LLM_BACKEND:-noop}
       LLM_BASE_URL: ${LLM_BASE_URL:-}

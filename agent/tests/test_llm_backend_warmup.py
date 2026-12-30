@@ -160,7 +160,7 @@ class _FakeAsyncClient:
 async def test_edge_llm_warmup_posts_cache_then_completion(monkeypatch):
     _FakeAsyncClient.calls = []
     monkeypatch.setattr(
-        "ovs_agent.llm.edge_llm.httpx.AsyncClient",
+        "ovs_agent.llm.edge_llm.AsyncClient",
         _FakeAsyncClient,
     )
 
@@ -221,7 +221,7 @@ async def test_edge_llm_warmup_empty_prompt_short_circuits(monkeypatch):
             return False
 
     monkeypatch.setattr(
-        "ovs_agent.llm.edge_llm.httpx.AsyncClient", _NoClient
+        "ovs_agent.llm.edge_llm.AsyncClient", _NoClient
     )
 
     b = EdgeLLMBackend(
@@ -258,7 +258,7 @@ async def test_edge_llm_warmup_fail_open_on_cache_error(monkeypatch):
             raise AssertionError("graph warmup must not run if cache failed")
 
     monkeypatch.setattr(
-        "ovs_agent.llm.edge_llm.httpx.AsyncClient", _BoomClient
+        "ovs_agent.llm.edge_llm.AsyncClient", _BoomClient
     )
 
     b = EdgeLLMBackend(
