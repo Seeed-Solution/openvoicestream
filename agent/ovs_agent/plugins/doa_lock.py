@@ -216,6 +216,37 @@ class DoaLockPlugin(Plugin):
             diff = angular_distance_deg(latest.azimuth_deg, self._locked_deg)
             return (diff <= self.tolerance_deg, {"cur_deg": round(latest.azimuth_deg, 1), "locked_deg": round(self._locked_deg, 1), "diff_deg": round(diff, 1), "tolerance_deg": self.tolerance_deg})
 
+    def apply_runtime_settings(
+        self,
+        *,
+        agc_max_gain: float | None = None,
+        tolerance_deg: float | None = None,
+    ) -> dict[str, Any]:
+        """Hot-update tolerance_deg and/or agc_max_gain (fail-open if hardware is absent/errors)."""
+        if tolerance_deg is not None:
+            tol = _parse_float(tolerance_deg, None)
+            if tol is not None and tol > 0.0:
+                self.tolerance_deg = tol
+        if agc_max_gain is not None:
+            gain = _parse_float(agc_max_gain, None)
+            if gain is not None and gain > 0.0:
+                self.agc_max_gain = gain
+                if self._client is not None:
+                    try:
+                        if self._client.set_agc_max_gain(gain):
+                            readback = self._client.read_agc_max_gain()
+                            if isinstance(readback, (int, float)) and math.isfinite(readback):
+                                self._applied_agc_max_gain = readback
+                            else:
+                                self._applied_agc_max_gain = max(1.0, min(64.0, gain))
+                    except Exception as exc:
+                        logger.warning("DOA runtime set_agc_max_gain(%s) failed (degraded): %s", gain, exc)
+        return {
+            "tolerance_deg": self.tolerance_deg,
+            "agc_max_gain": self.agc_max_gain,
+            "applied_agc_max_gain": self._applied_agc_max_gain,
+        }
+
     def status(self) -> dict[str, Any]:
         ts = self._clock()
         with self._lock:

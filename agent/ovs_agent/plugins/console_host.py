@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from .acoustic_profile import get_acoustic_profile_snapshot
 from .audio_api import AudioOutputApi, _empty_audio_status
 
 ExtensionSlot = Literal["header_badge", "side_panel", "settings_tab"]
@@ -211,8 +212,7 @@ class ConsoleHost:
             audio = dev_fn() if callable(dev_fn) else None
         except Exception:
             audio = None
-        if audio is None:
-            audio = _empty_audio_status(cfg)
+        audio = _empty_audio_status(cfg) if audio is None else audio
 
         has_tts_attr = getattr(app, "has_tts", None)
         cfg_tts = getattr(cfg, "tts_enabled", None)
@@ -232,6 +232,7 @@ class ConsoleHost:
             "asr_language_conflict": bool(wakeword.get("asr_language_conflict")),
             "asr_language": asr_lang,
             "doa_lock": doa.status() if doa is not None else None,
+            "acoustic_profile": get_acoustic_profile_snapshot(app),
             "energy_gate_open_rms": getattr(cfg, "energy_gate_open_rms", None),
             "has_llm": has_llm, "has_modes": has_modes, "has_kws": has_kws, "has_tts": has_tts,
             "has_translator": bool(tr_backend and tr_backend not in ("none", "noop")),

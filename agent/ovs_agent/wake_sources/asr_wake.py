@@ -178,6 +178,10 @@ class AsrWakeSource(WakeSource):
     def min_rms(self) -> float:
         return self._min_rms
 
+    @min_rms.setter
+    def min_rms(self, value: float) -> None:
+        self._min_rms = max(0.0, float(value))
+
     @property
     def phrases(self) -> tuple[str, ...]:
         return self._phrases
